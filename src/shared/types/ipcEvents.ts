@@ -1,11 +1,11 @@
-import { FileDetails, FileStat } from "@shared/utils/fs";
+import { FileDetails, FileStat, FileEntry, DirectorySizeResult } from "@shared/utils/fs";
 import { AppInfo } from "./app";
 import { IPCMessageType, IPCType } from "./ipc";
 import { FsRequestResult, PlatformInfo } from "./os";
 import { WindowAppType, WindowProps, WindowVisibilityStatus, WindowControlAbility, WindowCloseResults, WorkspaceViewRequest } from "./window";
 import { GlobalStateKeys, GlobalStateValue } from "./state/globalState";
 import type { MissingRecentProject } from "./state/appStateTypes";
-import { DevModeBlueprintDebugEventPayload, DevModeBundle, DevModeConsoleLogPayload, DevModeEntry, DevModeStatus } from "./devMode";
+import { DevModeBlueprintDebugEventPayload, DevModeBundle, DevModeConsoleLogPayload, DevModeEntry, DevModeStatus, DevModeStoryRowHighlight, DevModeStoryRowPayload } from "./devMode";
 import type { GameRuntimeLaunchEntry, PreviewStatus } from "./gameRuntime";
 import type { BuildPreflightFinding, GameBuildRequest, GameBuildStateSnapshot } from "./gameBuild";
 import type { BlueprintDebugEvent } from "./blueprint/debug";
@@ -19,6 +19,8 @@ import type {
     RuntimePluginDescriptor,
     WorkspacePluginDescriptor,
 } from "./plugins";
+import type { PluginRegistryFetchResult } from "./pluginRegistry";
+import type { UITemplateBundle, UITemplateFetchResult } from "./uiTemplateRegistry";
 import type { LocaleContribution } from "@shared/i18n";
 import type {
     PrivilegedBashExecutePayload,
@@ -33,6 +35,7 @@ import type {
     MenuActionId,
     NativeMenuModel,
 } from "./menu";
+import type { PsdBakeRequest, PsdBakedLayer, PsdDocument } from "./psdImport";
 import type {
     RevisionId,
     VcsAvailability,
@@ -74,6 +77,7 @@ export enum IPCEventType {
     fsStat = "fs.stat",
     fsList = "fs.list",
     fsDetails = "fs.details",
+    fsDirectorySize = "fs.directorySize",
     fsRequestRead = "fs.requestRead",
     fsRequestWrite = "fs.requestWrite",
     fsEnsureRegularFile = "fs.ensureRegularFile",
@@ -106,15 +110,19 @@ export enum IPCEventType {
     workspaceOpenRecent = "workspace.openRecent",
     workspaceSelectFolder = "workspace.selectFolder",
     workspaceClose = "workspace.close",
+    psdOpen = "psd.open",
+    psdBake = "psd.bake",
     workspaceExportProjectPackage = "workspace.projectPackage.export",
     workspaceImportProjectPackage = "workspace.projectPackage.import",
     workspaceExportConsoleLogs = "workspace.console.exportLogs",
     workspaceConfirmClose = "workspace.confirmClose",
+    workspaceFlushPendingSaves = "workspace.flushPendingSaves",
     workspaceResolveAssetUrl = "workspace.resolveAssetUrl",
     workspaceResolveImageAssetUrl = "workspace.resolveImageAssetUrl",
     workspaceBlueprintNavigateFromPreview = "workspace.blueprint.navigateFromPreview",
     workspaceBlueprintDebugEvent = "workspace.blueprint.debugEvent",
     workspaceDevModeConsoleLog = "workspace.devMode.consoleLog",
+    workspaceStoryRowHighlight = "workspace.storyRow.highlight",
     
     devModeLaunch = "devMode.launch",
     devModeStop = "devMode.stop",
@@ -127,6 +135,7 @@ export enum IPCEventType {
     devModeResolveImageAssetUrl = "devMode.resolveImageAssetUrl",
     devModeOpenBlueprintInWorkspace = "devMode.openBlueprintInWorkspace",
     devModeForwardBlueprintDebugEvent = "devMode.blueprintDebug.forward",
+    devModeForwardStoryRow = "devMode.storyRow.forward",
     devModeSaveWrite = "devMode.save.write",
     devModeSaveRead = "devMode.save.read",
     devModeSaveListIds = "devMode.save.listIds",
@@ -165,6 +174,11 @@ export enum IPCEventType {
     pluginReportLoadError = "plugin.reportLoadError",
     pluginLocaleList = "plugin.localeList",
     pluginLocalesChanged = "plugin.localesChanged",
+    pluginRegistryFetch = "plugin.registryFetch",
+    pluginInstallFromRegistry = "plugin.installFromRegistry",
+
+    uiTemplateRegistryFetch = "uiTemplate.registryFetch",
+    uiTemplateFetchBundle = "uiTemplate.fetchBundle",
 
     privilegedFsCall = "privileged.fs.call",
     privilegedPermissionRequest = "privileged.permission.request",
@@ -436,7 +450,7 @@ export type IPCEvents = {
             path: string;
         };
     };
-} & IPCMenuEvents & IPCFsEvents & IPCEditorEvents & IPCProjectWizardEvents & IPCWorkspaceEvents & IPCDevModeEvents & IPCPreviewEvents & IPCGameBuildEvents & IPCBlueprintPersistenceEvents & IPCPluginPermissionEvents & IPCPluginManagerEvents & IPCPrivilegedEvents & IPCVcsEvents;
+} & IPCMenuEvents & IPCFsEvents & IPCEditorEvents & IPCProjectWizardEvents & IPCWorkspaceEvents & IPCDevModeEvents & IPCPreviewEvents & IPCGameBuildEvents & IPCBlueprintPersistenceEvents & IPCPluginPermissionEvents & IPCPluginManagerEvents & IPCUITemplateEvents & IPCPrivilegedEvents & IPCVcsEvents;
 
 /**
  * Version control. Every event carries `projectPath`: Studio is
@@ -518,7 +532,7 @@ export type IPCFsEvents = {
         data: {
             path: string;
         },
-        response: FsRequestResult<FileStat[]>;
+        response: FsRequestResult<FileEntry[]>;
     };
     [IPCEventType.fsDetails]: {
         type: IPCMessageType.request,
@@ -527,6 +541,14 @@ export type IPCFsEvents = {
             path: string;
         },
         response: FsRequestResult<FileDetails>;
+    };
+    [IPCEventType.fsDirectorySize]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            path: string;
+        },
+        response: FsRequestResult<DirectorySizeResult>;
     };
     [IPCEventType.fsRequestRead]: {
         type: IPCMessageType.request,
@@ -775,6 +797,25 @@ export type IPCWorkspaceEvents = {
         };
         response: void;
     };
+    [IPCEventType.psdOpen]: {
+        type: IPCMessageType.request;
+        consumer: IPCType.Host;
+        data: {};
+        response: {
+            filePath: string | null;
+            document: PsdDocument | null;
+        };
+    };
+    [IPCEventType.psdBake]: {
+        type: IPCMessageType.request;
+        consumer: IPCType.Host;
+        data: {
+            request: PsdBakeRequest;
+        };
+        response: {
+            layers: PsdBakedLayer[];
+        };
+    };
     [IPCEventType.workspaceSelectFolder]: {
         type: IPCMessageType.request,
         consumer: IPCType.Host,
@@ -838,6 +879,21 @@ export type IPCWorkspaceEvents = {
         data: {};
         response: RequestStatus<{ confirmed: boolean }>;
     };
+    /**
+     * Tells the workspace to write out every auto-save it still owes, and waits for it.
+     *
+     * The main process blocks the window close / the app quit on this reply, which is the whole
+     * point: the renderer's debounced writes go out over IPC, and once the window is torn down there
+     * is nothing left to carry them. `flushed: false` means the workspace could not persist
+     * everything (it says which stores in its own console channel); main proceeds either way rather
+     * than trapping the user in a window that will not close.
+     */
+    [IPCEventType.workspaceFlushPendingSaves]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Client,
+        data: {};
+        response: RequestStatus<{ flushed: boolean }>;
+    };
     [IPCEventType.workspaceResolveAssetUrl]: {
         type: IPCMessageType.request,
         consumer: IPCType.Client,
@@ -871,6 +927,12 @@ export type IPCWorkspaceEvents = {
         type: IPCMessageType.message,
         consumer: IPCType.Host,
         data: DevModeConsoleLogPayload;
+        response: never;
+    };
+    [IPCEventType.workspaceStoryRowHighlight]: {
+        type: IPCMessageType.message,
+        consumer: IPCType.Host,
+        data: DevModeStoryRowHighlight;
         response: never;
     };
 };
@@ -1015,6 +1077,12 @@ export type IPCDevModeEvents = {
         type: IPCMessageType.message,
         consumer: IPCType.Host,
         data: DevModeBlueprintDebugEventPayload;
+        response: never;
+    };
+    [IPCEventType.devModeForwardStoryRow]: {
+        type: IPCMessageType.message,
+        consumer: IPCType.Host,
+        data: DevModeStoryRowPayload;
         response: never;
     };
     [IPCEventType.devModeSaveWrite]: {
@@ -1317,6 +1385,45 @@ export type IPCPluginManagerEvents = {
         },
         response: never;
     };
+    // Store: fetch the registry index (configured URL, else the official default).
+    [IPCEventType.pluginRegistryFetch]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {},
+        response: PluginRegistryFetchResult;
+    };
+    // Store: download + extract + install a registry plugin by id. The download
+    // URL is taken from the freshly fetched index, never from the renderer. Lands
+    // in `needsAuthorization`, exactly like a local-folder install.
+    [IPCEventType.pluginInstallFromRegistry]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            pluginId: string;
+        },
+        response: PluginInstallResult;
+    };
+};
+
+export type IPCUITemplateEvents = {
+    // Store: fetch the UI template registry index (configured URL, else the default).
+    [IPCEventType.uiTemplateRegistryFetch]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {},
+        response: UITemplateFetchResult;
+    };
+    // Store: fetch one template's document pair + declared resources from the raw
+    // blob directory the index came from. The paths come from the freshly fetched
+    // index, never from the renderer. The renderer migrates and applies the result.
+    [IPCEventType.uiTemplateFetchBundle]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            templateId: string;
+        },
+        response: UITemplateBundle;
+    };
 };
 
 export type IPCPrivilegedEvents = {
@@ -1391,3 +1498,4 @@ export type IPCMenuEvents = {
         response: never;
     };
 };
+

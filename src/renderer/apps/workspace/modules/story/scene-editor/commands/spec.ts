@@ -5,9 +5,11 @@ import type {
     StoryCommandContext,
     StoryCommandResolutionIssue,
     StoryCommandSpan,
+    StoryCommandStageObjectKind,
+    StoryCommandTargetKind,
     StoryCommandValue,
 } from "../storyCommandValues";
-import type { ActionCommandGroupCategoryId } from "../storyActionCommands";
+import type { StoryCommandGroupId } from "../storyCommandCategories";
 
 /**
  * The single source of truth for one slash command.
@@ -57,7 +59,15 @@ export type StoryCommandSpec<P extends StoryCommandParamsShape = StoryCommandPar
     /** The canonical keyword. English, never translated (bible B11). */
     token: string;
     aliases?: readonly string[];
-    category: ActionCommandGroupCategoryId;
+    /**
+     * Where this command files itself when it has NO target param.
+     *
+     * A1 narrowed the meaning: a command that DOES take a target is filed by that param's `accepts`,
+     * under every subject it accepts at once (`/show` under all five), so a single `category` slot
+     * could never have expressed it. For those commands this field only decides which single section
+     * the flat surfaces - the `/` browse menu and the command reference - print them under.
+     */
+    category: StoryCommandGroupId;
     params: P;
     /**
      * Build the finished block from the resolved args - declarations included, since v6 made a
@@ -82,6 +92,24 @@ export type StoryCommandSpec<P extends StoryCommandParamsShape = StoryCommandPar
      * (carrying this line's `test` expression), `choice` creates the first option.
      */
     scaffold?: "condition" | "choice";
+    /**
+     * The high-frequency param keys surfaced as inline quick-edit tokens on a committed row (WI-2) —
+     * the bible's B10 "inline high-frequency" half. A subset of `params`. There is no block→args
+     * parser, so the row's render path (`getQuickParams`) reads these values straight from the payload;
+     * this declaration keeps the intended set discoverable in one place alongside the rest of the spec.
+     */
+    quickParams?: readonly (keyof P & string)[];
+    /**
+     * Working lines for the manual, written exactly as an author would type them.
+     *
+     * Not translated: a command line is keywords and names, English in every locale (bible B11), and a
+     * localized example would teach a language the parser does not speak.
+     *
+     * `specs.test.ts` runs every one of these through parse → resolve → build against the suite's
+     * fixture project, so an example that stopped being legal fails the suite instead of teaching an
+     * author a line that no longer works. Use the fixture's names (`Alice`, `forest_day`, `gold`, …).
+     */
+    examples?: readonly string[];
 };
 
 /**
@@ -151,23 +179,31 @@ export function secondsParam(hint = "duration"): StoryCommandParamSpec {
     return { aliases: ["duration"], hint, type: { kind: "number", min: 0 } };
 }
 
+/** The `at=` word list (bible §1.2). Exported so a positional placement slot spells the same three words. */
+export const PLACEMENT_OPTIONS = [{ value: "left" }, { value: "center" }, { value: "right" }] as const;
+
 /** `at=` - a placement. */
 export function placementParam(): StoryCommandParamSpec {
     return {
         aliases: ["pos"],
         hint: "placement",
-        type: { kind: "enum", options: [{ value: "left" }, { value: "center" }, { value: "right" }] },
+        type: { kind: "enum", options: PLACEMENT_OPTIONS },
     };
 }
 
-/** A positional reference to something already on stage, or a character - the generic verbs' subject. */
+/**
+ * A positional reference to something already on stage, or a character - the generic verbs' subject.
+ *
+ * `accepts` is load-bearing twice over: resolution dispatches on it, and the sidebar files the command
+ * under every subject it names (§4.2). Widening it therefore adds menu entries as well as legal lines.
+ */
 export function targetParam(
-    accepts: readonly ("character" | "image" | "text" | "layer" | "video" | "audio")[],
-    options?: { core?: boolean; skippable?: boolean },
+    accepts: readonly StoryCommandTargetKind[],
+    options?: { core?: boolean; skippable?: boolean; fallbackKind?: StoryCommandStageObjectKind },
 ): StoryCommandParamSpec {
     return {
         hint: "target",
-        type: { kind: "target", accepts },
+        type: { kind: "target", accepts, ...(options?.fallbackKind ? { fallbackKind: options.fallbackKind } : {}) },
         positional: true,
         ...(options?.core ? { core: true } : {}),
         ...(options?.skippable ? { skippable: true } : {}),

@@ -43,6 +43,7 @@ import {
     type BuildDialogState,
 } from "./buildDialogState";
 import { BuildIconRow } from "./BuildIconRow";
+import { PROJECT_ICON_TARGETS } from "@shared/types/projectIcons";
 
 const SECTIONS: BuildPreflightSection[] = ["targets", "identity", "content", "output"];
 
@@ -437,8 +438,8 @@ function IdentitySection({
             <Field label={t("build.identity.icons")} align="start">
                 <div>
                     <div className="flex gap-2">
-                        {DESKTOP_PLATFORMS.map(platform => (
-                            <BuildIconRow key={platform} platform={platform} onClick={onEditIcons} />
+                        {PROJECT_ICON_TARGETS.map(target => (
+                            <BuildIconRow key={target} target={target} onClick={onEditIcons} />
                         ))}
                     </div>
                     <p className="mt-1.5 text-2xs text-fg-subtle">{t("build.identity.iconsHint")}</p>
@@ -614,6 +615,14 @@ export async function openBuildDialog(workspace: Workspace): Promise<void> {
         openBuildInProgressDialog(uiService, buildService);
         return;
     }
+
+    // The dialog only describes what the package will contain, and the pipeline
+    // reads the manifest from disk - so this has to too. The cached copy only
+    // tracks writes this window made, which let the Content section keep
+    // reporting encrypted assets after the setting was turned off elsewhere.
+    // Best-effort: an unreadable manifest falls back to the cache rather than
+    // blocking the dialog, and preflight still judges the file itself.
+    await projectService.reloadProjectConfig().catch(() => undefined);
 
     const projectConfig = projectService.getProjectConfig();
     const projectPath = context.project.getConfig().projectPath;

@@ -29,6 +29,8 @@ import {
 import { ProjectNameConvention } from "../../project/nameConvention";
 import { Service } from "../Service";
 import { IStoryService, Services, WorkspaceContext, type StoryPluginActionRegistration } from "../services";
+import { DEFAULT_AUTOSAVE_DELAY_MS, DEFAULT_AUTOSAVE_MAX_WAIT_MS, DebouncedSaver } from "../autosave/DebouncedSaver";
+import { registerAutoSaver } from "../autosave/SaveStatusService";
 import { FileSystemService } from "../core/FileSystem";
 import { ProjectService } from "../core/ProjectService";
 import { UuidService } from "../core/UuidService";
@@ -90,8 +92,12 @@ export class StoryService extends Service<StoryService> implements IStoryService
     private dirty = false;
     private revision = 0;
     private lastSavedRevision = 0;
-    private autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
-    private readonly autoSaveDelay = 800;
+    private readonly autoSaver = new DebouncedSaver({
+        delayMs: DEFAULT_AUTOSAVE_DELAY_MS,
+        maxWaitMs: DEFAULT_AUTOSAVE_MAX_WAIT_MS,
+        save: () => this.flush(),
+        onError: err => console.warn("[StoryService] auto-save failed", err),
+    });
     private readonly storyAssetLocks = new Map<StoryId, Map<string, StoryAssetLockEntry>>();
     private readonly pluginActions = new Map<string, StoryPluginActionRegistration>();
 
@@ -101,6 +107,7 @@ export class StoryService extends Service<StoryService> implements IStoryService
         const uuidService = ctx.services.get<UuidService>(Services.Uuid);
         const assetsService = ctx.services.get<AssetsService>(Services.Assets);
         await depend([filesystemService, projectService, uuidService, assetsService]);
+        await registerAutoSaver(ctx, depend, "story", "workspace.shell.save.stores.story", this.autoSaver);
 
         await this.ensureStoryDirs();
         await this.loadLibrary();
@@ -266,11 +273,7 @@ export class StoryService extends Service<StoryService> implements IStoryService
     }
 
     public async flushPendingChanges(): Promise<void> {
-        if (this.autoSaveTimer) {
-            clearTimeout(this.autoSaveTimer);
-            this.autoSaveTimer = null;
-        }
-        await this.flush();
+        await this.autoSaver.flush();
     }
 
     public async reloadStory(storyId: StoryId): Promise<StoryDocument> {
@@ -843,7 +846,13 @@ export class StoryService extends Service<StoryService> implements IStoryService
         this.mutateDocument(storyId, document => {
             const found = findDeclarationBlock(document, variableId);
             if (!found) return;
-            mutate(found.block.payload);
+            // Reassign the payload rather than mutating it in place, so a fresh reference marks the edit:
+            // `updateBlockPayload` (the other write path) already reassigns, and the inspector bridge's
+            // republish gate (WI-0) compares payload identity — an in-place mutation would slip past it,
+            // leaving an open declaration inspector stale after a rename/retype from the Variables panel.
+            const nextPayload = { ...found.block.payload };
+            mutate(nextPayload);
+            found.block.payload = nextPayload;
             changed = true;
         });
         return changed;
@@ -980,6 +989,22 @@ export class StoryService extends Service<StoryService> implements IStoryService
         });
     }
 
+    /** Set or clear a block's compiled-out flag (schema v7). Clearing deletes the field so an enabled block stays clean. */
+    public setBlockDisabled(storyId: StoryId, sceneId: StorySceneId, blockId: StoryBlockId, disabled: boolean): void {
+        this.mutateDocument(storyId, document => {
+            const scene = this.getSceneOrThrow(document, sceneId);
+            const block = scene.blocks[blockId];
+            if (!block) {
+                return;
+            }
+            if (disabled) {
+                block.disabled = true;
+            } else {
+                delete block.disabled;
+            }
+        });
+    }
+
     public replaceScene(storyId: StoryId, sceneId: StorySceneId, scene: StoryScene): void {
         this.mutateDocument(storyId, document => {
             this.getSceneOrThrow(document, sceneId);
@@ -1043,15 +1068,7 @@ export class StoryService extends Service<StoryService> implements IStoryService
     }
 
     private scheduleAutoSave(): void {
-        if (this.autoSaveTimer) {
-            clearTimeout(this.autoSaveTimer);
-        }
-        this.autoSaveTimer = setTimeout(() => {
-            this.autoSaveTimer = null;
-            void this.flush().catch(err => {
-                console.warn("[StoryService] auto-save failed", err);
-            });
-        }, this.autoSaveDelay);
+        this.autoSaver.schedule();
     }
 
     private async flush(): Promise<void> {

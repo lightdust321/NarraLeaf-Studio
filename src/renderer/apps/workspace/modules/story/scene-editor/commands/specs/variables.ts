@@ -8,7 +8,7 @@ import { defineStoryCommand, type ResolvedArgsOf, type StoryCommandParamSpec, ty
 
 /**
  * Variables: `/set` and its sugars `/inc` `/dec` `/toggle` `/reset`, plus the three declarations
- * `/local` `/var` `/persis`.
+ * `/local` `/save` `/global`.
  *
  * The sugars all lower to the identical `setVariable` block `/set` builds - they differ only in the
  * expression they synthesize - so the compiler and inspector see one shape. The declarations build no
@@ -79,6 +79,7 @@ export const set = defineStoryCommand({
     id: "set",
     token: "set",
     category: "data",
+    examples: ["/set gold 100", "/set gold gold + 1", "/set met true"],
     params: {
         variable: VARIABLE,
         value: { hint: "expressionValue", type: { kind: "expression", assignTo: "variable" }, positional: true, greedy: true, core: true },
@@ -123,6 +124,7 @@ export const inc = defineStoryCommand({
     token: "inc",
     aliases: ["add"],
     category: "data",
+    examples: ["/inc gold", "/inc gold 5"],
     params: {
         variable: VARIABLE,
         by: { hint: "amount", type: { kind: "expression" }, positional: true, greedy: true },
@@ -135,6 +137,7 @@ export const dec = defineStoryCommand({
     token: "dec",
     aliases: ["sub"],
     category: "data",
+    examples: ["/dec gold 5"],
     params: {
         variable: VARIABLE,
         by: { hint: "amount", type: { kind: "expression" }, positional: true, greedy: true },
@@ -147,6 +150,7 @@ export const toggle = defineStoryCommand({
     token: "toggle",
     aliases: ["flip"],
     category: "data",
+    examples: ["/toggle met"],
     params: { variable: VARIABLE },
     build(args, ctx) {
         const { block, base, payload, self, name } = setVariableBase(ctx.generateId, args.variable);
@@ -164,6 +168,7 @@ export const reset = defineStoryCommand({
     id: "reset",
     token: "reset",
     category: "data",
+    examples: ["/reset gold"],
     params: { variable: VARIABLE },
     build(args, ctx) {
         const { block, base, payload } = setVariableBase(ctx.generateId, args.variable);
@@ -199,7 +204,7 @@ export function defaultForType(valueType: StoryVariableValueType): StoryLiteralV
 // ---------------------------------------------------------------------------
 
 /**
- * The params every `/local` `/var` `/persis` line takes - identical across all three, because the
+ * The params every `/local` `/save` `/global` line takes - identical across all three, because the
  * only thing that differs between them is the scope, and the scope is the command name.
  *
  * `default` is a {@link StoryCommandParamType constant}, not an expression: a declaration runs once,
@@ -317,26 +322,40 @@ export const declareLocal = defineStoryCommand({
     token: "local",
     aliases: ["scenevar"],
     category: "data",
+    examples: ["/local hp 100", "/local hp 100 type=number desc='Player health'"],
     params: declarationParams(),
     build: buildDeclaration("scene"),
     validate: validateDeclaration("scene"),
 });
 
+/**
+ * `/save`, not `/var` (§3.6): `var` is every programming language's word for "a variable", so an
+ * author reaches for it to declare a variable of ANY scope - the strongest intuition trap in the whole
+ * set. `/var` stays as an alias, because muscle memory and every existing note that spells it must
+ * keep resolving.
+ *
+ * The token is reserved for this and nothing else (§12.5): **`/save` declares a save-scoped variable;
+ * triggering a save is not a story command and will not become one** - saving is a runtime/UI concern,
+ * and a later `/save` meaning "write a save file" would silently re-point every line already using it.
+ */
 export const declareVar = defineStoryCommand({
     id: "declareVar",
-    token: "var",
-    aliases: ["savedvar"],
+    token: "save",
+    aliases: ["var", "savedvar"],
     category: "data",
+    examples: ["/save chapter 1 type=number"],
     params: declarationParams(),
     build: buildDeclaration("saved"),
     validate: validateDeclaration("saved"),
 });
 
+/** `/global`, not `/persis` (§3.6): `persis` is a truncation, not a word - there is nothing to guess. */
 export const declarePersis = defineStoryCommand({
     id: "declarePersis",
-    token: "persis",
-    aliases: ["persistent", "global"],
+    token: "global",
+    aliases: ["persis", "persistent"],
     category: "data",
+    examples: ["/global seenIntro false type=boolean"],
     params: declarationParams(),
     build: buildDeclaration("persistent"),
     validate: validateDeclaration("persistent"),

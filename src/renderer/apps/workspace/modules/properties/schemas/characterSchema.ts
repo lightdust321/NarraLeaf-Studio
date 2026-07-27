@@ -6,6 +6,7 @@ import {
     createPropertyEditorSchema,
 } from "../framework";
 import type { Translator } from "@shared/i18n";
+import { CharacterAvatarField } from "../fields/CharacterAvatarField";
 
 /** Translator function, threaded into schema builders since they run outside React. */
 type TranslateFn = Translator["t"];
@@ -16,7 +17,8 @@ type TranslateFn = Translator["t"];
 export interface CharacterEditorContext {
     character: Character;
     thumbnailUrl: string | null;
-    forms: Array<{ name: string }>;
+    /** A preset character's poses; empty for a layered one, whose default is per axis. */
+    poses: Array<{ id: string; name: string }>;
 }
 
 /**
@@ -77,20 +79,30 @@ export const characterPropertySchema = (t: TranslateFn) =>
             order: 40,
         },
         {
-            id: "defaultForm",
+            id: "defaultPose",
             type: "select",
-            label: t("characters.properties.defaultForm"),
-            placeholder: t("characters.properties.selectDefaultForm"),
+            label: t("characters.properties.defaultPose"),
+            placeholder: t("characters.properties.selectDefaultPose"),
+            // A layered character has no poses at all - what it starts in is one default tag per
+            // axis, set beside the axes in the editor - so the row is absent rather than empty.
+            hidden: (ctx) => ctx.character.profile.appearance.getKind() !== "preset",
             options: (ctx): SelectOption[] => [
-                { value: "", label: t("characters.properties.followFirstForm") },
-                ...ctx.forms.map((form) => ({ value: form.name, label: form.name })),
+                { value: "", label: t("characters.properties.followFirstPose") },
+                ...ctx.poses.map((pose) => ({ value: pose.id, label: pose.name })),
             ],
-            getValue: (ctx) => ctx.character.profile.getProfile().defaultForm ?? "",
+            getValue: (ctx) => ctx.character.profile.appearance.getDefaultPoseId() ?? "",
             setValue: async (ctx, value) => {
                 const next = value === "" ? null : String(value);
-                ctx.character.profile.setDefaultForm(next);
+                ctx.character.profile.appearance.setDefaultPoseId(next);
             },
             order: 50,
+        },
+        {
+            id: "defaultAvatar",
+            type: "custom",
+            label: t("characters.properties.defaultAvatar"),
+            component: CharacterAvatarField,
+            order: 60,
         },
     ],
     showSavingIndicator: false,

@@ -31,6 +31,10 @@ export const settings = {
             label: "Sync",
             description: "Local backup cadence and synchronization helpers.",
         },
+        plugins: {
+            label: "Plugins",
+            description: "Plugin store and registry.",
+        },
         advanced: {
             label: "Advanced",
             description: "Telemetry, developer helpers and experimental toggles.",
@@ -79,15 +83,49 @@ export const settings = {
             label: "Story editor font",
             description: "Typeface used for story text in the scene editor.",
         },
+        editorSurfaceOpacity: {
+            label: "Editor surface opacity",
+            description:
+                "Opacity of the reading surfaces behind story text, inspector fields, and the Dev Mode debug panel.",
+        },
         maxActiveEditors: {
             label: "Maximum active editors",
             description:
                 "How many editor tabs stay loaded at once so their scroll position and focus are preserved when you switch between them ({min}–{max}). Tabs beyond this reload when reopened.",
         },
+        blueprintDragConnectExecOutput: {
+            label: "Drag from execution output pins to create nodes",
+            description:
+                "Dragging off an execution (next) output pin onto empty canvas opens a menu of compatible nodes and connects the new node automatically.",
+        },
+        blueprintDragConnectDataOutput: {
+            label: "Drag from data output pins to create nodes",
+            description:
+                "Dragging off a data output pin onto empty canvas opens a menu of nodes that accept that value type and connects the new node automatically.",
+        },
+        blueprintDragConnectInput: {
+            label: "Drag from input pins to create nodes",
+            description:
+                "Dragging off an input pin onto empty canvas opens a menu of compatible nodes and wires the new node's output into that input.",
+        },
+        slashAtAlias: {
+            label: "Use “@” to open the action creator",
+            description: "Avoids the clash between / and 、 in Chinese input methods.",
+        },
         electronMirror: {
             label: "Electron download mirror",
             description:
                 "Mirror URL for downloading Electron when building games for other platforms. Leave empty to use the official source.",
+        },
+        pluginRegistryUrl: {
+            label: "Registry URL",
+            description:
+                "Registry index URL for the plugin store. Leave empty to use the official NarraLeaf registry.",
+        },
+        uiTemplateRegistryUrl: {
+            label: "UI template registry URL",
+            description:
+                "Registry index URL for the UI template store. Leave empty to use the official NarraLeaf registry.",
         },
         confirmBeforeClose: {
             label: "Confirm before closing a workspace",

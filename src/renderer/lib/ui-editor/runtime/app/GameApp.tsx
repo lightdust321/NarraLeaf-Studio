@@ -23,6 +23,10 @@ import {
 import type { UISurface } from "@shared/types/ui-editor/document";
 import { toBlueprintImageAsset, type BlueprintImageAsset } from "@shared/types/blueprint/valueTypes";
 import {
+    clearCharacterAvatarAssets,
+    registerCharacterAvatarAssets,
+} from "@/lib/ui-editor/runtime/characterAvatarAssets";
+import {
     BLUEPRINT_GAME_NAMETAG_STATE_KEY,
     BLUEPRINT_GAME_TEXT_READ_STATE_KEY,
     BLUEPRINT_TEXT_READ_PERSISTENCE_KEY,
@@ -65,8 +69,10 @@ import {
 } from "@/lib/ui-editor/runtime/game/storyCompiler";
 import { computeStoryStageSnapshot } from "@/lib/ui-editor/runtime/game/storyStageSnapshot";
 import { sceneVariableDefs, savedVariableDefs } from "@shared/types/story";
-import { resolveDefaultLaunchScene } from "@/lib/ui-editor/runtime/game/resolveDefaultLaunchScene";
+import { resolveStagePreloadTarget } from "@/lib/ui-editor/runtime/game/resolveDefaultLaunchScene";
 import { NlrStageLayer, type NlrStageSession } from "@/lib/ui-editor/runtime/game/NlrStageLayer";
+import { RuntimePluginOverlayLayer } from "@/lib/ui-editor/runtime/plugins/RuntimePluginOverlayLayer";
+import type { RuntimePluginHostController } from "@/lib/ui-editor/runtime/plugins/runtimePluginHostController";
 import {
     clearDevModeSavePreviewImages,
     registerDevModeSavePreviewImage,
@@ -78,7 +84,13 @@ import {
 } from "./AppSurfaceLayer";
 import type { ChoiceSlotRuntime } from "./ChoiceSlotSurface";
 import type { GameUiSlotHostOptions } from "./StageSlotSurfaceShell";
-import { createGameUiSlotComponents, createLiveGameUiCallbacks, createNlrGameWithGameUi } from "./gameUiSlots";
+import {
+    createGameUiSlotComponents,
+    createLiveGameUiCallbacks,
+    createNlrGameWithGameUi,
+    fastForwardToNextChoice,
+    restoreLiveGameToHistory,
+} from "./gameUiSlots";
 import { applyWidgetRuntimePatch } from "./widgetRuntimePatches";
 import { clonePageProps } from "./pageProps";
 import { keyboardBlueprintPayload } from "./keyboardBlueprintPayload";
@@ -90,13 +102,35 @@ import {
     createTextReadTracker,
     type TextReadTracker,
 } from "./textReadTracker";
-import { waitForAnimationFrame } from "./frameTiming";
+import { withDeadline } from "./frameTiming";
 import { NavigationController } from "./navigation/NavigationController";
 import { useSurfaceNavigation } from "./navigation/useSurfaceNavigation";
 import type { AppNavEntry, HostAdapterBundle, OpenSurfaceOptions, PageProps, SurfaceStateAccessors } from "./types";
-import type { GameAppFrameContext, GameAppHost, GameAppOverlayContext } from "./GameAppHost";
+import type { GameAppFrameContext, GameAppHost, GameAppOverlayContext, GameAppStoryRuntimeBridge } from "./GameAppHost";
 
-const NLR_BOOT_PRELOAD_TIMEOUT_MS = 15_000;
+// Outer safety net: if the environment never comes up at all, start the surface system anyway
+// rather than sit on the loading step forever. Generous on purpose — it has to sit *outside*
+// STAGE_WARMUP_TIMEOUT_MS, because cutting a warm-up short is the one failure that shows up as
+// in-game stutter, and boot latency is explicitly not what this trades against.
+const NLR_BOOT_PRELOAD_TIMEOUT_MS = 45_000;
+// How long a mount waits for the first scene to be fetched and decoded. Long enough that a real
+// project's opening scene always finishes: a longer loading step is the cheaper cost, since the
+// alternative is the player paying for it on a button they just pressed. Bounded only so a broken
+// asset degrades to "start pays for it" instead of never starting.
+const STAGE_WARMUP_TIMEOUT_MS = 30_000;
+
+/**
+ * A pending mount or game entry that was abandoned because something took over: a newer bundle
+ * revision, a quit, a session change. Whatever superseded it now owns the environment, so this is
+ * ordinary control flow and not a broken runtime — reporting it as an error made routine hot reloads
+ * look like failures ("NLR hot reload restart failed") while the newer session was coming up fine.
+ */
+class NlrSessionSupersededError extends Error {
+    constructor(reason: string) {
+        super(reason);
+        this.name = "NlrSessionSupersededError";
+    }
+}
 
 export type GameAppNavEntry = AppNavEntry;
 
@@ -128,6 +162,14 @@ export type GameAppProps = {
     renderPlaceholder?: () => ReactNode;
     /** Host overlays (e.g. debug tools) rendered as siblings above the frame. */
     renderOverlays?: (ctx: GameAppOverlayContext) => ReactNode;
+    /**
+     * Runtime plugin capability backends for this environment. The shell builds
+     * it before the plugins load (setup runs during boot); GameApp attaches the
+     * live blueprint runtime and NarraLeaf session to it as they come up, and
+     * renders the plugins' overlays. Absent for hosts that load no plugins (the
+     * workspace story preview).
+     */
+    pluginHost?: RuntimePluginHostController;
 };
 
 /**
@@ -138,13 +180,23 @@ export type GameAppProps = {
  * differ only in the injected GameAppHost.
  */
 export function GameApp(props: GameAppProps): ReactNode {
-    const { host, rendererRegistry, getScale, renderFrame, renderPlaceholder, renderOverlays } = props;
+    const { host, rendererRegistry, getScale, renderFrame, renderPlaceholder, renderOverlays, pluginHost } = props;
     const bundle = host.bundle;
     const core = useBlueprintRuntimeCore(bundle, {
         persistenceAdapter: host.persistenceAdapter,
         onDebugEvent: host.onDebugEvent,
         disposeMessage: host.disposeMessage,
     });
+    // Runtime plugins reach story variables and the player's language through the
+    // blueprint runtime, so those capabilities only become real once it exists.
+    // Re-attaches on a bundle swap (Dev Mode live reload); the plugins' own
+    // subscriptions live on the controller and are untouched by it.
+    useEffect(() => {
+        if (!pluginHost || !core) {
+            return;
+        }
+        return pluginHost.attachRuntime({ scope: core.scopeBridge, bundle });
+    }, [bundle, core, pluginHost]);
     // First-launch language pick: when no stored locale is valid for this project,
     // match the system language against the configured locales and persist it.
     // The stored value stays authoritative afterwards (player choice wins).
@@ -241,6 +293,12 @@ export function GameApp(props: GameAppProps): ReactNode {
     const gameEnteredRef = useRef(false);
     // Resolves when the environment is initialised (gameReady dispatched), gating the surface system.
     const pendingEnvReadyRef = useRef(new Map<string, { resolve: () => void; reject: (error: Error) => void }>());
+    // Resolves when the mounted session's first-scene assets are fetched and decoded (the stage
+    // layer's `onEnvironmentReady`). The boot step waits on it so the cost is paid behind the
+    // loading screen rather than between "Start Game" and the first painted frame; `enterMountedGame`
+    // waits on it too, for the paths that enter without going through boot.
+    const pendingAssetsReadyRef = useRef(new Map<string, { resolve: () => void }>());
+    const stageWarmupRef = useRef<{ sessionId: string; promise: Promise<void> } | null>(null);
     const startStoryInGameRef = useRef<
         ((request: DevModeStartStoryRequest, options?: { forceReinit?: boolean }) => Promise<void>) | null
     >(null);
@@ -253,6 +311,14 @@ export function GameApp(props: GameAppProps): ReactNode {
     const nlrDialogVirtualClickTargetRef = useRef<HTMLElement | null>(null);
     const nlrCharacterPromptTokenRef = useRef<{ cancel(): void } | null>(null);
     const nlrPreferenceTokenRef = useRef<{ cancel(): void } | null>(null);
+    // Play head + call-stack introspection (Dev Mode story-runtime panel). The current-action token
+    // is re-bound to whichever LiveGame is live; `currentActionListenersRef` is a stable fan-out so
+    // panel subscriptions survive relaunches. `nlrCompiledRef` mirrors the mounted session's compiled
+    // story (action bindings + variable namespace names) for the bridge to read at call time.
+    const nlrCurrentActionTokenRef = useRef<{ cancel(): void } | null>(null);
+    const currentActionIdRef = useRef<string | null>(null);
+    const currentActionListenersRef = useRef<Set<(actionId: string | null) => void>>(new Set());
+    const nlrCompiledRef = useRef<CompiledNlrStory | null>(null);
     const textReadTrackerRef = useRef<TextReadTracker | null>(null);
     const preferenceSnapshotRef = useRef<Record<string, unknown>>({});
     const dispatchPreferenceChangeRef = useRef<
@@ -321,6 +387,11 @@ export function GameApp(props: GameAppProps): ReactNode {
         gameReadyFiredRef.current = null;
         nlrLiveGameRef.current = null;
         nlrLiveGameSessionIdRef.current = null;
+        stageWarmupRef.current = null;
+        nlrCurrentActionTokenRef.current?.cancel();
+        nlrCurrentActionTokenRef.current = null;
+        currentActionIdRef.current = null;
+        nlrCompiledRef.current = null;
         gameEnteredRef.current = false;
         setNlrPreloadDone(false);
         setNlrSession(null);
@@ -476,6 +547,10 @@ export function GameApp(props: GameAppProps): ReactNode {
         pendingGameStartsRef.current.clear();
         pendingEnvReadyRef.current.forEach(pending => pending.reject(gameError));
         pendingEnvReadyRef.current.clear();
+        // A warm-up that will never report in is *resolved*, not rejected: it is an optimisation,
+        // and a superseded or broken preload must not stall a boot or a game start.
+        pendingAssetsReadyRef.current.forEach(pending => pending.resolve());
+        pendingAssetsReadyRef.current.clear();
     }, []);
 
     const clearCurrentDialogNametag = useCallback(() => {
@@ -537,6 +612,13 @@ export function GameApp(props: GameAppProps): ReactNode {
         return nlrLiveGameRef.current;
     }, [nlrSession?.id]);
 
+    // Read through the *mounted* session's compile, never a captured one: a recompile mints new
+    // avatar URLs, and an inverse from the previous compile would answer with a stale asset id.
+    const resolveAvatarAssetId = useCallback(
+        (url: string): string | null => nlrCompiledRef.current?.avatarAssetIdByUrl.get(url) ?? null,
+        [],
+    );
+
     const {
         getCurrentNametag,
         getNotificationsInGame,
@@ -561,12 +643,148 @@ export function GameApp(props: GameAppProps): ReactNode {
         dialogVirtualClickTargetRef: nlrDialogVirtualClickTargetRef,
     }), [requireActiveLiveGame]);
 
+    const fastForwardToNextChoiceInGame = useCallback(async (): Promise<void> => {
+        const liveGame = requireActiveLiveGame("Skip To Next Choice");
+        await fastForwardToNextChoice(liveGame, choiceRuntimeRef);
+    }, [requireActiveLiveGame]);
+
+    // Read/write bridge over the running story runtime for the Dev Mode story-runtime panel. Fully
+    // ref-backed so its identity is stable across renders and relaunches; every method degrades to
+    // null / no-op / reject when no game is running.
+    const storyRuntime = useMemo<GameAppStoryRuntimeBridge>(() => ({
+        getStoryContext: () => {
+            const request = activeStoryRequestRef.current;
+            return request
+                ? {
+                    storyId: request.storyId,
+                    sceneId: request.sceneId,
+                    startBlockId: request.startBlockId,
+                    snapshotId: request.snapshotId,
+                }
+                : null;
+        },
+        getActionIdBindings: () => nlrCompiledRef.current?.actionIdBindings ?? [],
+        getVariableNamespaces: () => ({
+            saved: nlrCompiledRef.current?.savedNamespaceName || null,
+            sceneLocal: nlrCompiledRef.current?.sceneLocalNamespaceNames ?? {},
+        }),
+        getCurrentActionId: () => currentActionIdRef.current,
+        subscribeCurrentAction: listener => {
+            currentActionListenersRef.current.add(listener);
+            return () => {
+                currentActionListenersRef.current.delete(listener);
+            };
+        },
+        getStackSnapshot: () => {
+            const liveGame = nlrLiveGameRef.current;
+            if (!liveGame) {
+                return null;
+            }
+            try {
+                return liveGame.getStackSnapshot();
+            } catch {
+                return null;
+            }
+        },
+        readStorableNamespace: name => {
+            const liveGame = nlrLiveGameRef.current;
+            if (!liveGame || !name) {
+                return null;
+            }
+            try {
+                const storable = liveGame.getStorable();
+                if (!storable.hasNamespace(name)) {
+                    return null;
+                }
+                const namespace = storable.getNamespace(name);
+                const values: Record<string, unknown> = {};
+                for (const [key, value] of namespace.entries()) {
+                    values[String(key)] = value;
+                }
+                return values;
+            } catch {
+                return null;
+            }
+        },
+        writeStorableValue: (name, key, value) => {
+            const liveGame = nlrLiveGameRef.current;
+            if (!liveGame || !name) {
+                return false;
+            }
+            try {
+                const storable = liveGame.getStorable();
+                if (!storable.hasNamespace(name)) {
+                    return false;
+                }
+                storable.getNamespace(name).set(key, value as never);
+                return true;
+            } catch {
+                return false;
+            }
+        },
+        getPlayedBlockTokens: () => {
+            const liveGame = nlrLiveGameRef.current;
+            const bindings = nlrCompiledRef.current?.actionIdBindings;
+            if (!liveGame || !bindings?.length) {
+                return {};
+            }
+            try {
+                // Backlog entries carry the very Action object the compiler bound, so the block is
+                // resolved by identity — no id parsing, and immune to a story compiled with more
+                // than one copy of a scene (a row-precise launch compiles the entry scene twice).
+                // Keyed by identity, so the map is typed by reference rather than by the binding's
+                // narrower Action union (the backlog hands back the base `Action`).
+                const blockByAction = new Map<unknown, string>(
+                    bindings.map(binding => [binding.action, binding.blockId]),
+                );
+                const tokens: Record<string, string> = {};
+                for (const entry of liveGame.getHistory()) {
+                    const blockId = blockByAction.get(entry.action);
+                    // A pending line is still being played; it has no usable restore snapshot yet.
+                    if (!blockId || entry.isPending === true || entry.snapshot == null || !entry.token) {
+                        continue;
+                    }
+                    // Last write wins: a re-entered row restores to its most recent visit.
+                    tokens[blockId] = entry.token;
+                }
+                return tokens;
+            } catch {
+                return {};
+            }
+        },
+        restoreToHistoryToken: token => {
+            const liveGame = nlrLiveGameRef.current;
+            if (!liveGame) {
+                return false;
+            }
+            try {
+                return restoreLiveGameToHistory(liveGame, token);
+            } catch {
+                return false;
+            }
+        },
+        relaunch: async ({ sceneId, startBlockId, snapshotId }) => {
+            const request = activeStoryRequestRef.current;
+            if (!request) {
+                throw new Error("Relaunch: no active story");
+            }
+            const start = startStoryInGameRef.current;
+            if (!start) {
+                throw new Error("Relaunch: runtime is not ready");
+            }
+            await start(
+                { storyId: request.storyId, sceneId: sceneId ?? request.sceneId, startBlockId, snapshotId },
+                { forceReinit: true },
+            );
+        },
+    }), []);
+
     const quitGame = useCallback(async (surfaceId: string): Promise<void> => {
         const targetSurfaceId = String(surfaceId ?? "").trim();
         if (!targetSurfaceId) {
             throw new Error("Quit Game: surfaceId is required");
         }
-        rejectPendingGameStarts(new Error("Quit Game"));
+        rejectPendingGameStarts(new NlrSessionSupersededError("Quit Game"));
         activeStoryRequestRef.current = null;
         activeStoryRevisionRef.current = null;
         gameEnteredRef.current = false;
@@ -574,12 +792,18 @@ export function GameApp(props: GameAppProps): ReactNode {
         nlrCharacterPromptTokenRef.current = null;
         nlrPreferenceTokenRef.current?.cancel();
         nlrPreferenceTokenRef.current = null;
+        nlrCurrentActionTokenRef.current?.cancel();
+        nlrCurrentActionTokenRef.current = null;
+        currentActionIdRef.current = null;
+        nlrCompiledRef.current = null;
+        clearCharacterAvatarAssets();
         detachTextReadTracker();
         preferenceSnapshotRef.current = {};
         nlrDialogVirtualClickTargetRef.current = null;
         gameReadyFiredRef.current = null;
         nlrLiveGameRef.current = null;
         nlrLiveGameSessionIdRef.current = null;
+        stageWarmupRef.current = null;
         choiceRuntimeRef.current = null;
         clearCurrentDialogNametag();
         setGameStageVisible(false);
@@ -604,7 +828,10 @@ export function GameApp(props: GameAppProps): ReactNode {
             }
         }
         await host.saveStore.write(id, liveGame.serialize(), capture, metadata);
-    }, [host.saveStore, reportSaveCaptureFailure, requireActiveLiveGame]);
+        // Host-side, after the write landed: every shell reports it the same way,
+        // and a failed write never announces a save that does not exist.
+        pluginHost?.emitSaveWritten(id);
+    }, [host.saveStore, pluginHost, reportSaveCaptureFailure, requireActiveLiveGame]);
 
     const loadSave = useCallback(async (id: string) => {
         const liveGame = requireActiveLiveGame("Load Save");
@@ -623,6 +850,20 @@ export function GameApp(props: GameAppProps): ReactNode {
     const deleteSave = useCallback(async (id: string) => {
         await host.saveStore.remove(id);
     }, [host.saveStore]);
+
+    // `saves.write` for runtime plugins: the very same paths the Save Game /
+    // Load Save nodes take, so a plugin save is indistinguishable from an
+    // authored one. Screenshots are left off — the plugin API takes no capture
+    // flag, and a capture the caller never asked for is a cost, not a default.
+    useEffect(() => {
+        if (!pluginHost) {
+            return;
+        }
+        return pluginHost.attachSaveActions({
+            write: (id, metadata) => writeSave(id, metadata),
+            load: id => loadSave(id),
+        });
+    }, [loadSave, pluginHost, writeSave]);
 
     const listSaveIds = useCallback(async (): Promise<string[]> => {
         return host.saveStore.listIds();
@@ -719,6 +960,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             animations: bundle.storyLibrary?.animations,
             resolveAssetUrl: host.resolveStoryAssetUrl,
             blueprintDocument: bundle.ui.localBlueprints,
+            persistentVariables: bundle.ui.persistentVariables,
             persistence: core
                 ? {
                       get: key => core.scopeBridge.persistenceGet(key),
@@ -769,7 +1011,7 @@ export function GameApp(props: GameAppProps): ReactNode {
         if (!activeSurface || !core) {
             throw new Error("Start Game: active surface is not available");
         }
-        rejectPendingGameStarts(new Error("NLR environment superseded by a newer session"));
+        rejectPendingGameStarts(new NlrSessionSupersededError("NLR environment superseded by a newer session"));
         activeStoryRequestRef.current = options.storyRequest;
         activeStoryRevisionRef.current = bundle.revision;
         gameEnteredRef.current = false;
@@ -801,6 +1043,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             getHistoryInGame,
             restoreHistoryInGame,
             getCurrentNametag,
+            resolveAvatarAssetId,
             getNotificationsInGame,
             getChoiceCountInGame,
             isNvlModeInGame,
@@ -842,10 +1085,33 @@ export function GameApp(props: GameAppProps): ReactNode {
         const environmentReady = new Promise<void>((resolve, reject) => {
             pendingEnvReadyRef.current.set(sessionId, { resolve, reject });
         });
+        // The first scene's assets, warmed while this mount is still hidden behind the host's
+        // loading step. Bounded: a slow or broken asset degrades to the old behaviour (paid on
+        // entry) instead of holding the boot open.
+        const assetsReady = withDeadline(
+            new Promise<void>(resolve => {
+                pendingAssetsReadyRef.current.set(sessionId, { resolve });
+            }),
+            STAGE_WARMUP_TIMEOUT_MS,
+            () => {
+                pendingAssetsReadyRef.current.delete(sessionId);
+                host.log(
+                    "warning",
+                    `[${host.id}] first-scene preload did not finish in ${STAGE_WARMUP_TIMEOUT_MS}ms; `
+                    + "continuing without a warm stage",
+                );
+            },
+        );
+        stageWarmupRef.current = { sessionId, promise: assetsReady };
         setGameStageVisible(false);
         clearGameHiddenStudioPages();
         gameReadyFiredRef.current = null;
         nlrLiveGameRef.current = null;
+        nlrCurrentActionTokenRef.current?.cancel();
+        nlrCurrentActionTokenRef.current = null;
+        currentActionIdRef.current = null;
+        nlrCompiledRef.current = compiled;
+        registerCharacterAvatarAssets(compiled.avatarAssetIdByUrl);
         choiceRuntimeRef.current = null;
         setNlrSession({
             id: sessionId,
@@ -856,6 +1122,10 @@ export function GameApp(props: GameAppProps): ReactNode {
             onStageNode,
         });
         await environmentReady;
+        // Hold the mount open until the stage is warm. Callers mount either from boot (loading
+        // step on screen) or from a Start Game that could not fast-path, and both would otherwise
+        // reveal a stage that still has to fetch and decode its first scene.
+        await assetsReady;
         return sessionId;
     }, [
         activeSurface,
@@ -866,6 +1136,7 @@ export function GameApp(props: GameAppProps): ReactNode {
         deleteSave,
         getChoiceCountInGame,
         getCurrentNametag,
+        resolveAvatarAssetId,
         getGamePreferenceInGame,
         getHistoryInGame,
         getNotificationsInGame,
@@ -909,13 +1180,20 @@ export function GameApp(props: GameAppProps): ReactNode {
         if (!liveGame || !sessionId) {
             throw new Error("Start Game: game environment is not ready");
         }
+        // Normally already settled — the boot step waited on it. It can still be pending when the
+        // environment was mounted without a boot gate, and entering before the warm-up lands would
+        // put the fetch/decode right back on the start path.
+        if (stageWarmupRef.current?.sessionId === sessionId) {
+            await stageWarmupRef.current.promise;
+        }
         const sceneReady = new Promise<void>((resolve, reject) => {
             pendingGameStartsRef.current.set(sessionId, { resolve, reject });
         });
         liveGame.newGame();
         gameEnteredRef.current = true;
+        // `onFirstSceneReady` already ends on a painted frame (see waitForStageVisualReadyWithTimeout),
+        // so there is nothing left to wait for here: an extra frame only delays the UI's exit.
         await sceneReady;
-        await waitForAnimationFrame();
         setGameStageVisible(true);
         hideCurrentStudioPagesForGame();
     }, [hideCurrentStudioPagesForGame]);
@@ -1044,6 +1322,7 @@ export function GameApp(props: GameAppProps): ReactNode {
         });
         const bindingContext: SurfaceBlueprintBindingContext = {
             blueprintDocument: bundle.ui.localBlueprints,
+            persistentVariables: bundle.ui.persistentVariables,
             surfaceState: core.scopeBridge.getSurfaceStore(runtimeScopeId),
             debug: core.debug,
             coalescer: core.bindingDebugCoalescer,
@@ -1117,9 +1396,11 @@ export function GameApp(props: GameAppProps): ReactNode {
                 snapshotId: host.bootAction.snapshotId,
             });
         } else {
-            // Menu launch: initialise the environment (gameReady) and preheat the default
-            // scene, but do NOT enter the game — the player stays on the menu.
-            const defaultScene = resolveDefaultLaunchScene(bundle);
+            // Menu launch: initialise the environment (gameReady) and fully warm the scene the
+            // project's Start Game would enter — fetched and decoded — but do NOT enter the game;
+            // the player stays on the menu. Getting the target right is the whole point: a warm
+            // environment for the wrong scene has to be recompiled and remounted on start.
+            const defaultScene = resolveStagePreloadTarget(bundle);
             if (defaultScene) {
                 await initDefaultSceneEnvironment(defaultScene);
             } else {
@@ -1159,7 +1440,13 @@ export function GameApp(props: GameAppProps): ReactNode {
             try {
                 await runBootRef.current?.();
             } catch (err) {
-                if (!cancelled) {
+                if (cancelled) {
+                    // nothing to report; the effect was torn down
+                } else if (err instanceof NlrSessionSupersededError) {
+                    // A later mount owns the environment now, so this boot is done rather than
+                    // broken — and the guard stays set, because retrying it would fight that mount.
+                    host.log("info", `[${host.id}] NLR boot superseded: ${err.message}`);
+                } else {
                     nlrBootStartedRef.current = null;
                     host.log("error", normalizeError(err));
                 }
@@ -1274,6 +1561,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             },
             createBindingContext: input => ({
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 surfaceState: core.scopeBridge.getSurfaceStore(input.runtimeScopeId),
                 debug: core.debug,
                 coalescer: core.bindingDebugCoalescer,
@@ -1287,6 +1575,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                     dispatchSurfaceEvent: (command: { eventName: "surfaceInit" | "surfaceUnmount" | "beforeSurfaceExit" | "afterSurfaceEnter"; scopeId: string; surfaceId: string; allowClosedScopeExecution?: boolean }) => {
                         void dispatchSurfaceBlueprintEvent({
                             blueprintDocument: bundle.ui.localBlueprints,
+                            persistentVariables: bundle.ui.persistentVariables,
                             surfaceId: command.surfaceId,
                             runtimeScopeId: command.scopeId,
                             eventName: command.eventName,
@@ -1381,6 +1670,14 @@ export function GameApp(props: GameAppProps): ReactNode {
                     await startEmptyNlrEnvironment();
                 }
             } catch (err) {
+                if (err instanceof NlrSessionSupersededError) {
+                    // Another revision landed while this restart was in flight and has taken the
+                    // environment over. Expected when saves arrive in quick succession — and more
+                    // often now that a mount also waits for the stage to warm — so it is not a
+                    // failure to report.
+                    host.log("info", `[${host.id}] NLR hot reload restart superseded by a newer bundle revision`);
+                    return;
+                }
                 host.log("error", `[${host.id}] NLR hot reload restart failed: ${normalizeError(err)}`);
             }
         })();
@@ -1398,11 +1695,16 @@ export function GameApp(props: GameAppProps): ReactNode {
         }
         activeStoryRequestRef.current = null;
         activeStoryRevisionRef.current = null;
-        rejectPendingGameStarts(new Error("Runtime session changed"));
+        rejectPendingGameStarts(new NlrSessionSupersededError("Runtime session changed"));
         nlrCharacterPromptTokenRef.current?.cancel();
         nlrCharacterPromptTokenRef.current = null;
         nlrPreferenceTokenRef.current?.cancel();
         nlrPreferenceTokenRef.current = null;
+        nlrCurrentActionTokenRef.current?.cancel();
+        nlrCurrentActionTokenRef.current = null;
+        currentActionIdRef.current = null;
+        nlrCompiledRef.current = null;
+        clearCharacterAvatarAssets();
         detachTextReadTracker();
         preferenceSnapshotRef.current = {};
         nlrDialogVirtualClickTargetRef.current = null;
@@ -1431,6 +1733,10 @@ export function GameApp(props: GameAppProps): ReactNode {
         nlrCharacterPromptTokenRef.current = null;
         nlrPreferenceTokenRef.current?.cancel();
         nlrPreferenceTokenRef.current = null;
+        // Not nlrCompiledRef: mountNlrSession sets it for the new session before this fires.
+        nlrCurrentActionTokenRef.current?.cancel();
+        nlrCurrentActionTokenRef.current = null;
+        currentActionIdRef.current = null;
         detachTextReadTracker();
         preferenceSnapshotRef.current = {};
         nlrDialogVirtualClickTargetRef.current = null;
@@ -1439,7 +1745,10 @@ export function GameApp(props: GameAppProps): ReactNode {
         nlrLiveGameSessionIdRef.current = null;
         choiceRuntimeRef.current = null;
         clearCurrentDialogNametag();
-    }, [clearCurrentDialogNametag, detachTextReadTracker, nlrSession?.id]);
+        // The previous environment is gone; drop its engine subscriptions. The
+        // next onLiveGameReady re-attaches, and plugin listeners never move.
+        pluginHost?.detachSession();
+    }, [clearCurrentDialogNametag, detachTextReadTracker, nlrSession?.id, pluginHost]);
 
     useEffect(() => {
         if (!host.ready || !core || !hostAdapterBundle) {
@@ -1458,6 +1767,7 @@ export function GameApp(props: GameAppProps): ReactNode {
         const surfaceStore = core.scopeBridge.getSurfaceStore(hostAdapterBundle.runtimeScopeId);
         void dispatchGlobalBlueprintEvent({
             blueprintDocument: bundle.ui.localBlueprints,
+            persistentVariables: bundle.ui.persistentVariables,
             eventName: "appBoot",
             hostAdapter: hostAdapterBundle.hostAdapter,
             debug: core.debug,
@@ -1488,6 +1798,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             const surfaceStore = core.scopeBridge.getSurfaceStore(hostAdapterBundle.runtimeScopeId);
             void dispatchGlobalBlueprintEvent({
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 eventName,
                 eventPayload: payload,
                 eventControl,
@@ -1502,6 +1813,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                 }
                 return dispatchSurfaceBlueprintEvent({
                     blueprintDocument: bundle.ui.localBlueprints,
+                    persistentVariables: bundle.ui.persistentVariables,
                     surfaceId: activeSurface.id,
                     runtimeScopeId: hostAdapterBundle.runtimeScopeId,
                     eventName,
@@ -1537,6 +1849,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             const surfaceStore = core.scopeBridge.getSurfaceStore(hostAdapterBundle.runtimeScopeId);
             void dispatchGlobalBlueprintEvent({
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 eventName: "gamePreferenceChanged",
                 eventPayload,
                 hostAdapter: hostAdapterBundle.hostAdapter,
@@ -1546,6 +1859,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                 executionManager: core.executionManager,
             }).then(() => dispatchSurfaceBlueprintEvent({
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 surfaceId: activeSurface.id,
                 runtimeScopeId: hostAdapterBundle.runtimeScopeId,
                 eventName: "gamePreferenceChanged",
@@ -1574,6 +1888,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             const surfaceStore = core.scopeBridge.getSurfaceStore(hostAdapterBundle.runtimeScopeId);
             void dispatchGlobalBlueprintEvent({
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 eventName: "windowFullscreenChanged",
                 eventPayload,
                 hostAdapter: hostAdapterBundle.hostAdapter,
@@ -1583,6 +1898,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                 executionManager: core.executionManager,
             }).then(() => dispatchSurfaceBlueprintEvent({
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 surfaceId: activeSurface.id,
                 runtimeScopeId: hostAdapterBundle.runtimeScopeId,
                 eventName: "windowFullscreenChanged",
@@ -1595,6 +1911,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             })).then(() => dispatchWidgetsBlueprintEvent({
                 document: bundle.ui.uidoc,
                 blueprintDocument: bundle.ui.localBlueprints,
+                persistentVariables: bundle.ui.persistentVariables,
                 surfaceId: activeSurface.id,
                 runtimeScopeId: hostAdapterBundle.runtimeScopeId,
                 eventName: "windowFullscreenChanged",
@@ -1623,6 +1940,7 @@ export function GameApp(props: GameAppProps): ReactNode {
             try {
                 await dispatchGlobalBlueprintEvent({
                     blueprintDocument: bundle.ui.localBlueprints,
+                    persistentVariables: bundle.ui.persistentVariables,
                     eventName: "windowCloseRequested",
                     eventControl,
                     hostAdapter: hostAdapterBundle.hostAdapter,
@@ -1634,6 +1952,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                 if (!eventControl.isPropagationStopped()) {
                     await dispatchSurfaceBlueprintEvent({
                         blueprintDocument: bundle.ui.localBlueprints,
+                        persistentVariables: bundle.ui.persistentVariables,
                         surfaceId: activeSurface.id,
                         runtimeScopeId: hostAdapterBundle.runtimeScopeId,
                         eventName: "windowCloseRequested",
@@ -1666,7 +1985,7 @@ export function GameApp(props: GameAppProps): ReactNode {
         return (
             <GameLocalizationContext.Provider value={gameLocalizationRuntime}>
                 {renderFrame({ activeSurface, gameViewport, children: null })}
-                {renderOverlays?.({ core, activeSurface, widgetRuntimeStore })}
+                {renderOverlays?.({ core, activeSurface, widgetRuntimeStore, fastForwardToNextChoice: fastForwardToNextChoiceInGame, storyRuntime })}
             </GameLocalizationContext.Provider>
         );
     }
@@ -1692,6 +2011,11 @@ export function GameApp(props: GameAppProps): ReactNode {
             }}
             onEnvironmentReady={sessionId => {
                 host.log("info", `[${host.id}] NLR environment assets preheated: ${sessionId}`);
+                const pending = pendingAssetsReadyRef.current.get(sessionId);
+                if (pending) {
+                    pendingAssetsReadyRef.current.delete(sessionId);
+                    pending.resolve();
+                }
             }}
             onLiveGameReady={async (sessionId, liveGame) => {
                 if (nlrSession?.id !== sessionId) {
@@ -1722,6 +2046,26 @@ export function GameApp(props: GameAppProps): ReactNode {
                 }
                 nlrLiveGameRef.current = liveGame;
                 nlrLiveGameSessionIdRef.current = sessionId;
+                // Hand the new environment to the runtime plugin host. Called
+                // per session, so a relaunch or hot reload re-binds the engine
+                // events under the plugins' existing listeners.
+                if (nlrSession?.compiled) {
+                    pluginHost?.attachSession({ liveGame, compiled: nlrSession.compiled });
+                }
+                // Play-head stream for the Dev Mode story-runtime panel: mirror the current action id
+                // and fan it out to panel subscribers. Re-bound per session; the fan-out set is stable.
+                nlrCurrentActionTokenRef.current?.cancel();
+                currentActionIdRef.current = liveGame.getCurrentActionId();
+                nlrCurrentActionTokenRef.current = liveGame.onCurrentActionChange(({ actionId }) => {
+                    currentActionIdRef.current = actionId;
+                    currentActionListenersRef.current.forEach(listener => {
+                        try {
+                            listener(actionId);
+                        } catch (error) {
+                            host.log("warning", `[${host.id}] current-action listener failed: ${normalizeError(error)}`);
+                        }
+                    });
+                });
                 try {
                     // Environment ready: LiveGame exists. Dispatch gameReady so global blueprints can
                     // load game settings — BEFORE the game is ever entered (no newGame yet).
@@ -1730,6 +2074,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                         const surfaceStore = core.scopeBridge.getSurfaceStore(hostAdapterBundle.runtimeScopeId);
                         await dispatchGlobalBlueprintEvent({
                             blueprintDocument: bundle.ui.localBlueprints,
+                            persistentVariables: bundle.ui.persistentVariables,
                             eventName: "gameReady",
                             hostAdapter: hostAdapterBundle.hostAdapter,
                             debug: core.debug,
@@ -1780,6 +2125,16 @@ export function GameApp(props: GameAppProps): ReactNode {
         <MotionConfig reducedMotion="never">
             <div className="nl-motion-keep relative h-full w-full overflow-hidden">
                 {nlrStageLayer}
+                {/* Runtime plugin overlays: above the game stage, below the app surface
+                    system (menus, save screens, every authored page). This is as low as a
+                    HOST-rendered layer can go — NarraLeaf renders the dialogue inside the
+                    Player and its only injection point (Player children) is itself stacked
+                    above that dialogue, so there is no DOM position under it to occupy. */}
+                {pluginHost ? (
+                    <div className="pointer-events-none absolute inset-0" style={{ zIndex: 5 }}>
+                        <RuntimePluginOverlayLayer store={pluginHost.overlays} log={host.log} />
+                    </div>
+                ) : null}
                 {/* Surface system starts only after the NLR environment boot preload finishes. */}
                 <div className="pointer-events-none absolute inset-0 z-10">
                     <AnimatePresence
@@ -1794,6 +2149,7 @@ export function GameApp(props: GameAppProps): ReactNode {
                                     key={entry.key}
                                     uidoc={bundle.ui.uidoc}
                                     blueprintDocument={bundle.ui.localBlueprints}
+                                    persistentVariables={bundle.ui.persistentVariables}
                                     core={core}
                                     entry={entry}
                                     layerIndex={layerIndex}
@@ -1824,7 +2180,7 @@ export function GameApp(props: GameAppProps): ReactNode {
     return (
         <GameLocalizationContext.Provider value={gameLocalizationRuntime}>
             {renderFrame({ activeSurface, gameViewport, children: content })}
-            {renderOverlays?.({ core, activeSurface, widgetRuntimeStore })}
+            {renderOverlays?.({ core, activeSurface, widgetRuntimeStore, fastForwardToNextChoice: fastForwardToNextChoiceInGame, storyRuntime })}
         </GameLocalizationContext.Provider>
     );
 }

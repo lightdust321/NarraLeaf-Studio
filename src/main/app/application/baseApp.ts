@@ -1,5 +1,6 @@
 // Electron
 import { app, dialog, nativeTheme } from "electron/main";
+import { crashReporter } from "electron";
 
 // Utils
 import fs from "fs";
@@ -26,6 +27,8 @@ import { PluginPermissionManager } from "./managers/pluginPermissionManager";
 import { PluginManager } from "./managers/pluginManager";
 import { isMainDevMode, parseMainCommandLine } from "./commandLine";
 import { applyThemeMode, getWindowBackgroundColor } from "./theme";
+import { StudioDebugServer } from "./managers/debug/studioDebugServer";
+import { installFileLogSink } from "./logging/fileLogSink";
 import { APP_DISPLAY_NAME } from "@shared/constants/app";
 
 export interface AppDependencies {
@@ -65,6 +68,7 @@ export class BaseApp {
     private quitting: boolean = false;
     protected appInfo: AppInfo | null = null;
     private readonly commandLine = parseMainCommandLine(process.argv);
+    private debugServer: StudioDebugServer | null = null;
 
     constructor(config: BaseAppConfig) {
         this.config = config;
@@ -82,6 +86,7 @@ export class BaseApp {
 
         this.configureCdp();
         this.setupUserDataDir();
+        this.setupLogging();
 
         this.globalState = new GlobalStateManager(this.getUserDataDir());
         this.pluginPermissionManager = new PluginPermissionManager(this.getUserDataDir());
@@ -93,6 +98,8 @@ export class BaseApp {
         this.windowManager = new WindowManager(this);
         this.menuManager = new MenuManager(this);
         this.storageManager = new StorageManager(this);
+
+        this.setupCrashObservability();
 
         void this.prepare().catch((error) => this.failBootstrap(error));
     }
@@ -278,6 +285,22 @@ export class BaseApp {
         return this.resolveExistingResource("app-icon-mac.png", "app-icon.png", "app-icon.icns");
     }
 
+    /**
+     * The icon a packaged game wears when its project sets none: NarraLeaf's
+     * own mark, not Electron's default and not the mobile shell's placeholder.
+     * A game that ships looking like the framework it was built with is a
+     * worse answer than one that looks like the engine it runs on.
+     *
+     * `opaque` selects the pre-flattened variant, committed alongside because
+     * iOS and apple-touch icons must carry no alpha channel and the build
+     * deliberately does no compositing of its own.
+     */
+    public getDefaultGameIconPath(opaque = false): string | null {
+        return opaque
+            ? this.resolveExistingResource("app-icon-opaque.png", "app-icon.png")
+            : this.resolveExistingResource("app-icon.png", "app-icon.ico");
+    }
+
     public getDistDir(): string {
         return path.resolve(this.getAppPath(), "dist");
     }
@@ -358,6 +381,48 @@ export class BaseApp {
      * Setup development userData path if running in development mode
      * This must be called before creating managers that depend on userData path
      */
+    /**
+     * Start writing the main-process log to disk, and point Electron's own `logs` path at the same
+     * directory.
+     *
+     * The `setPath` matters more than it looks on macOS: the default is
+     * `~/Library/Logs/<app name>`, which is the *same* directory for the dev build and the packaged
+     * one, so two Studios would interleave their lines into one file. Everything else already lives
+     * under the (dev-specific) userData dir; the logs now do too.
+     */
+    private setupLogging(): void {
+        const logsDir = path.join(this.getUserDataDir(), "logs");
+        installFileLogSink(logsDir);
+        try {
+            this.electronApp.setPath("logs", logsDir);
+        } catch (error) {
+            this.logger.warn("[Logging] Could not redirect Electron's log path:", error);
+        }
+        // Collect native crash dumps next to the log. Never uploaded - this is for the user handing
+        // us a folder, not telemetry.
+        crashReporter.start({ uploadToServer: false });
+    }
+
+    /**
+     * Notice the ways this app can die that are not exceptions.
+     *
+     * A GPU, utility or renderer process dying left no trace at all before this; a hung window
+     * looked identical to a slow one. All of it now reaches the log - which, since
+     * {@link setupLogging}, outlives the process that wrote it. (The renderer and hang cases are
+     * reported by `AppWindow`, which is where those events arrive.)
+     */
+    private setupCrashObservability(): void {
+        this.electronApp.on("child-process-gone", (_event, details) => {
+            if (details.reason === "clean-exit") {
+                return;
+            }
+            this.logger.error(
+                `[Crash] Child process "${details.type}"${details.name ? ` (${details.name})` : ""} exited: `
+                + `${details.reason} (exit code ${details.exitCode})`,
+            );
+        });
+    }
+
     private setupUserDataDir(): void {
         if (!this.electronApp.isPackaged) {
             const userDataPath = path.join(this.getDevTempDir(), "userData-dev");
@@ -409,6 +474,7 @@ export class BaseApp {
         if (this.isDevMode()) {
             this.logger.info("App is running in development mode");
             void this.setupDevReloadSocket();
+            this.startDebugServer();
         }
 
         await this.electronApp.whenReady();
@@ -483,6 +549,22 @@ export class BaseApp {
             };
         } catch (error) {
             this.logger.warn("[Dev] Failed to set up reload socket:", error);
+        }
+    }
+
+    /**
+     * Start the dev-only debug HTTP server (127.0.0.1). It exposes the app's
+     * Console service and every window's DevTools console feed so tooling can
+     * pull Studio's logs without a hand-rolled CDP session. Never fatal: a
+     * failure here only disables the convenience surface.
+     */
+    private startDebugServer(): void {
+        try {
+            this.debugServer = new StudioDebugServer(this);
+            this.debugServer.start();
+            this.electronApp.on("before-quit", () => this.debugServer?.stop());
+        } catch (error) {
+            this.logger.warn("[Debug] Failed to start debug server:", error);
         }
     }
 

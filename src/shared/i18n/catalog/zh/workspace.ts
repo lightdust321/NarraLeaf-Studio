@@ -5,7 +5,6 @@ export const workspace = {
         panel: {
             languagesTitle: "语言",
             languagesHint: "游戏本体的语言：源语言是你所使用的编写语言，其他所有语言都会以此为基准进行翻译",
-            empty: "还没有语言，先添加源语言",
             addLanguage: "添加语言",
             codePlaceholder: "代码（en、ja、zh-CN…）",
             namePlaceholder: "显示名称",
@@ -30,7 +29,6 @@ export const workspace = {
             storyLabel: "范围",
             sourceUi: "界面文本",
             sourceKeys: "通用文本",
-            emptyUi: "尚未标记任何界面文本用于本地化，请在文本或按钮控件上启用\"本地化文本\"选项",
             modeTranslate: "翻译",
             modeReview: "审校",
             filterAll: "全部",
@@ -75,7 +73,6 @@ export const workspace = {
         panel: {
             languagesTitle: "配音语言",
             languagesHint: "游戏已有配音的语言。与文本语言相互独立，你可以在文本保持英文的同时录制日语配音。",
-            empty: "还没有配音语言。添加一个，再把导入的音频指派到台词上。",
             addLanguage: "添加配音语言",
             codePlaceholder: "代码（ja、en、zh-CN…）",
             namePlaceholder: "显示名称",
@@ -149,6 +146,11 @@ export const workspace = {
         noActiveEditor: "没有活动的编辑器",
         closePanel: "关闭面板",
         closeTab: "关闭 {name}",
+        newTab: "新建标签页",
+        // 标签条"+"打开的浏览器式空白标签页。
+        newTabPage: {
+            title: "新标签页",
+        },
         tabMenu: {
             close: "关闭",
             closeOthers: "关闭其他",
@@ -194,7 +196,6 @@ export const workspace = {
         // 通知中心（控制栏铃铛；所有 toast 的环形历史）。
         notifications: {
             title: "通知",
-            empty: "暂无通知",
             clearAll: "清空",
         },
         // 自定义背景对话框（从设置或命令面板打开）。
@@ -235,28 +236,64 @@ export const workspace = {
         },
         // 底部状态条。各信号只在有意义时出现（运行中/构建中/未保存）。
         statusBar: {
+            // 统一「运行状态」单元格的模式名称，格式为「模式 | 阶段」，任一模式运行时整条状态栏都会染成主题色。
             devMode: "开发模式",
-            devModeRunning: "开发模式运行中",
             preview: "预览",
-            previewRunning: "预览运行中",
-            building: "构建中…",
+            production: "生产构建",
+            // 分隔符之后的阶段文案。并非每个阶段都适用于每种模式。
+            phase: {
+                starting: "启动中…",
+                preparing: "准备中…",
+                compiling: "编译中…",
+                launching: "启动中…",
+                packaging: "打包中…",
+                running: "运行中",
+                reloading: "重载中…",
+                stopping: "停止中…",
+            },
+            openConsole: "打开控制台",
             unsavedChanges: "未保存的更改",
             saveNow: "立即保存",
+            saving: "保存中…",
+            saveFailed: "保存失败",
+            retrySave: "立即重试保存",
             resetZoom: "重置缩放到 100%",
             shortcuts: "快捷键速查",
             words: "{count} 字",
+            lines: "{count} 行",
+            noStoryOpen: "未打开故事",
             openDashboard: "打开项目仪表盘",
+            openCurrentScene: "打开当前场景",
             // 已注册状态栏项目的名称，仅在状态栏右键开关菜单中显示。
             entries: {
-                devMode: "开发模式状态",
-                preview: "预览状态",
-                build: "构建状态",
+                runStatus: "运行状态",
                 unsavedChanges: "未保存的更改",
-                wordCount: "字数统计",
+                wordCount: "故事统计",
                 shortcuts: "快捷键速查",
                 notifications: "通知",
                 theme: "主题切换",
                 zoom: "缩放比例",
+            },
+        },
+        // 保存反馈：文件写不进去时弹出的常驻提示，以及「存储」控制台频道的日志行。
+        // 失败的写入会按退避阶梯一直重试、永不放弃，所以文案说的是「仍在重试」而不是「已丢失」。
+        save: {
+            failedTitle: "无法保存 {file}",
+            failedDetailTransient: "正在后台继续重试。{error}",
+            failedDetailPermanent: "这一条需要你处理——在修复之前重试也无济于事。{error}",
+            retry: "立即重试",
+            consoleFailed: "写入失败（{code}，第 {attempt} 次尝试）：{path} - {error}",
+            consoleRecovered: "写入成功：{path}",
+            flushFailed: "{label} 刷盘失败：{error}",
+            // 自动保存对象的名称，刷盘失败时使用。
+            stores: {
+                uiDocument: "界面文档",
+                uiGraph: "界面蓝图",
+                story: "故事",
+                localization: "本地化",
+                voice: "语音库",
+                variables: "变量注册表",
+                characters: "角色",
             },
         },
         // 快捷键自定义（设置 tab）+「?」速查浮层。
@@ -321,8 +358,8 @@ export const workspace = {
         // 全局项目搜索：dock 面板与命令面板搜索模式共用。
         search: {
             placeholder: "搜索项目…",
-            // 顶栏搜索 pill 上的文案（点击后打开搜索模式的命令面板）。
-            titleBarPlaceholder: "在项目里搜索",
+            // 顶栏搜索 pill 上的文案（点击后打开搜索模式的命令面板）。`{name}` 为当前项目名。
+            titleBarPlaceholder: "在 {name} 里搜索",
             building: "正在建立搜索索引…",
             empty: "没有匹配结果",
             more: "还有 {count} 条",

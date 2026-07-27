@@ -18,11 +18,13 @@ import type {
     StoryLiteralValue,
     StoryVariableValueType,
 } from "@shared/types/story";
-import { savedVariableDefs, sceneVariableDefs } from "@shared/types/story";
+import { savedVariableDefs, sceneVariableDefs, storyPersistentDefs } from "@shared/types/story";
+import type { VariableRegistryEntry } from "@shared/types/variables/registry";
+import { buildMergedPersistentView } from "@shared/variables/mergedPersistentView";
 import type { StoryVariablesPanelPayload } from "./storyVariablesPanelId";
 
 const INPUT_CLASS =
-    "h-7 min-w-0 flex-1 rounded border border-edge bg-surface-raised px-2 text-xs text-fg outline-none focus:border-primary/50";
+    "h-7 min-w-0 flex-1 rounded-md border border-edge bg-surface-raised px-2 text-xs text-fg outline-none focus:border-primary/50";
 
 function defaultForType(valueType: StoryVariableValueType): StoryLiteralValue {
     if (valueType === "boolean") return false;
@@ -97,7 +99,7 @@ function VariableRowEditor(props: {
             />
             <button
                 type="button"
-                className="flex h-7 w-7 items-center justify-center rounded text-fg-subtle hover:bg-fill hover:text-danger"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-fg-subtle hover:bg-fill hover:text-danger"
                 onClick={props.onDelete}
                 title={t("storyVars.row.delete")}
             >
@@ -122,7 +124,7 @@ function SectionHeader(props: { title: string; hint: string; onAdd?: () => void 
             {props.onAdd ? (
                 <button
                     type="button"
-                    className="flex h-6 items-center gap-1 rounded border border-edge px-2 text-2xs text-fg-muted hover:border-primary/50 hover:text-fg"
+                    className="flex h-6 items-center gap-1 rounded-md border border-edge px-2 text-2xs text-fg-muted hover:border-primary/50 hover:text-fg"
                     onClick={props.onAdd}
                 >
                     <Plus className="h-3 w-3" /> {t("common.add")}
@@ -148,7 +150,7 @@ export function StoryVariablesPanel({ payload }: PanelComponentProps<StoryVariab
     );
 
     const [document, setDocument] = useState<StoryDocument | null>(null);
-    const [persistent, setPersistent] = useState<{ name: string; valueType: string }[]>([]);
+    const [registryPersistent, setRegistryPersistent] = useState<VariableRegistryEntry[]>([]);
 
     useEffect(() => {
         if (!storyService || !storyId) {
@@ -170,16 +172,16 @@ export function StoryVariablesPanel({ payload }: PanelComponentProps<StoryVariab
 
     useEffect(() => {
         if (!blueprintService) return;
-        const read = () =>
-            setPersistent(
-                blueprintService.listPersistentVariables().map(variable => ({
-                    name: variable.name,
-                    valueType: variable.valueType ?? "string",
-                })),
-            );
+        const read = () => setRegistryPersistent(blueprintService.listPersistentVariables());
         read();
         return blueprintService.onBlueprintHistoryChanged(read);
     }, [blueprintService]);
+
+    // The persistent scope is the merged view: blueprint-registry entries + story `/persis` rows (WI-3).
+    const persistent = useMemo(
+        () => buildMergedPersistentView(registryPersistent, document ? Object.values(storyPersistentDefs(document)) : []).entries,
+        [registryPersistent, document],
+    );
 
     const sceneRows: VariableRow[] = useMemo(() => {
         if (!document || !sceneId) return [];
@@ -214,10 +216,10 @@ export function StoryVariablesPanel({ payload }: PanelComponentProps<StoryVariab
         <div className="flex flex-col gap-4 overflow-y-auto p-3">
             <div className="flex flex-col gap-2">
                 <SectionHeader title={t("storyVars.scene.title")} hint={t("storyVars.scene.hint")} onAdd={addScene} />
+                {/* An empty scope lists nothing. The + in the header above it is the action, and a
+                    line saying the list is empty would only be describing the list. */}
                 <div className="flex flex-col gap-1.5">
-                    {sceneRows.length === 0 ? (
-                        <div className="text-2xs text-fg-subtle">{t("storyVars.scene.empty")}</div>
-                    ) : (
+                    {sceneRows.length === 0 ? null : (
                         sceneRows.map(row => (
                             <VariableRowEditor
                                 key={row.id}
@@ -238,9 +240,7 @@ export function StoryVariablesPanel({ payload }: PanelComponentProps<StoryVariab
             <div className="flex flex-col gap-2">
                 <SectionHeader title={t("storyVars.saved.title")} hint={t("storyVars.saved.hint")} onAdd={addSaved} />
                 <div className="flex flex-col gap-1.5">
-                    {savedRows.length === 0 ? (
-                        <div className="text-2xs text-fg-subtle">{t("storyVars.saved.empty")}</div>
-                    ) : (
+                    {savedRows.length === 0 ? null : (
                         savedRows.map(row => (
                             <VariableRowEditor
                                 key={row.id}
@@ -265,7 +265,7 @@ export function StoryVariablesPanel({ payload }: PanelComponentProps<StoryVariab
                         <div className="text-2xs text-fg-subtle">{t("storyVars.persistent.empty")}</div>
                     ) : (
                         persistent.map(variable => (
-                            <div key={variable.name} className="flex items-center justify-between rounded border border-edge-subtle px-2 py-1 text-xs text-fg-muted">
+                            <div key={variable.storageKey} className="flex items-center justify-between rounded-md border border-edge-subtle px-2 py-1 text-xs text-fg-muted">
                                 <span className="truncate">{variable.name}</span>
                                 <span className="text-2xs text-fg-subtle">{variable.valueType}</span>
                             </div>

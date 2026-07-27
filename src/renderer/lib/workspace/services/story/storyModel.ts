@@ -38,6 +38,7 @@ import {
     StoryVariableValueType,
 } from "@shared/types/story";
 import { assertValidStoryEntityId, assertValidStoryId, isValidStoryEntityId, isValidStoryId } from "@shared/utils/storyId";
+import { legacyPoseId } from "../character/migrateAppearance";
 import type { StoryExpressionScope } from "@shared/utils/storyExpressionParser";
 import { createStoryExpressionScope, parseStoryExpression } from "@shared/utils/storyExpressionParser";
 
@@ -324,8 +325,19 @@ export function migrateStoryDocumentToLatest(document: StoryDocument): StoryDocu
     if (version < 6) {
         migrated = migrateStoryDocumentV5toV6(migrated);
     }
-    // v4 (the `invalid` block kind and dialogue's `speakerName`) is purely additive: a v3 document is
-    // already a valid v4 one, so there is no step for it - only the stamp.
+    if (version < 9) {
+        migrated = migrateStoryDocumentV8toV9(migrated);
+    }
+    if (version < 10) {
+        migrated = migrateStoryDocumentV9toV10(migrated);
+    }
+    // v4 (the `invalid` block kind and dialogue's `speakerName`), v7 (the block-level `disabled`
+    // flag), v8 (the `event` rich-text run) and v11 (a withdrawn marker block - see the version
+    // history in document.ts) are purely additive: an older document is already valid at the new
+    // version, so there is no step for any of them - only the stamp (a v7 document falls through
+    // every step above and is stamped v11). v9 (M-VAR, the persistent `StoryVariableRef` rename)
+    // and v10 (the character appearance rework - `formName`/`variants` become `pose`/`tags`) are
+    // NOT additive, so each has a real step.
     //
     // The stamp is unconditional, and has to be. Each migrator above ends by writing
     // STORY_DOCUMENT_SCHEMA_VERSION rather than the version it actually produces, so the ladder only
@@ -334,6 +346,113 @@ export function migrateStoryDocumentToLatest(document: StoryDocument): StoryDocu
     // v2 tests kept passing because V2toV3 stamps whatever the constant currently says. Landing the
     // stamp here means the next additive bump cannot reopen that hole.
     return { ...migrated, schemaVersion: STORY_DOCUMENT_SCHEMA_VERSION };
+}
+
+/**
+ * v9→v10: a character no longer has forms, so `formName` + `variants` become `pose`.
+ *
+ * The pose id is *derived* from the old `(formName, variantName)` pair by the same function the
+ * character-store migration used, so this step never has to read the character store — the two
+ * migrations are independent and can run in either order, or in different sessions.
+ *
+ * Which variant becomes the pose: the first one the old selection named. That is not quite what the
+ * old resolver did — it took the first variant that happened to *have an asset*, which needs the
+ * character to know — but it is closer to what the author wrote, and where the two disagree the
+ * compiler now reports a missing pose instead of quietly drawing a different differential.
+ *
+ * Rows on a layered character are not translated: a stack cannot be inferred from a form name. They
+ * migrate to a pose id that resolves to nothing, and the compiler says so.
+ */
+function migrateStoryDocumentV9toV10(document: StoryDocument): StoryDocument {
+    return migrateCharacterFormsToPose(document) as StoryDocument;
+}
+
+type LegacyCharacterSelection = {
+    formName?: unknown;
+    variants?: unknown;
+    pose?: unknown;
+};
+
+/** The first variant an old selection named, in the order the old resolver would have walked. */
+function firstLegacyVariant(variants: unknown): string | null {
+    if (Array.isArray(variants)) {
+        const first = variants.find(entry => typeof entry === "string" && entry.trim());
+        return typeof first === "string" ? first.trim() : null;
+    }
+    if (variants && typeof variants === "object") {
+        for (const value of Object.values(variants as Record<string, unknown>)) {
+            if (typeof value === "string" && value.trim()) {
+                return value.trim();
+            }
+        }
+    }
+    return null;
+}
+
+function migrateCharacterFormsToPose(node: unknown): unknown {
+    if (Array.isArray(node)) {
+        return node.map(migrateCharacterFormsToPose);
+    }
+    if (!node || typeof node !== "object") {
+        return node;
+    }
+    const record = node as Record<string, unknown>;
+    const legacy = record as LegacyCharacterSelection;
+    const hasLegacy = "formName" in record || "variants" in record;
+    if (!hasLegacy || legacy.pose !== undefined) {
+        return Object.fromEntries(
+            Object.entries(record).map(([key, value]) => [key, migrateCharacterFormsToPose(value)]),
+        );
+    }
+
+    const formName = typeof legacy.formName === "string" ? legacy.formName.trim() : "";
+    const variantName = firstLegacyVariant(legacy.variants);
+    const migrated: Record<string, unknown> = Object.fromEntries(
+        Object.entries(record)
+            .filter(([key]) => key !== "formName" && key !== "variants")
+            .map(([key, value]) => [key, migrateCharacterFormsToPose(value)]),
+    );
+    if (formName && variantName) {
+        migrated.pose = legacyPoseId(formName, variantName);
+    }
+    return migrated;
+}
+
+/**
+ * v8→v9 (M-VAR): the persistent `StoryVariableRef` arm changes from `{ storageKey }` to
+ * `{ variableId }`, symmetric with the scene/saved arms. The value is unchanged - a persistent
+ * variable's `variableId` equals its `storageKey` - so this is a pure field rename with zero semantic
+ * change. Refs are nested everywhere (setVariable targets, conditions, expression `var` nodes, inline
+ * interpolations, snapshot keys are already `persistent:<value>`), so a generic deep walk rewrites
+ * every one; the guard (`scope:"persistent"` + `storageKey`, no declaration-payload `name`/`valueType`)
+ * distinguishes a ref arm from a `/persis` declaration payload, which keeps its `storageKey`.
+ */
+function migrateStoryDocumentV8toV9(document: StoryDocument): StoryDocument {
+    return migratePersistentRefsToVariableId(document) as StoryDocument;
+}
+
+function migratePersistentRefsToVariableId(node: unknown): unknown {
+    if (Array.isArray(node)) {
+        return node.map(migratePersistentRefsToVariableId);
+    }
+    if (node !== null && typeof node === "object") {
+        const obj = node as Record<string, unknown>;
+        if (
+            obj.scope === "persistent" &&
+            typeof obj.storageKey === "string" &&
+            !("variableId" in obj) &&
+            !("valueType" in obj) &&
+            !("name" in obj)
+        ) {
+            return { scope: "persistent", variableId: obj.storageKey };
+        }
+        const out: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(obj)) {
+            out[key] = migratePersistentRefsToVariableId(value);
+        }
+        return out;
+    }
+    return node;
 }
 
 function migrateStoryDocumentV1toV2(document: StoryDocument): StoryDocument {
@@ -1312,11 +1431,35 @@ export type InvalidStoryBlockRef = {
  * writing), which is exactly why the build has to be the thing that refuses them - otherwise an
  * unfinished line ships, and the whole point of making it a distinct block kind is lost.
  */
+/**
+ * Whether a block is compiled out (schema v7): disabled itself, or nested inside a disabled ancestor.
+ * A disabled container skips its whole subtree, so a child is effectively disabled when any ancestor
+ * is. Ancestor-walk (bounded by a seen-set against a malformed cycle) rather than tree-descent, so it
+ * suits callers that iterate the flat block map.
+ */
+export function isBlockDisabled(scene: StoryScene, block: StoryBlock): boolean {
+    let current: StoryBlock | undefined = block;
+    const seen = new Set<StoryBlockId>();
+    while (current) {
+        if (current.disabled) {
+            return true;
+        }
+        if (!current.parentId || seen.has(current.id)) {
+            break;
+        }
+        seen.add(current.id);
+        current = scene.blocks[current.parentId];
+    }
+    return false;
+}
+
 export function collectInvalidBlocks(document: StoryDocument): InvalidStoryBlockRef[] {
     const found: InvalidStoryBlockRef[] = [];
     for (const scene of Object.values(document.scenes)) {
         for (const block of Object.values(scene.blocks)) {
-            if (block.kind === "invalid") {
+            // A disabled invalid row (or one under a disabled container) is compiled out, so the build
+            // does not gate on it — that is exactly what disabling a half-written line is for.
+            if (block.kind === "invalid" && !isBlockDisabled(scene, block)) {
                 found.push({
                     storyId: document.id,
                     storyName: document.name,

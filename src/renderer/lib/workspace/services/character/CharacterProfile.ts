@@ -1,25 +1,26 @@
-import { CharacterAppearance, AssetChangeCallback } from "./CharacterAppearance";
-import { CharacterEditorProfile, ICharacterAppearance } from "./types";
+import { CharacterAppearance, AssetChangeCallback, emptyAppearance } from "./CharacterAppearance";
+import { CharacterAppearanceKind, CharacterEditorProfile, ICharacterAppearance, PortraitCrop } from "./types";
 
 export interface CharacterProfileConfig extends CharacterEditorProfile {
     appearance: ICharacterAppearance;
 }
 
 export class CharacterProfile {
-    public static create(id:string, name: string): CharacterProfile {
+    /**
+     * The sprite kind is fixed at creation because the two kinds share no data — see
+     * {@link CharacterAppearance.setKind} for what changing it later costs.
+     */
+    public static create(id: string, name: string, kind: CharacterAppearanceKind = "preset"): CharacterProfile {
         const defaultProfile: CharacterProfileConfig = {
             id,
             name,
             description: "",
             tags: [],
-            defaultForm: null,
             attributes: {},
             thumbnail: null,
             nicknames: [],
             groupId: undefined,
-            appearance: {
-                forms: [],
-            },
+            appearance: emptyAppearance(kind),
         };
         return new CharacterProfile(defaultProfile);
     }
@@ -28,7 +29,6 @@ export class CharacterProfile {
         const clonedConfig: CharacterProfileConfig = {
             ...config,
             tags: [...config.tags],
-            defaultForm: config.defaultForm ?? null,
             attributes: { ...config.attributes },
             nicknames: [...config.nicknames],
             groupId: config.groupId,
@@ -86,15 +86,6 @@ export class CharacterProfile {
         return this.profile.tags;
     }
 
-    public getDefaultForm(): string | null {
-        return this.profile.defaultForm ?? null;
-    }
-
-    public setDefaultForm(name: string | null): void {
-        this.profile.defaultForm = name ?? null;
-        this.notifyChange();
-    }
-
     public addTag(tag: string): void {
         this.profile.tags.push(tag);
         this.notifyChange();
@@ -142,6 +133,42 @@ export class CharacterProfile {
         this.notifyChange();
     }
 
+    public getColor(): string | undefined {
+        return this.profile.color;
+    }
+
+    public setColor(color: string | undefined): void {
+        this.profile.color = color;
+        this.notifyChange();
+    }
+
+    public getPortrait(): PortraitCrop | undefined {
+        return this.profile.portrait;
+    }
+
+    public setPortrait(portrait: PortraitCrop | undefined): void {
+        this.profile.portrait = portrait;
+        this.notifyChange();
+    }
+
+    /**
+     * The dialog avatar shown when no differential resolves one. Unlike {@link getThumbnail}, this
+     * is a *project* asset and the runtime consumes it.
+     */
+    public getDefaultAvatarAssetId(): string | null {
+        return this.profile.defaultAvatarAssetId ?? null;
+    }
+
+    public setDefaultAvatarAssetId(assetId: string | null): void {
+        const previous = this.profile.defaultAvatarAssetId ?? null;
+        if (previous === assetId) {
+            return;
+        }
+        this.profile.defaultAvatarAssetId = assetId;
+        this.notifyAssetChange(previous, assetId);
+        this.notifyChange();
+    }
+
     public getNicknames(): string[] {
         return this.profile.nicknames;
     }
@@ -166,11 +193,13 @@ export class CharacterProfile {
             name: this.profile.name,
             description: this.profile.description,
             tags: [...this.profile.tags],
-            defaultForm: this.profile.defaultForm ?? null,
             attributes: { ...this.profile.attributes },
             thumbnail: this.profile.thumbnail,
             nicknames: [...this.profile.nicknames],
             groupId: this.profile.groupId,
+            color: this.profile.color,
+            portrait: this.profile.portrait,
+            defaultAvatarAssetId: this.profile.defaultAvatarAssetId,
             appearance: this.appearance.toJSON(),
         };
     }
@@ -178,6 +207,12 @@ export class CharacterProfile {
     private notifyChange(): void {
         if (this.onChange) {
             this.onChange();
+        }
+    }
+
+    private notifyAssetChange(oldAssetId: string | null, newAssetId: string | null): void {
+        if (oldAssetId !== newAssetId) {
+            this.onAssetChange?.(oldAssetId, newAssetId);
         }
     }
 }

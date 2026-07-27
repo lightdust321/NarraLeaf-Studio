@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode, RefObject, MouseEvent } from "react";
-import { ChevronDown, ChevronRight, GripVertical, Hash, Image, Music, Play, Plus, Route, UserRoundPlus, Variable, Video } from "lucide-react";
+import { AlignCenter, AlignLeft, AlignRight, ChevronDown, ChevronRight, GanttChart, GripVertical, Hash, Image, List, Music, Play, Plus, Route, Trash2, TriangleAlert, UserRoundPlus, Variable, Video } from "lucide-react";
 import type { TempSpeakerRef } from "@/lib/workspace/services/story/storyModel";
 import { useSortable } from "@dnd-kit/sortable";
-import type { StoryActionPayload, StoryBlock, StoryBlockId, StoryDocument, StoryRichRun, StoryScene } from "@shared/types/story";
+import type { StoryActionPayload, StoryBlock, StoryBlockId, StoryCharacterTagSelection, StoryDocument, StoryRichRun, StoryScene } from "@shared/types/story";
+import { representativeAssetId } from "@shared/utils/characterVariant";
+import { HeadThumbnail } from "@/apps/workspace/modules/characters/editors/components/HeadThumbnail";
+import { useCompositedSprite } from "@/lib/workspace/hooks/useCompositedSprite";
+import type { NormalizedCrop } from "@/lib/utils/headCrop";
 import { useWorkspace } from "@/apps/workspace/context";
 import { useTranslation } from "@/lib/i18n";
 import type { TranslationKey } from "@shared/i18n";
@@ -12,24 +16,23 @@ import { getCommandLineDraftReason, getCommandLineReason } from "./storyCommandR
 import { isMacPlatform } from "@/lib/app/platform";
 import { formatKeybinding } from "@/lib/workspace/services/ui/KeybindingService";
 import { AssetType } from "@/lib/workspace/services/assets/assetTypes";
+import type { Asset } from "@/lib/workspace/services/assets/types";
 import { AssetsService } from "@/lib/workspace/services/core/AssetsService";
-import { ServiceAssetsService } from "@/lib/workspace/services/core/ServiceAssetsService";
 import { Services } from "@/lib/workspace/services/services";
 import { useAssetObjectUrl } from "@/lib/workspace/hooks/useAssetObjectUrl";
+import { useBadgeImageUrl, type BadgeImageSource } from "./storyBadgeImageCache";
 import { resolveStoryMotionPreviewTarget } from "../../story-motion/storyMotionPreviewTarget";
 import type { Character } from "@/lib/workspace/services/character/Character";
+import type { PaletteActionCommand } from "./storyActionCommands";
 import {
-    ACTION_COMMAND_CATEGORIES,
-    ACTION_COMMANDS,
-    getActionCommandCategory,
-    localizeActionCommand,
-    translateActionCommandCategoryLabel,
-    type ActionCommandCategory,
-    type ActionCommandCategoryId,
-    type PaletteActionCommand,
-} from "./storyActionCommands";
+    commandCategoryLabelKey,
+    getCommandCategory,
+    getCommandGroup,
+    subjectGroupId,
+} from "./storyCommandCategories";
 import { searchActionCommands } from "./storyCommandSearch";
 import { localizeSpecCommand, specPaletteCommands } from "./commands/specPalette";
+import { browseMenuStops, buildSpecSidebarGroups, dedupeToPrimarySubject, type StoryCommandMenuStop, type StoryCommandSidebarGroup } from "./commands/specSidebar";
 import { useStoryPluginActionCommands } from "./useStoryPluginActionCommands";
 import { paramTypes } from "./storyCommandGrammar";
 import { getCommandDef } from "./commands/registry";
@@ -38,22 +41,24 @@ import { getCommandCandidates, hasCandidateSource, type StoryCommandCandidate } 
 import { parseCommandLine } from "./storyCommandParser";
 import { resolveCommandLine, type StoryCommandContext } from "./storyCommandResolution";
 import { StoryCommandCandidateMenu, useStoryCandidateMenuState, type StoryCandidateItem } from "./StoryCommandCandidateMenu";
-import { ActionInspector } from "./StorySceneActionInspector";
-import { RichTextInput, type ActiveMarks, type InterpolationClickInfo, type PauseClickInfo, type RichTextInputHandle } from "./RichTextInput";
+import { RichTextInput, type ActiveMarks, type EventClickInfo, type InterpolationClickInfo, type PauseClickInfo, type RichTextInputHandle } from "./RichTextInput";
 import { RichTextToolbar } from "./RichTextToolbar";
 import { InterpolationPopover } from "./InterpolationPopover";
+import { ExpressionPopover } from "./ExpressionPopover";
 import { collectStoryVariableOptions, resolveInterpolationName, type PersistentVariableOption } from "./storyInterpolation";
 import { LocalBlueprintService } from "@/lib/workspace/services/ui-editor/LocalBlueprintService";
 import { RichTextView } from "./RichTextView";
 import { StoryVoiceIndicator } from "./StoryVoiceIndicator";
 import { PausePopover } from "./PausePopover";
 import { segmentToRuns } from "./richText";
-import { useStoryEditorTextStyle } from "./storyEditorTextStyle";
-import type { EditorMode, StoryCaretTarget, VisibleStoryRow } from "./storySceneEditorTypes";
+import { STORY_DENSITY_METRICS, useStoryEditorTextStyle } from "./storyEditorTextStyle";
+import type { StoryEditorDensity } from "./storyEditorSessionStore";
+import type { CharacterAppearanceRef, EditorMode, StoryCaretTarget, StoryStagePlacement, VisibleStoryRow } from "./storySceneEditorTypes";
 import {
     canAcceptChildren,
     describeBlock,
     getBlockBadgeInfo,
+    getCharacterColor,
     getCharacterName,
     getContainerHeaderInfo,
     getEmptyTextPlaceholder,
@@ -62,8 +67,25 @@ import {
     type StoryContainerHeaderInfo,
 } from "./storySceneBlockUtils";
 import { ConditionPopover } from "./ConditionPopover";
+import { BlockOverview, getQuickParams, QuickParamsInline, type QuickParam } from "./storyQuickParams";
+import { lensTrackRendersBar, type StoryLensRowTrack } from "./storyStagingLens";
+import { actionTrigger, ACTION_TRIGGER, insertChooserType, toCanonicalCommandLine } from "./commandTrigger";
+import { useStoryRowActions } from "./storyRowActions";
+import { diagnoseRow, type StoryRowDiagnosticCode } from "./storyRowDiagnostics";
+import { useReduceMotion } from "@/lib/appearance/useReduceMotion";
 
-export function StoryBlockRow(props: {
+/**
+ * One story row.
+ *
+ * Memoised, and the props above are why it can be: they are data. Everything the row can *do* comes
+ * from `StoryRowActionsContext` as one object that never changes identity, so a state change hands
+ * each row the same props it had and only the rows whose data actually moved re-render. Before that
+ * split, the tab built ~25 arrow functions per row inside its `map`, which made every render a full
+ * re-render of the document — 100ms per keystroke on a 400-row scene, growing with the scene.
+ *
+ * Closures built *inside* this function (see `on` below) are free: memo compares props, not internals.
+ */
+export const StoryBlockRow = memo(function StoryBlockRow(props: {
     row: VisibleStoryRow;
     scene: StoryScene;
     document: StoryDocument;
@@ -77,55 +99,144 @@ export function StoryBlockRow(props: {
     /** Where the caret lands when this row opens for editing (arrow-navigation, or a carried selection). */
     editInitialCaret?: StoryCaretTarget;
     textInputRef: RefObject<RichTextInputHandle | null>;
-    inspectorOpen: boolean;
-    onSelect: (event: MouseEvent) => void;
-    onMouseDown: (event: MouseEvent) => void;
-    onMouseEnter: () => void;
-    onToggleCollapsed: () => void;
-    onStartTextEdit: () => void;
-    onEditRichChange: (value: string, runs: StoryRichRun[]) => void;
-    onCommitTextEdit: () => void;
-    onExitTextEdit: () => void;
-    /** Enter while editing: commit and open a new row that continues the same kind (dialogue keeps speaker). */
-    onContinue: () => void;
-    /** Caret left the line's top/bottom/edge — move focus to the adjacent story row. */
-    onArrowOut: (direction: "up" | "down" | "left" | "right", caretX: number | null) => void;
-    onGoalColumnInvalidated: () => void;
-    /** Backspace on an empty line: demote dialogue → narration, or delete the row and step back. */
-    onBackspaceAtEmptyStart: () => void;
-    /** Mod+Z / Mod+Shift+Z once the row's own history is spent — hand off to story history. */
-    onUndoBeyondRow: () => void;
-    onRedoBeyondRow: () => void;
-    onOpenInspector: () => void;
-    onCloseInspector: () => void;
-    onUpdatePayload: (payload: StoryBlock["payload"]) => void;
-    onSetDialogueCharacter: (characterId: string | undefined) => void;
     tempSpeakers: TempSpeakerRef[];
-    onSetSpeaker: (speaker: { characterId: string } | { speakerName: string } | null) => void;
-    onCreateCharacter: (name: string) => void;
-    generateTextId: () => string;
-    onCreateLayer: (beforeBlockId: StoryBlockId) => string | null;
-    onInsertAfter: () => void;
-    /** Quick-delete this row from its hover actions. */
-    onDeleteRow: () => void;
-    /** Insert a fresh child (action / menu option) at the end of this container. */
-    onAddInside: (parentId: StoryBlockId) => void;
-    /** Append an if / else-if / else branch to a condition container. */
-    onAddBranch: (conditionId: StoryBlockId, branch: "if" | "elseIf" | "else") => void;
-    /** Run the live preview forward from this row (on an option row: enter that branch). */
-    onPlayFromRow: (blockId: StoryBlockId) => void;
+    /** This row is a parallel/race container currently showing its staging lens (M7). */
+    lensActive: boolean;
+    /** Reading density (U1). Only `comfortable` differs structurally — see `stackedDialogue` below. */
+    density: StoryEditorDensity;
 }) {
     const { t } = useTranslation();
-    const { row, scene, document, characters, selected, active, collapsed, editing, textInputRef, inspectorOpen } = props;
+    const { row, scene, document, characters, selected, active, collapsed, editing, textInputRef } = props;
+    const actions = useStoryRowActions();
+    const blockId = row.block.id;
+    /**
+     * This row's half of every action, bound to its id. Rebuilt each render on purpose — these are
+     * internals, not props, so they cost nothing at the memo boundary, and pinning them with
+     * `useCallback` would buy 26 dependency arrays to maintain for no gain.
+     */
+    const on = {
+        onSelect: (event: MouseEvent) => actions.select(blockId, event),
+        onContextMenu: (event: MouseEvent) => actions.contextMenu(blockId, event),
+        onMouseDown: (event: MouseEvent) => actions.mouseDown(blockId, event),
+        onMouseEnter: () => actions.mouseEnter(blockId),
+        onToggleCollapsed: () => actions.toggleCollapsed(blockId),
+        onStartTextEdit: () => actions.startTextEdit(blockId),
+        onEditRichChange: (value: string, runs: StoryRichRun[]) => actions.editRichChange(blockId, value, runs),
+        onCommitTextEdit: actions.commitTextEdit,
+        onExitTextEdit: actions.exitTextEdit,
+        onContinue: actions.continueRow,
+        onArrowOut: actions.arrowOut,
+        onGoalColumnInvalidated: actions.goalColumnInvalidated,
+        onBackspaceAtEmptyStart: actions.backspaceAtEmptyStart,
+        onUndoBeyondRow: actions.undoBeyondRow,
+        onRedoBeyondRow: actions.redoBeyondRow,
+        onOpenInspector: () => actions.openInspector(blockId),
+        onUpdatePayload: (payload: StoryBlock["payload"]) => actions.updatePayload(blockId, payload),
+        onSetDialogueCharacter: (characterId: string | undefined) => actions.setDialogueCharacter(blockId, characterId),
+        // The placement source is the row's own resolved appearance, which only the row knows.
+        onSetPosition: (position: StoryStagePlacement) => actions.setPosition(blockId, position, row.appearance?.positionSourceId ?? null),
+        onSetSpeaker: (speaker: { characterId: string } | { speakerName: string } | null) => actions.setSpeaker(blockId, speaker),
+        onCreateCharacter: (name: string) => actions.createCharacter(blockId, name),
+        onInsertAfter: () => actions.insertAfter(blockId),
+        onDeleteRow: () => actions.deleteRow(blockId),
+        onAddInside: actions.addInside,
+        onAddBranch: actions.addBranch,
+        onPlayFromRow: actions.playFromRow,
+        onToggleLens: () => actions.toggleLens(blockId),
+    };
+
     const block = row.block;
     const container = isContainerBlock(block);
     const containerInfo = container ? getContainerHeaderInfo(block) : null;
-    const canFold = block.childrenIds.length > 0 && canAcceptChildren(block);
+    // Staging lens (M7). `lensTrack` marks a direct child of a lensed container — it renders as a
+    // bar-timeline track. `lensMode` marks a parallel/race container header itself (all/allAsync/any),
+    // which carries the mode badge (WI-3) and the list⇄lens toggle.
+    const lensTrack = row.lensTrack;
+    // Only a staging track swaps its content column for a bar. A prose child (narration / dialogue /
+    // note — reachable through the lens's own tail "+") stays on the ordinary row path, because that is
+    // where the in-place text editor, the voice indicator and the row actions live: swapping the whole
+    // column would leave a row that click / double-click / Enter put into text-edit mode with no editor
+    // to type into (interaction model §"Editing in place"; WI-2 "Enter/Escape 照常").
+    const lensBarTrack = lensTrack && lensTrackRendersBar(lensTrack) ? lensTrack : null;
+    const lensMode: "all" | "allAsync" | "any" | null = block.kind === "control" && block.payload.control === "race"
+        ? "any"
+        : block.kind === "control" && block.payload.control === "parallel"
+            ? (block.payload.mode === "allAsync" ? "allAsync" : "all")
+            : null;
+    // A lensed container is inherently expanded (its children are the tracks), so its collapse chevron
+    // would be a no-op — hide it while the lens is on.
+    const canFold = block.childrenIds.length > 0 && canAcceptChildren(block) && !(lensMode && props.lensActive);
     const textSegment = getTextSegment(block);
     // Plain narration and studio notes hide their badge icon (but keep its slot, for alignment).
     const hideBadge = (block.kind === "nodeAction" && block.payload.action === "narration") || block.kind === "note";
+    const isDialogue = block.kind === "nodeAction" && block.payload.action === "dialogue";
+    // Dialogue-group continuation rows (WI-5): a later same-speaker dialogue, or a same-character
+    // expression line folded into the run. Members drop their badge + nametag for a group rail.
+    const dialogueMember = row.groupRole === "member" && isDialogue;
+    // A dialogue group head backed by a real character carries the hover-reveal placement dropdown
+    // (WI-3): a standalone line is a run of one, so it counts too. A bare-name speaker has no character
+    // to place, so it gets none.
+    const dialogueHead = isDialogue && row.groupRole !== "member"
+        && block.kind === "nodeAction" && block.payload.action === "dialogue" && Boolean(block.payload.characterId);
+    const expressionMember = row.groupRole === "member"
+        && block.kind === "action" && block.payload.action === "character" && block.payload.operation === "expression";
+    // Every non-dialogue, non-narration/note row carries a low-key colour bar at its left edge, so
+    // scene / character / sound / flow rows read apart at a glance. Same single source as the badge
+    // (STORY_COMMAND_GROUPS in storyCommandCategories.ts, read through getBlockBadgeInfo - the group,
+    // not the category, is the colour unit); narration/note and in-group expression members keep zero
+    // chrome.
+    const categoryColor = !isDialogue && !hideBadge && row.groupRole !== "member" ? getBlockBadgeInfo(block).iconColor : null;
+    /**
+     * A dialogue opens a block: the speaker's name heads the run on its own line, the words follow
+     * underneath, and the portrait stays out in the gutter beside them (U1 WI-3).
+     *
+     * The name used to sit inline in front of the first line, which is what made the run impossible to
+     * read as one thing: the body text started after the name, so it started at a different x on the
+     * head than on every continuation — and, because the name's width is the name's *length*, at a
+     * different x for every speaker. Five distinct left edges on one screen, four of them accidental.
+     * On its own line the name lands on the same baseline as the words it introduces, and every line
+     * of every run by every speaker starts at exactly one x.
+     */
+    const stackedDialogue = isDialogue && !dialogueMember;
+    /**
+     * The group's attribution rail (U1 WI-1), drawn on the ROW rather than inside the badge slot.
+     *
+     * It used to be a 1px hairline inside a 24px box: `rgba(255,255,255,0.1)` at rest, i.e. 1.27:1 on
+     * the editor's backdrop, which is invisible in the literal sense, and it only lit up on hover. Two
+     * same-speaker continuations and a narration line therefore rendered identically — grouping was
+     * subtracting information. On the row it can span the full height, so consecutive members join
+     * into one unbroken line back to the speaker, and it is `fg-subtle` (4.1:1) at rest.
+     */
+    const groupRail = row.groupRole === "member" || row.groupContinues
+        ? {
+            // Centre of the portrait column, plus this row's nesting indent and the two chrome columns.
+            left: `calc(var(--nl-story-gutter) + var(--nl-story-handle,20px) + ${row.depth * RAIL_STEP + STORY_DENSITY_METRICS[props.density].avatar / 2 - 1}px)`,
+            // A head hands the rail off from under its own portrait; a member carries it edge to edge.
+            top: row.groupRole === "member" ? 0 : ROW_CONTENT_PAD_PX + STORY_DENSITY_METRICS[props.density].avatar,
+        }
+        : null;
+    /**
+     * Whether the pointer is on this row, kept local so a hover re-renders one row and nothing else.
+     *
+     * It gates the *mounting* of the hover cluster. Those buttons were always in the DOM, merely
+     * invisible: three buttons and their icons on every row of the document, which is a third of a
+     * row's nodes bought for the one row the pointer is actually on. The drag handle is deliberately
+     * NOT gated — it is `tabIndex={0}` and reachable by keyboard, so it has to exist to be focused.
+     */
+    /**
+     * Row lint. Cheap (two lookups) and derived, so it costs a memoised row nothing until something
+     * about that row actually changes.
+     */
+    const diagnostic = diagnoseRow({ block, context: props.commandContext });
+    const [hovered, setHovered] = useState(false);
+    const reduceMotion = useReduceMotion();
+    const showRowActions = hovered || active;
     const { attributes, listeners, setActivatorNodeRef, setNodeRef, transform, transition, isDragging } = useSortable({
         id: row.block.id,
+        // Reduce-motion means the sort animation is off at the source, not merely overridden in CSS:
+        // dnd-kit writes this transition as an inline style, which the stylesheet's blanket rule
+        // cannot reach.
+        transition: reduceMotion ? null : undefined,
     });
     const sortableStyle: CSSProperties = {
         transform: toSortableTransform(transform),
@@ -140,12 +251,23 @@ export function StoryBlockRow(props: {
             style={sortableStyle}
             data-story-row-block-id={block.id}
             className={[
-                "group relative grid min-h-[35px] grid-cols-[36px_28px_1fr] items-start border-l-2 pr-3",
+                // Height comes from the density's single-line box plus the content column's `py-1`, so
+                // every column can centre inside the same box (see STORY_DENSITY_METRICS). `items-start`
+                // is load-bearing: a wrapped line keeps its first line aligned with the badge.
+                "group relative grid min-h-[calc(var(--nl-story-row-box)+0.5rem)] grid-cols-[var(--nl-story-gutter)_var(--nl-story-handle,20px)_1fr] items-start border-l-2 pr-3",
                 selected ? "border-primary bg-primary/20" : active ? "border-primary bg-fill-subtle" : "border-transparent hover:bg-fill-subtle",
+                // A disabled row (WI-3) dims whole — muted content, kept line number — but no invented
+                // chrome; the runtime treats it as absent.
+                row.disabled ? "opacity-45" : "",
             ].join(" ")}
-            onClick={props.onSelect}
-            onMouseDown={props.onMouseDown}
-            onMouseEnter={props.onMouseEnter}
+            onClick={on.onSelect}
+            onContextMenu={on.onContextMenu}
+            onMouseDown={on.onMouseDown}
+            onMouseEnter={() => {
+                setHovered(true);
+                on.onMouseEnter();
+            }}
+            onMouseLeave={() => setHovered(false)}
             onDoubleClick={event => {
                 event.stopPropagation();
                 // A row that holds text enters edit from the mouseup gesture, which carries the
@@ -155,21 +277,41 @@ export function StoryBlockRow(props: {
                 if ((event.target as HTMLElement | null)?.closest?.("[data-story-row-text]")) {
                     return;
                 }
-                textSegment ? props.onStartTextEdit() : props.onOpenInspector();
+                textSegment ? on.onStartTextEdit() : on.onOpenInspector();
             }}
         >
-            {block.kind === "action" && block.payload.action === "setBackground" && !inspectorOpen ? (
+            {block.kind === "action" && block.payload.action === "setBackground" ? (
                 <BackgroundRowArtwork payload={block.payload} selected={selected} active={active} />
             ) : null}
-            <div className="relative flex h-full items-start justify-end pt-1 text-[12px] tabular-nums text-fg-subtle">
-                <div className="flex min-h-[27px] items-center gap-1">
+            {categoryColor ? (
+                // 3px at 0.85, not 2px at 0.55: the dimmed hairline measured 2.87:1 against the
+                // editor backdrop — under the 3:1 floor for non-text, and it is the only thing telling
+                // a `/bg` row from a `/sound` one at a glance.
+                <span
+                    aria-hidden
+                    className="pointer-events-none absolute inset-y-0 left-0 w-[3px]"
+                    style={{ backgroundColor: categoryColor, opacity: 0.85 }}
+                />
+            ) : null}
+            {groupRail ? (
+                <span
+                    aria-hidden
+                    className={[
+                        "pointer-events-none absolute bottom-0 w-0.5 rounded-full",
+                        selected || active ? "bg-primary" : "bg-fg-subtle",
+                    ].join(" ")}
+                    style={groupRail}
+                />
+            ) : null}
+            <div className="relative flex h-full items-start justify-end pt-1 text-2xs tabular-nums text-fg-subtle/60 transition-colors group-hover:text-fg-subtle">
+                <div className="flex min-h-[var(--nl-story-row-box)] items-center gap-0.5">
                     {canFold ? (
                         <button
                             type="button"
-                            className="rounded text-fg-subtle hover:bg-fill hover:text-primary"
+                            className="rounded-md text-fg-subtle hover:bg-fill hover:text-primary"
                             onClick={event => {
                                 event.stopPropagation();
-                                props.onToggleCollapsed();
+                                on.onToggleCollapsed();
                             }}
                         >
                             {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
@@ -180,7 +322,10 @@ export function StoryBlockRow(props: {
                     <span>{row.lineNumber}</span>
                 </div>
             </div>
-            <div className="relative flex self-stretch items-center justify-center">
+            {/* The handle centres inside the SAME single-line box the text and the line number use,
+                not over the whole row: on a wrapped row, centring over the row would drift it below
+                the line it grabs. */}
+            <div className="relative flex min-h-[calc(var(--nl-story-row-box)+0.25rem)] items-center justify-center pt-1">
                 <div
                     ref={setActivatorNodeRef}
                     {...attributes}
@@ -189,7 +334,9 @@ export function StoryBlockRow(props: {
                     tabIndex={0}
                     aria-label={t("story.rows.dragRow")}
                     title={t("story.rows.dragRow")}
-                    className="flex h-7 w-7 touch-none select-none items-center justify-center rounded text-fg-subtle opacity-0 transition-colors hover:cursor-grab hover:text-primary hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 group-hover:opacity-100"
+                    // Sized to the (narrowed) column so the invisible-but-clickable target never
+                    // overhangs into the badge beside it — an opacity-0 button still takes clicks.
+                    className="flex h-7 w-[var(--nl-story-handle,20px)] touch-none select-none items-center justify-center rounded-md text-fg-subtle opacity-0 transition-colors hover:cursor-grab hover:text-primary hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60 group-hover:opacity-100"
                     onMouseDown={event => event.stopPropagation()}
                     onClick={event => event.stopPropagation()}
                 >
@@ -199,47 +346,88 @@ export function StoryBlockRow(props: {
             <div className="relative min-w-0 py-1">
                 <RailGuides depth={row.depth} highlight={selected || active} />
                 <div style={{ paddingLeft: row.depth * RAIL_STEP }}>
-                <div className="flex min-h-[27px] min-w-0 items-center gap-2">
+                {lensBarTrack ? (
+                    <LensTrackContent
+                        row={row}
+                        scene={scene}
+                        document={document}
+                        characters={characters}
+                        commandContext={props.commandContext}
+                        tempSpeakers={props.tempSpeakers}
+                        onSetSpeaker={on.onSetSpeaker}
+                        onCreateCharacter={on.onCreateCharacter}
+                        onSetDialogueCharacter={on.onSetDialogueCharacter}
+                        onUpdatePayload={on.onUpdatePayload}
+                        onAddInside={on.onAddInside}
+                        onInsertAfter={on.onInsertAfter}
+                        onDeleteRow={on.onDeleteRow}
+                        active={active}
+                    />
+                ) : (
+                <>
+                <div className={[
+                    "flex min-h-[var(--nl-story-row-box)] min-w-0 gap-2",
+                    // A dialogue block is read top-down (portrait, name, words), so its columns hang
+                    // from the top; every other row keeps the single centred line.
+                    stackedDialogue ? "items-start" : "items-center",
+                ].join(" ")}>
                     {containerInfo ? (
-                        <ContainerPill info={containerInfo} />
-                    ) : hideBadge ? (
-                        <span className="h-6 w-6 shrink-0" aria-hidden />
+                        <>
+                            <ContainerPill info={containerInfo} />
+                            {lensMode ? <ContainerModeBadge mode={lensMode} /> : null}
+                        </>
                     ) : (
-                        <BlockBadge block={block} characters={characters} />
+                        // The gutter's last column: one fixed width for every row at a given density,
+                        // so nothing in it — portrait, category plate, differential bead, or the empty
+                        // slot a continuation leaves for the rail — can move the text baseline beside
+                        // it. A category plate stays 28px and sits at the column's leading edge rather
+                        // than growing into it (U1).
+                        <span className="flex w-[var(--nl-story-avatar,28px)] shrink-0 items-center" aria-hidden={dialogueMember || hideBadge}>
+                            {expressionMember ? (
+                                <GroupExpressionBead block={block} characters={characters} />
+                            ) : dialogueMember || hideBadge ? null : (
+                                <BlockBadge block={block} characters={characters} appearance={row.appearance} portrait={isDialogue} />
+                            )}
+                        </span>
                     )}
                     {containerInfo?.role === "branch" && containerInfo.hasCondition ? (
                         <ConditionChip
                             block={block}
                             scene={scene}
                             document={document}
-                            onUpdatePayload={props.onUpdatePayload}
+                            onUpdatePayload={on.onUpdatePayload}
                         />
                     ) : null}
                     {containerInfo?.repeatTimes !== undefined ? (
-                        <RepeatTimesField block={block} onUpdatePayload={props.onUpdatePayload} />
+                        <RepeatTimesField block={block} onUpdatePayload={on.onUpdatePayload} />
                     ) : null}
-                    {editing && textSegment ? (
+                    {expressionMember ? (
+                        <GroupExpressionMember block={block} characters={characters} />
+                    ) : editing && textSegment ? (
                         <TextEditBox
                             editorRef={textInputRef}
                             initialCaret={props.editInitialCaret}
-                            onEditRichChange={props.onEditRichChange}
-                            onCommitTextEdit={props.onCommitTextEdit}
-                            onExitTextEdit={props.onExitTextEdit}
-                            onContinue={props.onContinue}
-                            onArrowOut={props.onArrowOut}
-                            onGoalColumnInvalidated={props.onGoalColumnInvalidated}
-                            onBackspaceAtEmptyStart={props.onBackspaceAtEmptyStart}
-                            onUndoBeyondRow={props.onUndoBeyondRow}
-                            onRedoBeyondRow={props.onRedoBeyondRow}
-                            onInsertAfter={props.onInsertAfter}
+                            onEditRichChange={on.onEditRichChange}
+                            onCommitTextEdit={on.onCommitTextEdit}
+                            onExitTextEdit={on.onExitTextEdit}
+                            onContinue={on.onContinue}
+                            onArrowOut={on.onArrowOut}
+                            onGoalColumnInvalidated={on.onGoalColumnInvalidated}
+                            onBackspaceAtEmptyStart={on.onBackspaceAtEmptyStart}
+                            onUndoBeyondRow={on.onUndoBeyondRow}
+                            onRedoBeyondRow={on.onRedoBeyondRow}
+                            onInsertAfter={on.onInsertAfter}
                             block={block}
                             scene={scene}
                             tempSpeakers={props.tempSpeakers}
-                            onSetSpeaker={props.onSetSpeaker}
-                            onCreateCharacter={props.onCreateCharacter}
+                            onSetSpeaker={on.onSetSpeaker}
+                            onCreateCharacter={on.onCreateCharacter}
                             document={document}
                             characters={characters}
-                            onSetDialogueCharacter={props.onSetDialogueCharacter}
+                            onSetDialogueCharacter={on.onSetDialogueCharacter}
+                            hideSpeaker={dialogueMember}
+                            suppressSpeakerColor={selected}
+                            stacked={stackedDialogue}
                         />
                     ) : textSegment || !containerInfo ? (
                         <BlockPreview
@@ -247,49 +435,80 @@ export function StoryBlockRow(props: {
                             scene={scene}
                             commandContext={props.commandContext}
                             tempSpeakers={props.tempSpeakers}
-                            onSetSpeaker={props.onSetSpeaker}
-                            onCreateCharacter={props.onCreateCharacter}
+                            onSetSpeaker={on.onSetSpeaker}
+                            onCreateCharacter={on.onCreateCharacter}
                             document={document}
                             characters={characters}
-                            onSetDialogueCharacter={props.onSetDialogueCharacter}
+                            onSetDialogueCharacter={on.onSetDialogueCharacter}
+                            hideSpeaker={dialogueMember}
+                            suppressSpeakerColor={selected}
+                            stacked={stackedDialogue}
+                            onUpdatePayload={on.onUpdatePayload}
                         />
                     ) : null}
                     <div className="ml-auto flex shrink-0 items-center gap-1">
                         {containerInfo ? (
-                            <ContainerHeaderAdd info={containerInfo} onAdd={() => props.onAddInside(block.id)} />
+                            <>
+                                {lensMode ? <LensToggle active={props.lensActive} onToggle={on.onToggleLens} /> : null}
+                                <ContainerHeaderAdd info={containerInfo} onAdd={() => on.onAddInside(block.id)} />
+                            </>
                         ) : (
                             <>
+                                {dialogueHead && showRowActions ? (
+                                    <GroupHeadPositionControl position={row.appearance?.position} active={active} onSetPosition={on.onSetPosition} />
+                                ) : null}
+                                {diagnostic ? <RowDiagnosticMark code={diagnostic.code} /> : null}
                                 <StoryVoiceIndicator block={block} />
-                                <RowActions onInsertAfter={props.onInsertAfter} onDelete={props.onDeleteRow} active={active} />
+                                {showRowActions ? (
+                                    <RowActions onInsertAfter={on.onInsertAfter} onDelete={on.onDeleteRow} active={active} />
+                                ) : null}
                             </>
                         )}
-                        <RowPlayAction block={block} active={active} onPlay={() => props.onPlayFromRow(block.id)} />
+                        {showRowActions ? (
+                            <RowPlayAction block={block} active={active} onPlay={() => on.onPlayFromRow(block.id)} />
+                        ) : null}
                     </div>
                 </div>
                 {containerInfo ? (
                     <ContainerFooter
                         block={block}
                         info={containerInfo}
-                        onAddInside={() => props.onAddInside(block.id)}
-                        onAddBranch={branch => props.onAddBranch(block.id, branch)}
+                        onAddInside={() => on.onAddInside(block.id)}
+                        onAddBranch={branch => on.onAddBranch(block.id, branch)}
                     />
                 ) : null}
-                {inspectorOpen ? (
-                    <ActionInspector
-                        block={block}
-                        document={document}
-                        sceneId={scene.id}
-                        characters={characters}
-                        onUpdatePayload={props.onUpdatePayload}
-                        onClose={props.onCloseInspector}
-                        onSetDialogueCharacter={props.onSetDialogueCharacter}
-                        generateTextId={props.generateTextId}
-                        onCreateLayer={props.onCreateLayer}
-                    />
+                {/* A prose track on the ordinary path still carries the lens's tail "+" when it is the
+                    container's last child — the affordance belongs to the lens, not to the bar. */}
+                {lensTrack?.segment.isLast && block.parentId ? (
+                    <LensTailAdd onAdd={() => on.onAddInside(block.parentId as StoryBlockId)} />
                 ) : null}
+                </>
+                )}
                 </div>
             </div>
         </div>
+    );
+});
+
+
+/**
+ * The lint mark: a small warning glyph beside the voice indicator, with the reason on hover.
+ *
+ * Always visible rather than hover-revealed — the whole point is to be noticed while reading, and a
+ * warning you have to go looking for is not one.
+ */
+function RowDiagnosticMark({ code }: { code: StoryRowDiagnosticCode }) {
+    const { t } = useTranslation();
+    const label = t(`story.diagnostics.${code}` as TranslationKey);
+    return (
+        <span
+            className="grid h-5 w-5 shrink-0 place-items-center text-warning"
+            title={label}
+            aria-label={label}
+            role="img"
+        >
+            <TriangleAlert className="h-3.5 w-3.5" />
+        </span>
     );
 }
 
@@ -325,6 +544,12 @@ function TextEditBox(props: {
     tempSpeakers: TempSpeakerRef[];
     onSetSpeaker: (speaker: { characterId: string } | { speakerName: string } | null) => void;
     onCreateCharacter: (name: string) => void;
+    /** In-group dialogue member (WI-5): drop the nametag and indent the text, matching the read row. */
+    hideSpeaker?: boolean;
+    /** Row is selected: the nametag yields its accent colour to the selection highlight. */
+    suppressSpeakerColor?: boolean;
+    /** `comfortable` dialogue block (U1 WI-3): nametag on its own line above the field. */
+    stacked?: boolean;
 }) {
     const { t } = useTranslation();
     const dialoguePayload = props.block.kind === "nodeAction" && props.block.payload.action === "dialogue"
@@ -358,6 +583,12 @@ function TextEditBox(props: {
         [props.document, props.scene.id, persistentVars],
     );
     const [interpEdit, setInterpEdit] = useState<InterpolationClickInfo | null>(null);
+    const [eventEdit, setEventEdit] = useState<EventClickInfo | null>(null);
+    // The row's speaking character, resolved for the inline-expression picker (dialogue rows only).
+    const rowCharacter = useMemo(
+        () => props.characters.find(character => character.profile.getId() === dialoguePayload?.characterId) ?? null,
+        [props.characters, dialoguePayload?.characterId],
+    );
     // While a toolbar popover (color palette, pause config) is open, blur must not commit.
     const commitGuardRef = useRef(false);
     // Timestamp of the most recent pointerdown on the floating toolbar. Any blur that follows
@@ -399,6 +630,28 @@ function TextEditBox(props: {
         props.editorRef.current?.focus();
     };
 
+    const openEvent = (info: EventClickInfo) => {
+        commitGuardRef.current = true;
+        setEventEdit(info);
+    };
+    const closeEvent = () => {
+        commitGuardRef.current = false;
+        setEventEdit(null);
+        props.editorRef.current?.focus();
+    };
+    // Toolbar "expression" button: insert a default event (the character's default form) at the
+    // caret, then open the picker on it so the author refines form/differential/SE in one motion.
+    const insertEvent = () => {
+        const characterId = dialoguePayload?.characterId;
+        if (!characterId) {
+            return;
+        }
+        const info = props.editorRef.current?.insertEvent({ expression: { characterId } });
+        if (info) {
+            openEvent(info);
+        }
+    };
+
     const handleBlur = () => {
         // Defer so focus can settle.
         window.setTimeout(() => {
@@ -419,9 +672,17 @@ function TextEditBox(props: {
     };
 
     return (
-        <div ref={containerRef} className="relative flex min-w-0 flex-1 items-center gap-2 overflow-visible">
-            <RichTextToolbar editor={props.editorRef} anchorRef={containerRef} commitGuard={commitGuardRef} active={activeMarks} hasVariables={variableOptions.scene.length + variableOptions.saved.length + variableOptions.persistent.length > 0} />
-            {dialoguePayload ? (
+        <div
+            ref={containerRef}
+            className={[
+                "relative flex min-w-0 flex-1 overflow-visible",
+                // Mirrors the read row's stacked block exactly, so opening a dialogue for editing does
+                // not move a single glyph.
+                props.stacked ? "flex-col items-start" : "items-center gap-2",
+            ].join(" ")}
+        >
+            <RichTextToolbar editor={props.editorRef} anchorRef={containerRef} commitGuard={commitGuardRef} active={activeMarks} hasVariables={variableOptions.scene.length + variableOptions.saved.length + variableOptions.persistent.length > 0} canInsertEvent={Boolean(dialoguePayload?.characterId)} onInsertEvent={insertEvent} />
+            {dialoguePayload && !props.hideSpeaker ? (
                 <CharacterSelectTrigger
                     characters={props.characters}
                     tempSpeakers={props.tempSpeakers}
@@ -430,6 +691,8 @@ function TextEditBox(props: {
                     onChoose={props.onSetSpeaker}
                     onCreateCharacter={props.onCreateCharacter}
                     style={textStyle}
+                    suppressColor={props.suppressSpeakerColor}
+                    heading={props.stacked}
                 />
             ) : null}
             <RichTextInput
@@ -439,7 +702,13 @@ function TextEditBox(props: {
                 // Edit in place, VS Code style: no box, no sunken background, no horizontal padding — the
                 // caret lands exactly where the read-only text sat. The active/selected row highlight is
                 // the "you are here" signal, so the field needs none of its own. See the interaction model.
-                className="min-h-[20px] flex-1 whitespace-pre-wrap break-words bg-transparent text-fg outline-none empty:before:italic empty:before:text-fg-subtle empty:before:content-[attr(data-placeholder)]"
+                // A group member needs no indent of its own: the row holds the portrait column open
+                // for it, so read and edit start at the same x and entering edit never jumps.
+                className={[
+                    "min-h-[20px] whitespace-pre-wrap break-words bg-transparent text-fg outline-none empty:before:italic empty:before:text-fg-subtle empty:before:content-[attr(data-placeholder)]",
+                    // Down a column the main axis is vertical, so the field takes its width outright.
+                    props.stacked ? "w-full" : "flex-1",
+                ].join(" ")}
                 style={textStyle}
                 placeholder={editorPlaceholder(props.block, t)}
                 onChange={props.onEditRichChange}
@@ -454,6 +723,7 @@ function TextEditBox(props: {
                 onRedoBeyondRow={props.onRedoBeyondRow}
                 onPauseClick={openPause}
                 onInterpolationClick={openInterp}
+                onEventClick={openEvent}
                 resolveInterpolationLabel={resolveInterpolationLabel}
                 onActiveMarksChange={setActiveMarks}
             />
@@ -489,6 +759,22 @@ function TextEditBox(props: {
                     onCommitTextEdit={props.onCommitTextEdit}
                 />
             ) : null}
+            {eventEdit ? (
+                <ExpressionPopover
+                    anchor={eventEdit.anchor}
+                    value={eventEdit.value}
+                    character={rowCharacter}
+                    onChange={event => {
+                        props.editorRef.current?.updateEventAt(eventEdit.unit, event);
+                        setEventEdit(current => (current ? { ...current, value: event } : current));
+                    }}
+                    onRemove={() => {
+                        props.editorRef.current?.removeEventAt(eventEdit.unit);
+                        closeEvent();
+                    }}
+                    onClose={closeEvent}
+                />
+            ) : null}
         </div>
     );
 }
@@ -516,30 +802,123 @@ function RowActions(props: { onInsertAfter: () => void; onDelete: () => void; ac
                 props.active ? "opacity-100" : "pointer-events-none opacity-0",
             ].join(" ")}
         >
+            {/* Icons, not words: the cluster sits at the end of every row and two text buttons cost
+                three times the width while saying what the glyph and its tooltip already say. The
+                labels stay as `aria-label`, so the accessible names did not change with the look. */}
             <button
                 type="button"
                 tabIndex={-1}
                 title={t("story.rows.insertTitle", { keys: insertKeys })}
-                className="rounded px-1.5 py-1 text-2xs text-fg-muted hover:bg-fill hover:text-primary"
+                aria-label={t("story.rows.insert")}
+                className="grid h-6 w-6 place-items-center rounded-md text-fg-muted hover:bg-fill hover:text-primary"
                 onClick={event => {
                     event.stopPropagation();
                     props.onInsertAfter();
                 }}
             >
-                {t("story.rows.insert")}
+                <Plus className="h-3.5 w-3.5" />
             </button>
             <button
                 type="button"
                 tabIndex={-1}
                 title={t("story.rows.deleteTitle", { keys: deleteKeys })}
-                className="rounded px-1.5 py-1 text-2xs text-fg-muted hover:bg-danger/10 hover:text-danger"
+                aria-label={t("story.rows.delete")}
+                className="grid h-6 w-6 place-items-center rounded-md text-fg-muted hover:bg-danger/10 hover:text-danger"
                 onClick={event => {
                     event.stopPropagation();
                     props.onDelete();
                 }}
             >
-                {t("story.rows.delete")}
+                <Trash2 className="h-3.5 w-3.5" />
             </button>
+        </div>
+    );
+}
+
+const STAGE_PLACEMENTS: { value: StoryStagePlacement; icon: typeof AlignLeft }[] = [
+    { value: "left", icon: AlignLeft },
+    { value: "center", icon: AlignCenter },
+    { value: "right", icon: AlignRight },
+];
+
+/**
+ * The dialogue group head's placement control (WI-3, M3.1): a hover-reveal dropdown that reads the
+ * speaker's current `at=` and writes it back. It is a declarative shell — the controller keeps the
+ * document as command lines (rewrites the enter/move `at=`, or inserts a `/move`), so this only ever
+ * shows and picks left/center/right. Absent placement reads as the runtime default, center.
+ */
+function GroupHeadPositionControl(props: { position: StoryStagePlacement | undefined; active: boolean; onSetPosition: (position: StoryStagePlacement) => void }) {
+    const { t } = useTranslation();
+    const [open, setOpen] = useState(false);
+    const anchorRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        if (!open) {
+            return;
+        }
+        const onPointerDown = (event: Event) => {
+            if (!anchorRef.current?.contains(event.target as Node)) {
+                setOpen(false);
+            }
+        };
+        window.addEventListener("mousedown", onPointerDown, true);
+        return () => window.removeEventListener("mousedown", onPointerDown, true);
+    }, [open]);
+
+    const currentValue = props.position ?? "center";
+    const CurrentIcon = (STAGE_PLACEMENTS.find(placement => placement.value === currentValue) ?? STAGE_PLACEMENTS[1]).icon;
+
+    return (
+        <div ref={anchorRef} className="relative">
+            <button
+                type="button"
+                tabIndex={-1}
+                title={t("story.position.label")}
+                aria-label={t("story.position.label")}
+                className={[
+                    "rounded-md p-1 transition-colors hover:bg-fill hover:text-primary",
+                    open || props.active ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+                    open ? "bg-fill text-primary" : "text-fg-muted",
+                ].join(" ")}
+                onClick={event => {
+                    event.stopPropagation();
+                    setOpen(value => !value);
+                }}
+            >
+                <CurrentIcon className="h-4 w-4" />
+            </button>
+            {open ? (
+                <div
+                    className="absolute right-0 top-full z-50 mt-1 flex gap-0.5 rounded-lg border border-edge bg-surface-raised p-1 shadow-xl"
+                    onMouseDown={event => event.stopPropagation()}
+                >
+                    {STAGE_PLACEMENTS.map(placement => {
+                        const Icon = placement.icon;
+                        const selected = placement.value === currentValue;
+                        return (
+                            <button
+                                key={placement.value}
+                                type="button"
+                                tabIndex={-1}
+                                title={t(`story.position.${placement.value}` as TranslationKey)}
+                                aria-label={t(`story.position.${placement.value}` as TranslationKey)}
+                                aria-pressed={selected}
+                                className={[
+                                    "rounded-md p-1.5 transition-colors",
+                                    selected ? "bg-primary/15 text-primary" : "text-fg-muted hover:bg-fill hover:text-fg",
+                                ].join(" ")}
+                                onClick={event => {
+                                    event.stopPropagation();
+                                    props.onSetPosition(placement.value);
+                                    setOpen(false);
+                                }}
+                            >
+                                <Icon className="h-4 w-4" />
+                            </button>
+                        );
+                    })}
+                </div>
+            ) : null}
         </div>
     );
 }
@@ -569,7 +948,7 @@ function RowPlayAction(props: { block: StoryBlock; active: boolean; onPlay: () =
             title={label}
             aria-label={label}
             className={[
-                "flex shrink-0 items-center gap-1 rounded px-1.5 py-1 text-2xs text-fg-muted transition-opacity hover:bg-fill hover:text-primary group-hover:pointer-events-auto group-hover:opacity-100",
+                "flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-2xs text-fg-muted transition-opacity hover:bg-fill hover:text-primary group-hover:pointer-events-auto group-hover:opacity-100",
                 props.active ? "opacity-100" : "pointer-events-none opacity-0",
             ].join(" ")}
             onClick={event => {
@@ -587,6 +966,14 @@ function RowPlayAction(props: { block: StoryBlock; active: boolean; onPlay: () =
 
 /** Indent step (px) per nesting level. Each level draws a vertical guide rail. */
 const RAIL_STEP = 20;
+
+/**
+ * The content column's own top padding (`py-1`), in px.
+ *
+ * The group's attribution rail is positioned on the ROW, which knows nothing of the column's padding,
+ * so a head has to add it back to find the bottom edge of its own portrait.
+ */
+const ROW_CONTENT_PAD_PX = 4;
 
 /** Vertical guide rails, one per ancestor nesting level, so nesting reads at a glance. */
 function RailGuides({ depth, highlight }: { depth: number; highlight: boolean }) {
@@ -610,6 +997,59 @@ function RailGuides({ depth, highlight }: { depth: number; highlight: boolean })
     );
 }
 
+/**
+ * The differential thumbnail an in-group expression row shows, sized as a bead on the group's rail
+ * (U1). It lives in the gutter with the portraits, not in the text column: the row's words — the
+ * differential's name — belong on the same baseline as every other line in the block, and anything
+ * drawn in front of them would be a fourth left edge.
+ */
+function GroupExpressionBead({ block, characters }: { block: StoryBlock; characters: Character[] }) {
+    const { url: imageUrl, frame, showingSprite } = useCharacterBadgeImage(block, undefined, characters);
+    return (
+        <span className="relative ml-[calc((var(--nl-story-avatar,28px)-1rem)/2)] h-4 w-4 shrink-0 overflow-hidden rounded-full border border-edge bg-fill-subtle">
+            {imageUrl ? (
+                showingSprite ? (
+                    <HeadThumbnail url={imageUrl} alt="" frame={frame} className="h-full w-full" iconClassName="h-2.5 w-2.5" />
+                ) : (
+                    <img src={imageUrl} alt="" className="h-full w-full object-cover" draggable={false} />
+                )
+            ) : null}
+        </span>
+    );
+}
+
+/**
+ * The muted body of an in-group expression row (WI-5): the differential's name, and nothing else. It
+ * stays an ordinary row (selection / drag / Enter live on the row around it); only the read-only
+ * content is compacted.
+ *
+ * Its thumbnail moved out to `GroupExpressionBead` in the gutter (U1), so the label starts on the
+ * block's one text baseline — a look change reads as a note inside the block rather than a line that
+ * breaks it, and it adds no left edge of its own.
+ */
+function GroupExpressionMember({ block, characters }: { block: StoryBlock; characters: Character[] }) {
+    const { t } = useTranslation();
+    const label = useMemo(() => {
+        if (block.kind !== "action" || block.payload.action !== "character") {
+            return "";
+        }
+        // Ids, not names: resolving them to labels needs the character record, which this row
+        // summary does not take. The inspector and the picker show the names.
+        const parts: string[] = [];
+        if (block.payload.pose) {
+            parts.push(block.payload.pose);
+        }
+        parts.push(...Object.values(block.payload.tags ?? {}));
+        return parts.join(" · ") || t("story.describe.charOp.expression");
+    }, [block, t]);
+
+    return (
+        <span className="flex min-w-0 flex-1 items-center self-stretch text-2xs text-fg-subtle">
+            <span className="min-w-0 truncate">{label}</span>
+        </span>
+    );
+}
+
 const CONTAINER_PILL_TONE: Record<StoryContainerHeaderInfo["role"], string> = {
     condition: "border-binding/40 bg-binding/10 text-binding",
     branch: "border-binding/40 bg-binding/10 text-binding",
@@ -628,7 +1068,7 @@ function ContainerPill({ info }: { info: StoryContainerHeaderInfo }) {
                 CONTAINER_PILL_TONE[info.role],
             ].join(" ")}
         >
-            {info.role === "option" ? <span aria-hidden className="text-[10px] leading-none">○</span> : null}
+            {info.role === "option" ? <span aria-hidden className="text-2xs leading-none">○</span> : null}
             {info.pill}
         </span>
     );
@@ -706,7 +1146,7 @@ function ConditionChip(props: {
         <>
             <button
                 type="button"
-                className="min-w-0 max-w-[240px] truncate rounded border border-edge bg-fill-subtle px-2 py-0.5 text-xs text-fg-muted transition-colors hover:border-primary/50 hover:text-fg"
+                className="min-w-0 max-w-[240px] truncate rounded-md border border-edge bg-fill-subtle px-2 py-0.5 text-xs text-fg-muted transition-colors hover:border-primary/50 hover:text-fg"
                 onClick={openPopover}
                 onMouseDown={event => event.stopPropagation()}
             >
@@ -751,7 +1191,7 @@ function RepeatTimesField(props: { block: StoryBlock; onUpdatePayload: (payload:
                 onChange={event =>
                     props.onUpdatePayload({ ...payload, times: Math.max(0, Math.floor(Number(event.target.value) || 0)) })
                 }
-                className="w-14 rounded border border-edge bg-fill-subtle px-1.5 py-0.5 text-fg outline-none focus:border-primary/50"
+                className="w-14 rounded-md border border-edge bg-fill-subtle px-1.5 py-0.5 text-fg outline-none focus:border-primary/50"
             />
             <span>{t("story.repeat.times")}</span>
         </label>
@@ -771,7 +1211,7 @@ function ContainerHeaderAdd(props: { info: StoryContainerHeaderInfo; onAdd: () =
                 type="button"
                 tabIndex={-1}
                 title={label}
-                className="rounded px-1.5 py-1 text-2xs text-fg-muted hover:bg-fill hover:text-primary"
+                className="rounded-md px-1.5 py-1 text-2xs text-fg-muted hover:bg-fill hover:text-primary"
                 onClick={event => {
                     event.stopPropagation();
                     props.onAdd();
@@ -797,7 +1237,7 @@ function ContainerFooter(props: {
             <div className="mt-1 flex items-center gap-3 text-2xs text-fg-subtle" style={{ paddingLeft: RAIL_STEP }}>
                 <button
                     type="button"
-                    className="rounded px-1.5 py-0.5 hover:bg-fill hover:text-primary"
+                    className="rounded-md px-1.5 py-0.5 hover:bg-fill hover:text-primary"
                     onClick={event => {
                         event.stopPropagation();
                         props.onAddBranch("elseIf");
@@ -807,7 +1247,7 @@ function ContainerFooter(props: {
                 </button>
                 <button
                     type="button"
-                    className="rounded px-1.5 py-0.5 hover:bg-fill hover:text-primary"
+                    className="rounded-md px-1.5 py-0.5 hover:bg-fill hover:text-primary"
                     onClick={event => {
                         event.stopPropagation();
                         props.onAddBranch("else");
@@ -825,7 +1265,7 @@ function ContainerFooter(props: {
     return (
         <button
             type="button"
-            className="mt-1 flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs italic text-fg-subtle hover:bg-fill hover:text-fg-muted"
+            className="mt-1 flex items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs italic text-fg-subtle hover:bg-fill hover:text-fg-muted"
             style={{ marginLeft: RAIL_STEP }}
             onClick={event => {
                 event.stopPropagation();
@@ -835,6 +1275,176 @@ function ContainerFooter(props: {
             <Plus className="h-3 w-3" />
             {label}
         </button>
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Staging lens (M7): the bar-timeline rendering of a parallel/race container.
+// ---------------------------------------------------------------------------
+
+/** Hatch fill for a track's leading dead time (a wait) — reads as "not an animation", theme-aware. */
+const LENS_DELAY_HATCH = "repeating-linear-gradient(45deg, rgb(var(--nl-fg-subtle) / 0.28) 0, rgb(var(--nl-fg-subtle) / 0.28) 2px, transparent 2px, transparent 5px)";
+/** Share of the content column the time lane occupies; fixed so every track's bars align left-to-right. */
+const LENS_LANE_FLEX = "0 0 44%";
+
+/** The list⇄lens toggle on a parallel/race container header. Pinned while on so the way back is visible. */
+function LensToggle(props: { active: boolean; onToggle: () => void }) {
+    const { t } = useTranslation();
+    const Icon = props.active ? List : GanttChart;
+    return (
+        <button
+            type="button"
+            tabIndex={-1}
+            title={props.active ? t("story.lens.toList") : t("story.lens.toLens")}
+            className={[
+                "shrink-0 rounded-md p-1 transition-colors hover:bg-fill hover:text-primary",
+                props.active ? "text-primary" : "text-fg-subtle opacity-0 group-hover:opacity-100",
+            ].join(" ")}
+            onClick={event => {
+                event.stopPropagation();
+                props.onToggle();
+            }}
+        >
+            <Icon className="h-3.5 w-3.5" />
+        </button>
+    );
+}
+
+/** The engine-mode badge on a parallel/race header (WI-3): `all` / `allAsync` / `any`, in control colour. */
+function ContainerModeBadge({ mode }: { mode: "all" | "allAsync" | "any" }) {
+    const color = getCommandCategory("flow").iconColor;
+    return (
+        <span
+            className="shrink-0 rounded-md border px-1 py-px font-mono text-2xs leading-none"
+            style={{ color, borderColor: color }}
+        >
+            {mode}
+        </span>
+    );
+}
+
+/**
+ * One track's bar. A known duration draws a proportional bar (in the block's category colour), a
+ * leading wait draws a hatched dead-time region, and an undeterminable duration draws an equal-width
+ * dashed stub. For a race, a thin marker sits at the earliest known finish — and every bar still runs
+ * its full length past it, because the engine does NOT abort a race's losers (2026-07-23 裁决).
+ */
+function LensBar({ track, color }: { track: StoryLensRowTrack; color: string }) {
+    const { segment, scaleMs, mode, winnerFinishMs } = track;
+    const pct = (ms: number) => `${Math.min(100, Math.max(0, (ms / scaleMs) * 100))}%`;
+    return (
+        <div className="relative h-3.5 self-center rounded-md bg-fill-subtle/70" style={{ flex: LENS_LANE_FLEX }} aria-hidden>
+            {segment.unknown || segment.disabled ? (
+                // A disabled track is compiled out — it does not set the scale, so a proportional bar
+                // would clamp to a misleading full width. Both it and an undeterminable duration show the
+                // same equal-width dashed stub: "no footprint on this timeline".
+                <div className="absolute inset-y-0 left-0 w-[30%] rounded-md border border-dashed border-fg-subtle/50" />
+            ) : (
+                <>
+                    {segment.delayMs > 0 ? (
+                        <div className="absolute inset-y-0 rounded-l" style={{ left: 0, width: pct(segment.delayMs), backgroundImage: LENS_DELAY_HATCH }} />
+                    ) : null}
+                    {segment.durationMs > 0 ? (
+                        <div className="absolute inset-y-0 min-w-[3px] rounded-md" style={{ left: pct(segment.delayMs), width: pct(segment.durationMs), backgroundColor: color, opacity: 0.6 }} />
+                    ) : null}
+                </>
+            )}
+            {mode === "race" && winnerFinishMs !== null ? (
+                <div className="absolute inset-y-0 w-px bg-primary/70" style={{ left: pct(winnerFinishMs) }}>
+                    <span className="absolute -top-1 h-1.5 w-1.5 rounded-full bg-primary" style={{ left: 0, marginLeft: -2.5 }} />
+                </div>
+            ) : null}
+        </div>
+    );
+}
+
+/**
+ * A lensed container's direct child, rendered as a bar-timeline track: the block's badge and overview
+ * on the left (its `d=` token stays in-place editable), the duration bar on the right, and the row's
+ * own insert/delete actions past it. It is still a full row — selection, drag, inspector, context menu
+ * and playhead all live on the row around this — so only the read chrome changes. A nested container
+ * shows as one compact subgroup track; the last track carries the tail "+" that inserts a new child
+ * into the container (reusing the InsertRow path). Only `RowPlayAction` yields its hover slot to the
+ * bar (a declared M7 concession — "play from here" stays reachable from the context menu); prose
+ * children never reach here at all, they keep the ordinary row (see `LensTrackKind["text"]`), which is
+ * also the only row kind `StoryVoiceIndicator` can ever render on.
+ */
+function LensTrackContent(props: {
+    row: VisibleStoryRow;
+    scene: StoryScene;
+    document: StoryDocument;
+    characters: Character[];
+    commandContext: StoryCommandContext;
+    tempSpeakers: TempSpeakerRef[];
+    onSetSpeaker: (speaker: { characterId: string } | { speakerName: string } | null) => void;
+    onCreateCharacter: (name: string) => void;
+    onSetDialogueCharacter: (characterId: string | undefined) => void;
+    onUpdatePayload: (payload: StoryBlock["payload"]) => void;
+    onAddInside: (parentId: StoryBlockId) => void;
+    onInsertAfter: () => void;
+    onDeleteRow: () => void;
+    active: boolean;
+}) {
+    const { row, scene, document, characters } = props;
+    const block = row.block;
+    const track = row.lensTrack!;
+    const containerInfo = isContainerBlock(block) ? getContainerHeaderInfo(block) : null;
+    const barColor = getBlockBadgeInfo(block).iconColor;
+    return (
+        <>
+            <div className="flex min-h-[var(--nl-story-row-box)] min-w-0 items-center gap-2">
+                {containerInfo ? (
+                    <ContainerPill info={containerInfo} />
+                ) : (
+                    <BlockBadge block={block} characters={characters} appearance={row.appearance} />
+                )}
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                    {containerInfo ? (
+                        <span className="shrink-0 text-2xs tabular-nums text-fg-subtle">{block.childrenIds.length > 0 ? `· ${block.childrenIds.length}` : ""}</span>
+                    ) : (
+                        <BlockPreview
+                            block={block}
+                            scene={scene}
+                            commandContext={props.commandContext}
+                            tempSpeakers={props.tempSpeakers}
+                            onSetSpeaker={props.onSetSpeaker}
+                            onCreateCharacter={props.onCreateCharacter}
+                            document={document}
+                            characters={characters}
+                            onSetDialogueCharacter={props.onSetDialogueCharacter}
+                            onUpdatePayload={props.onUpdatePayload}
+                        />
+                    )}
+                </div>
+                <LensBar track={track} color={barColor} />
+                <RowActions onInsertAfter={props.onInsertAfter} onDelete={props.onDeleteRow} active={props.active} />
+            </div>
+            {track.segment.isLast && block.parentId ? (
+                <LensTailAdd onAdd={() => props.onAddInside(block.parentId as StoryBlockId)} />
+            ) : null}
+        </>
+    );
+}
+
+/** The tail "+" under a lens's last track — reuses the container's inside-insert (InsertRow) path. */
+function LensTailAdd(props: { onAdd: () => void }) {
+    const { t } = useTranslation();
+    return (
+        <div className="mt-1 flex opacity-0 transition-opacity group-hover:opacity-100">
+            <button
+                type="button"
+                tabIndex={-1}
+                title={t("story.container.addAction")}
+                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-2xs text-fg-subtle hover:bg-fill hover:text-primary"
+                onClick={event => {
+                    event.stopPropagation();
+                    props.onAdd();
+                }}
+            >
+                <Plus className="h-3 w-3" />
+                {t("story.container.addAction")}
+            </button>
+        </div>
     );
 }
 
@@ -874,16 +1484,18 @@ function candidateIcon(cursor: StoryCommandCursor, candidate: StoryCommandCandid
  * padding, `whitespace-pre` so runs of spaces measure as typed, and `pointer-events-none` so a click
  * anywhere still lands in the field beneath.
  */
-function CommandGhostHint(props: { value: string; caret: number; textStyle: CSSProperties; commandContext: StoryCommandContext }) {
+function CommandGhostHint(props: { value: string; source: string; caret: number; textStyle: CSSProperties; commandContext: StoryCommandContext; confirmation?: string }) {
     const { t } = useTranslation();
-    const ghost = useMemo(() => getCommandGhost(props.value, props.caret), [props.caret, props.value]);
+    // The ghost and reason parse the canonical "/" line (`source`); the invisible spacer below uses the
+    // displayed `value` so it occupies the exact width the author sees ("@" and "/" render differently).
+    const ghost = useMemo(() => getCommandGhost(props.source, props.caret), [props.caret, props.source]);
     // Why the line will not commit, if it will not. It outranks the hint: naming the next slot while
     // the line is already broken answers a question the author is no longer asking.
     const reason = useMemo(
-        () => getCommandLineReason(props.value, props.commandContext),
-        [props.commandContext, props.value],
+        () => getCommandLineReason(props.source, props.commandContext),
+        [props.commandContext, props.source],
     );
-    if (!ghost && !reason) {
+    if (!ghost && !reason && !props.confirmation) {
         return null;
     }
     return (
@@ -895,7 +1507,11 @@ function CommandGhostHint(props: { value: string; caret: number; textStyle: CSSP
             {/* Invisible, not `opacity-0` on the whole span: only the copy of the typed text should be
                 hidden, and it still has to occupy its exact width to push what follows into place. */}
             <span className="invisible">{props.value}</span>
-            {reason ? (
+            {props.confirmation ? (
+                // The just-declared line's receipt (bible §3.5). It only ever rides an empty slot (the
+                // commit clears the value and the next edit strips it), so it renders flush at the start.
+                <span className="not-italic text-success/80">{props.confirmation}</span>
+            ) : reason ? (
                 <span className="text-danger/80">{`  ${t(reason.key, reason.params)}`}</span>
             ) : (
                 <span className="italic text-fg-subtle">{`<${t(`story.paramHint.${ghost!.hintKey}` as TranslationKey)}>`}</span>
@@ -927,41 +1543,85 @@ export function InsertRow(props: {
     onChooseTempSpeaker: (name: string) => void;
     /** Backspace on the empty slot — dismiss it and step back to the row above. */
     onBackspaceEmpty: () => void;
+    /** When on, a leading "@" opens the action creator like "/" (see `editor.slashAtAlias`). */
+    slashAtAlias: boolean;
 }) {
     const { t } = useTranslation();
-    const chooserQuery = props.mode.value.slice(1);
+    /**
+     * The line being typed lives here, not in the editor's mode.
+     *
+     * A slot is one field; the editor around it is a list of every row in the scene. While the text
+     * was editor state, a keystroke re-rendered that whole list — measurably, ~100ms per character on
+     * a 400-row scene. Keeping it local means typing costs this component and nothing else; the
+     * controller keeps its own copy in a ref (`insertDraftRef`) for the commit and resolve paths, fed
+     * by `onValueChange`.
+     *
+     * The slot object is the identity of "which line is being typed", so a new slot re-seeds the
+     * field. This is React's documented adjust-state-on-prop-change form rather than an effect: an
+     * effect would render one frame of the previous slot's text into the new slot.
+     */
+    const [seededSlot, setSeededSlot] = useState(props.mode.slot);
+    const [value, setValue] = useState(props.mode.initialValue);
+    if (seededSlot !== props.mode.slot) {
+        setSeededSlot(props.mode.slot);
+        setValue(props.mode.initialValue);
+    }
+    const setLineValue = (next: string) => {
+        setValue(next);
+        props.onValueChange(next);
+    };
+    // The line the author sees keeps the trigger they typed; the parser, the cursor, and the command
+    // search read the canonical "/" form (`source`). Same length, so `caret` indexes both.
+    const source = useMemo(() => toCanonicalCommandLine(value, props.slashAtAlias), [value, props.slashAtAlias]);
+    // Drop the trigger character (either "/" or "@") to get the query the menus rank against.
+    const chooserQuery = value.slice(1);
+    // The menu is derived from the text, never stored - so a reopened draft row always has its
+    // completion (bible M3). Escape is the one thing text cannot express: `chooserDismissed` shuts the
+    // menu until the next keystroke clears it (see the controller), so it forces "none" here.
+    const chooser = props.mode.chooserDismissed ? "none" : insertChooserType(value, props.slashAtAlias);
     const menuAnchorRef = useRef<HTMLDivElement | null>(null);
-    const menuPlacement = useAutoMenuPlacement(menuAnchorRef, props.mode.chooser !== "none", 312);
+    const menuPlacement = useAutoMenuPlacement(menuAnchorRef, chooser !== "none", 312);
     const pluginCommands = useStoryPluginActionCommands();
     const actionOptions = useMemo<PaletteActionCommand[]>(
         () => searchActionCommands(
             [
-                // The slash menu lists LINE commands (one per spec); plugin actions ride along as before.
+                // The typing/filter tier lists one entry per spec — the ranked flat list is the right
+                // shape while filtering, so a verb appears once even though it files under many subjects.
                 ...specPaletteCommands().map(command => localizeSpecCommand(command, t)),
-                ...pluginCommands.map(command => localizeActionCommand(command, t)),
+                // A plugin action carries the label its own language pack already resolved.
+                ...pluginCommands,
             ],
             chooserQuery,
         ),
         [chooserQuery, pluginCommands, t],
     );
+    // The empty-state browse is the sidebar's projection, not a second catalogue: same `accepts`
+    // classification (WI-1), and the same one-row-per-command collapse the sidebar's unfiltered list
+    // uses. This menu has no subject filter — it is the whole vocabulary at once — and a verb repeated
+    // under six subjects with the same sentence each time reads as six commands, not as one that
+    // reaches six places. Which places it reaches is the manual's job to say.
+    const browseGroups = useMemo(
+        () => dedupeToPrimarySubject(buildSpecSidebarGroups(pluginCommands, command => localizeSpecCommand(command, t))),
+        [pluginCommands, t],
+    );
     const characterOptions = useMemo(
         () => getSpeakerCandidates(props.characters, props.tempSpeakers, chooserQuery),
         [chooserQuery, props.characters, props.tempSpeakers],
     );
-    const actionMenu = useActionCommandMenuState(actionOptions);
+    const actionMenu = useActionCommandMenuState(actionOptions, chooserQuery, browseGroups);
     const characterMenu = useCharacterPickerState(characterOptions);
     const textStyle = useStoryEditorTextStyle();
 
     // Where the caret is decides what the slot offers, so it has to be state: `/bg fo|` asks for an
     // image, `/bg forest_day t=|` for a transition, and only the caret tells them apart.
-    const [caret, setCaret] = useState(props.mode.value.length);
-    const cursor = useMemo(() => getCommandCursor(props.mode.value, caret), [caret, props.mode.value]);
+    const [caret, setCaret] = useState(props.mode.initialValue.length);
+    const cursor = useMemo(() => getCommandCursor(source, caret), [caret, source]);
     // `form=` can only list the forms of the character this line already named, so the candidates need
     // the args resolved so far.
     const resolvedArgs = useMemo(() => {
-        const line = parseCommandLine(props.mode.value);
+        const line = parseCommandLine(source);
         return line.kind === "command" && line.def ? resolveCommandLine(line, props.commandContext).args : {};
-    }, [props.commandContext, props.mode.value]);
+    }, [props.commandContext, source]);
     const argItems = useMemo<StoryCandidateItem[]>(() => {
         if (cursor.kind !== "positional" && cursor.kind !== "paramValue" && cursor.kind !== "paramName") {
             return [];
@@ -973,7 +1633,11 @@ export function InsertRow(props: {
                 key: `${index}:${candidate.value}`,
                 value: candidate.value,
                 label: candidate.label,
-                detail: candidate.detail,
+                // The kind a name belongs to is carried untranslated; it shares the subject vocabulary
+                // the category strip already names, so it reads in the author's own language.
+                detail: candidate.detailKind
+                    ? t(commandCategoryLabelKey(subjectGroupId(candidate.detailKind)))
+                    : candidate.detail,
                 icon: icon?.icon,
                 iconClassName: icon?.className,
                 tag: candidate.free ? t("story.rows.tempSpeaker") : undefined,
@@ -994,20 +1658,19 @@ export function InsertRow(props: {
      * where an empty list means every param is already given and there is nothing left to say.
      */
     const argValuePosition = cursor.kind === "positional" || cursor.kind === "paramValue";
-    const argMenuOpen = props.mode.chooser === "action"
+    const argMenuOpen = chooser === "action"
         && (cursor.kind === "paramName" ? argItems.length > 0
             : argValuePosition && (argItems.length > 0 || (cursor.query.length > 0 && hasCandidateSource(cursor.param))));
-    const actionMenuOpen = props.mode.chooser === "action" && cursor.kind === "commandName";
+    const actionMenuOpen = chooser === "action" && cursor.kind === "commandName";
 
     /**
      * Replace the token under the caret and put the caret after what was written. The slot's value is
      * controlled, so the caret has to be restored by hand once React has rendered the new text.
      */
     const applyCompletion = (text: string, replace: { start: number; end: number }) => {
-        const value = props.mode.value;
         const next = value.slice(0, replace.start) + text + value.slice(replace.end);
         const nextCaret = replace.start + text.length;
-        props.onValueChange(next);
+        setLineValue(next);
         setCaret(nextCaret);
         window.requestAnimationFrame(() => props.inputRef.current?.setSelectionRange(nextCaret, nextCaret));
     };
@@ -1027,7 +1690,10 @@ export function InsertRow(props: {
     const chooseCommandCandidate = (commandId: string) => {
         const def = getCommandDef(commandId);
         if (def && def.params.length > 0) {
-            applyCompletion(`/${def.token} `, { start: 0, end: props.mode.value.length });
+            // Rebuild the whole line, but keep the trigger the author is using so "@" does not flip to
+            // "/" mid-completion. The commit path canonicalizes it either way.
+            const trigger = actionTrigger(value, props.slashAtAlias) ?? ACTION_TRIGGER;
+            applyCompletion(`${trigger}${def.token} `, { start: 0, end: value.length });
             return;
         }
         props.onChooseCommand(commandId);
@@ -1036,25 +1702,27 @@ export function InsertRow(props: {
     return (
         // The open slot is the active line: it carries the same left-accent + fill the active/editing
         // rows use, so "you are creating a row here" reads at a glance (the rows drop their own
-        // highlight while it is open — see the tab's `insertActive`).
-        <div className="relative grid min-h-[35px] grid-cols-[36px_28px_1fr] items-start border-l-2 border-primary bg-fill-subtle pr-3">
+        // highlight while it is open — see the tab's `insertActive`). The marker attribute lets the
+        // comfortable-density rule open it to the same 46px as a committed row, so narration's Enter
+        // falls into it without a vertical jump.
+        <div data-story-insert-slot="" className="relative grid min-h-[calc(var(--nl-story-row-box)+0.5rem)] grid-cols-[var(--nl-story-gutter)_var(--nl-story-handle,20px)_1fr] items-start border-l-2 border-primary bg-fill-subtle pr-3">
             <div aria-hidden />
-            <div className="flex justify-center pt-1">
+            <div className="flex min-h-[calc(var(--nl-story-row-box)+0.25rem)] items-center justify-center pt-1">
                 <Plus className="h-4 w-4 text-primary" />
             </div>
             <div ref={menuAnchorRef} className="relative min-w-0 py-1">
                 {/* Mirror a row's content column so the slot lines up with its future siblings: guide
-                    rails + depth indent, then a badge-sized spacer before the field (rows reserve the
-                    same 24px + gap, whether they show a badge or hide it). */}
+                    rails + depth indent, then the gutter's portrait column, so the line being typed
+                    starts on exactly the baseline the committed row will keep. */}
                 <RailGuides depth={props.depth ?? 0} highlight={false} />
                 <div style={{ paddingLeft: (props.depth ?? 0) * RAIL_STEP }}>
-                <div className="flex min-h-[27px] items-center gap-2">
-                <span className="h-6 w-6 shrink-0" aria-hidden />
+                <div className="flex min-h-[var(--nl-story-row-box)] items-center gap-2">
+                <span className="w-[var(--nl-story-avatar,28px)] shrink-0" aria-hidden />
                 {/* The ghost hint sits in a wrapper around the textarea rather than the row's own
                     anchor, so it is positioned against the field's box and inherits its exact metrics.
                     `min-w-0 flex-1` moves off the textarea onto the wrapper; the textarea then fills it. */}
                 <div className="relative flex min-w-0 flex-1">
-                <CommandGhostHint value={props.mode.value} caret={caret} textStyle={textStyle} commandContext={props.commandContext} />
+                <CommandGhostHint value={value} source={source} caret={caret} textStyle={textStyle} commandContext={props.commandContext} confirmation={props.mode.confirmation} />
                 <textarea
                     ref={props.inputRef}
                     // Same in-place surface as an editing row (see TextEditBox): the new line reads as a
@@ -1063,22 +1731,25 @@ export function InsertRow(props: {
                     className="relative min-h-[20px] w-full resize-none bg-transparent px-0 py-0 text-fg outline-none placeholder:italic placeholder:text-fg-subtle"
                     style={textStyle}
                     rows={1}
-                    value={props.mode.value}
-                    placeholder={t("story.rows.insertPlaceholder")}
+                    value={value}
+                    // The hint advertises whichever trigger this author actually uses. Suppressed while a
+                    // declaration receipt occupies the ghost zone, so the two do not overprint on the
+                    // empty slot; the next keystroke clears the receipt and the placeholder is moot anyway.
+                    placeholder={props.mode.confirmation ? "" : t("story.rows.insertPlaceholder", { trigger: props.slashAtAlias ? "@" : "/" })}
                     onChange={event => {
                         setCaret(event.target.selectionStart ?? event.target.value.length);
-                        props.onValueChange(event.target.value);
+                        setLineValue(event.target.value);
                     }}
                     // Fires on caret moves as well as selections — the slot has to follow the caret,
                     // not just the text, or clicking back into `/bg |forest` would still offer transitions.
                     onSelect={event => setCaret((event.target as HTMLTextAreaElement).selectionStart ?? 0)}
                     onBlur={() => {
-                        if (props.mode.chooser === "none") {
+                        if (chooser === "none") {
                             props.onCommitNarration(false);
                         }
                     }}
                     onKeyDown={event => {
-                        if (event.key === "Backspace" && props.mode.value === "" && event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0) {
+                        if (event.key === "Backspace" && value === "" && event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0) {
                             event.preventDefault();
                             props.onBackspaceEmpty();
                             return;
@@ -1088,7 +1759,7 @@ export function InsertRow(props: {
                         // half-typed `/set` into a line of prose the author never wrote.
                         if (event.key === "Escape") {
                             event.preventDefault();
-                            props.mode.chooser === "none" ? props.onDiscardSlot() : props.onDismissChooser();
+                            chooser === "none" ? props.onDiscardSlot() : props.onDismissChooser();
                             return;
                         }
                         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1099,10 +1770,10 @@ export function InsertRow(props: {
                             }
                             if (actionMenuOpen) {
                                 event.preventDefault();
-                                actionMenu.moveCommand(event.key === "ArrowDown" ? 1 : -1);
+                                actionMenu.move(event.key === "ArrowDown" ? 1 : -1);
                                 return;
                             }
-                            if (props.mode.chooser === "character") {
+                            if (chooser === "character") {
                                 event.preventDefault();
                                 characterMenu.moveCharacter(event.key === "ArrowDown" ? 1 : -1);
                                 return;
@@ -1122,14 +1793,14 @@ export function InsertRow(props: {
                                 return true;
                             }
                             if (actionMenuOpen) {
-                                const command = actionMenu.activeCommand;
+                                const command = actionMenu.activeStop?.command;
                                 if (!command) {
                                     return false;
                                 }
                                 chooseCommandCandidate(command.id);
                                 return true;
                             }
-                            if (props.mode.chooser === "character") {
+                            if (chooser === "character") {
                                 const candidate = characterMenu.activeCharacter;
                                 if (!candidate) {
                                     return false;
@@ -1160,7 +1831,7 @@ export function InsertRow(props: {
                             // there is no dialogue to keep, so it lands as invalid rather than as a
                             // speaker with nothing to say.
                             if (event.shiftKey) {
-                                props.mode.chooser === "character" ? props.onCommitInvalid() : props.onResolveLine();
+                                chooser === "character" ? props.onCommitInvalid() : props.onResolveLine();
                                 return;
                             }
                             if (!takeHighlighted()) {
@@ -1174,11 +1845,11 @@ export function InsertRow(props: {
                 </div>
                 {actionMenuOpen ? (
                     <ActionCommandMenu
-                        categories={actionMenu.visibleCategories}
-                        activeCategoryId={actionMenu.activeCategoryId}
-                        activeCommandId={actionMenu.activeCommand?.id ?? null}
-                        onSelectCategory={actionMenu.selectCategory}
-                        onHighlightCommand={actionMenu.selectCommand}
+                        browse={actionMenu.browse}
+                        groups={actionMenu.browseGroups}
+                        stops={actionMenu.stops}
+                        activeKey={actionMenu.activeStop?.key ?? null}
+                        onHighlight={actionMenu.selectKey}
                         onChoose={chooseCommandCandidate}
                         onCancel={props.onDismissChooser}
                         placement={menuPlacement}
@@ -1194,7 +1865,7 @@ export function InsertRow(props: {
                         placement={menuPlacement}
                     />
                 ) : null}
-                {props.mode.chooser === "character" ? (
+                {chooser === "character" ? (
                     <CharacterPicker
                         characters={characterOptions}
                         activeCharacterId={characterMenu.activeCharacter?.key ?? null}
@@ -1260,10 +1931,6 @@ export function getSpeakerCandidates(characters: Character[], tempSpeakers: Temp
     return candidates;
 }
 
-type VisibleActionCommandCategory = ActionCommandCategory & {
-    commands: PaletteActionCommand[];
-};
-
 type PopupPlacement = "above" | "below";
 
 function useAutoMenuPlacement(anchorRef: RefObject<HTMLElement | null>, open: boolean, expectedHeight: number): PopupPlacement {
@@ -1301,105 +1968,125 @@ function getPopupPlacementClass(placement: PopupPlacement): string {
     return placement === "above" ? "bottom-full mb-1" : "top-full mt-1";
 }
 
-function useActionCommandMenuState(options: PaletteActionCommand[]) {
-    const visibleCategories = useMemo<VisibleActionCommandCategory[]>(() => {
-        return ACTION_COMMAND_CATEGORIES.map(category => ({
-            ...category,
-            commands: category.id === "all"
-                ? options
-                : options.filter(command => command.category === category.id),
-        }));
-    }, [options]);
-    const [activeCategoryId, setActiveCategoryId] = useState<ActionCommandCategoryId>("all");
-    const [activeCommandId, setActiveCommandId] = useState<string | null>(null);
-
-    const activeCategory = visibleCategories.find(category => category.id === activeCategoryId) ?? visibleCategories[0] ?? null;
-    const activeCommand = activeCategory?.commands.find(command => command.id === activeCommandId) ?? activeCategory?.commands[0] ?? null;
+/**
+ * State for the inline `/` command menu, in two display modes decided by whether the author has typed
+ * a query yet:
+ *  - **browse** (empty query): the whole command set laid out under subject headers, the SAME
+ *    projection the sidebar shows (`buildSpecSidebarGroups`) — a generic verb appears under every
+ *    subject its `accepts` names, so an author browsing 图片 finds "显示" exactly where the sidebar
+ *    puts it. The two menus are one source now; the `/` browse is no longer a second catalogue filed
+ *    single-point by `category` (plan 2026-07-26-003 WI-1).
+ *  - **filter** (a query): the matcher's ranked hits, flat across categories, best match first — the
+ *    ranking is the point, so headers (and the multi-subject repetition) would only get in its way.
+ *
+ * `browseGroups` is the pre-derived sidebar projection (empty query); `options` is the ranked flat
+ * list for the query. Either way the highlight walks `stops` — one stop per rendered row, keyed by
+ * `group:id` so a verb that files under six subjects is six distinct stops. That composite key is what
+ * keeps rule 2 true: one keypress moves one stop, one row is `active`, and Enter takes the row on
+ * screen rather than the first row that shares its id (see {@link browseMenuStops}).
+ */
+function useActionCommandMenuState(
+    options: PaletteActionCommand[],
+    query: string,
+    browseGroups: readonly StoryCommandSidebarGroup[],
+) {
+    const browse = query.trim() === "";
+    // The rows the menu shows, in the order the highlight walks them: the sidebar projection while
+    // browsing, the raw ranked list (one row per command) while filtering.
+    const stops = useMemo<readonly StoryCommandMenuStop[]>(() => {
+        if (browse) {
+            return browseMenuStops(browseGroups);
+        }
+        return options.map(command => {
+            const group = getCommandGroup(command.group);
+            return { key: `${group.id}:${command.id}`, group, command };
+        });
+    }, [browse, browseGroups, options]);
+    const [activeKey, setActiveKey] = useState<string | null>(null);
+    const activeStop = stops.find(stop => stop.key === activeKey) ?? stops[0] ?? null;
 
     useEffect(() => {
-        if (visibleCategories.length === 0) {
-            setActiveCommandId(null);
-            return;
-        }
-        setActiveCategoryId(current => visibleCategories.some(category => category.id === current) ? current : visibleCategories[0].id);
-    }, [visibleCategories]);
+        setActiveKey(current => stops.some(stop => stop.key === current) ? current : stops[0]?.key ?? null);
+    }, [stops]);
 
-    useEffect(() => {
-        if (!activeCategory) {
-            setActiveCommandId(null);
-            return;
-        }
-        setActiveCommandId(current => activeCategory.commands.some(command => command.id === current) ? current : activeCategory.commands[0]?.id ?? null);
-    }, [activeCategory]);
-
-    const selectCategory = (categoryId: ActionCommandCategoryId) => {
-        const category = visibleCategories.find(next => next.id === categoryId);
-        if (!category) {
-            return;
-        }
-        setActiveCategoryId(category.id);
-        setActiveCommandId(category.commands[0]?.id ?? null);
+    const selectKey = (key: string) => {
+        setActiveKey(key);
     };
 
-    const selectCommand = (commandId: string) => {
-        setActiveCommandId(commandId);
-    };
-
-    const moveCommand = (direction: -1 | 1) => {
-        if (!activeCategory || activeCategory.commands.length === 0) {
+    const move = (direction: -1 | 1) => {
+        if (stops.length === 0) {
             return;
         }
-        const currentIndex = Math.max(0, activeCategory.commands.findIndex(command => command.id === activeCommand?.id));
-        const nextIndex = (currentIndex + direction + activeCategory.commands.length) % activeCategory.commands.length;
-        setActiveCommandId(activeCategory.commands[nextIndex].id);
+        const currentIndex = Math.max(0, stops.findIndex(stop => stop.key === activeStop?.key));
+        const nextIndex = (currentIndex + direction + stops.length) % stops.length;
+        setActiveKey(stops[nextIndex].key);
     };
 
     return {
-        visibleCategories,
-        activeCategoryId: activeCategory?.id ?? activeCategoryId,
-        activeCommand,
-        selectCategory,
-        selectCommand,
-        moveCommand,
+        browse,
+        browseGroups,
+        stops,
+        activeStop,
+        activeKey,
+        selectKey,
+        move,
     };
 }
 
+function ActionCommandMenuRow(props: {
+    stop: StoryCommandMenuStop;
+    active: boolean;
+    onHighlight: (key: string) => void;
+    onChoose: (commandId: string) => void;
+}) {
+    const { command, group } = props.stop;
+    // The icon follows the SECTION, not the command's own filing: `/show` listed under 图片 must not
+    // wear a person glyph just because its `category` says 角色 (the sidebar's rule, shared here).
+    const Icon = group.icon;
+    return (
+        <button
+            type="button"
+            role="option"
+            aria-selected={props.active}
+            data-action-command-key={props.stop.key}
+            className={[
+                "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors",
+                props.active ? "bg-primary/15 text-fg" : "hover:bg-fill",
+            ].join(" ")}
+            onMouseDown={() => props.onChoose(command.id)}
+            onMouseEnter={() => props.onHighlight(props.stop.key)}
+        >
+            <Icon className="h-4 w-4 shrink-0" style={{ color: group.iconColor }} />
+            <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm text-fg">{command.label}</span>
+                {command.detail ? <span className="block truncate text-2xs text-fg-subtle">{command.detail}</span> : null}
+            </span>
+        </button>
+    );
+}
+
 function ActionCommandMenu(props: {
-    categories: VisibleActionCommandCategory[];
-    activeCategoryId: ActionCommandCategoryId;
-    activeCommandId: string | null;
-    onSelectCategory: (categoryId: ActionCommandCategoryId) => void;
-    onHighlightCommand: (commandId: string) => void;
+    browse: boolean;
+    groups: readonly StoryCommandSidebarGroup[];
+    stops: readonly StoryCommandMenuStop[];
+    activeKey: string | null;
+    onHighlight: (key: string) => void;
     onChoose: (commandId: string) => void;
     onCancel: () => void;
     placement: PopupPlacement;
 }) {
     const { t } = useTranslation();
-    const activeCategory = props.categories.find(category => category.id === props.activeCategoryId) ?? props.categories[0] ?? null;
     const listRef = useRef<HTMLDivElement | null>(null);
-    const categoryListRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
-        if (!activeCategory) {
+        if (!props.activeKey) {
             return;
         }
         window.requestAnimationFrame(() => {
-            const root = categoryListRef.current;
-            const activeTab = root?.querySelector(`[data-action-category-id="${activeCategory.id}"]`);
-            activeTab?.scrollIntoView({ block: "nearest", inline: "nearest" });
-        });
-    }, [activeCategory?.id]);
-
-    useEffect(() => {
-        if (!props.activeCommandId) {
-            return;
-        }
-        window.requestAnimationFrame(() => {
-            const root = listRef.current;
-            const activeItem = root?.querySelector(`[data-action-command-id="${props.activeCommandId}"]`);
+            const activeItem = listRef.current?.querySelector(`[data-action-command-key="${props.activeKey}"]`);
             activeItem?.scrollIntoView({ block: "nearest" });
         });
-    }, [activeCategory?.id, props.activeCommandId]);
+    }, [props.activeKey]);
 
     return (
         <div
@@ -1409,67 +2096,52 @@ function ActionCommandMenu(props: {
                 event.stopPropagation();
             }}
         >
-            {props.categories.length === 0 ? (
+            {props.stops.length === 0 ? (
                 <button type="button" className="w-full px-3 py-2 text-left text-sm text-fg-muted hover:bg-fill" onMouseDown={props.onCancel}>
                     {t("story.actionCreator.noActions")}
                 </button>
             ) : (
-                <>
-                    <div ref={categoryListRef} className="flex overflow-x-auto border-b border-edge bg-surface" role="tablist" aria-label={t("story.rows.actionTypes")}>
-                        {props.categories.map(category => {
-                            const active = category.id === activeCategory?.id;
+                <div ref={listRef} className="nl-no-scrollbar max-h-64 overflow-auto p-1">
+                    {props.browse ? (
+                        // Empty query: the sidebar's projection, one section per subject, so the author
+                        // sees "here is everything you can do to an image" — a verb appearing under
+                        // several subjects is several rows, each its own highlight stop.
+                        props.groups.map(entry => {
+                            const Icon = entry.group.icon;
                             return (
-                                <button
-                                    key={category.id}
-                                    type="button"
-                                    role="tab"
-                                    aria-selected={active}
-                                    data-action-category-id={category.id}
-                                    className={[
-                                        "relative flex h-9 min-w-[74px] flex-none cursor-default items-center justify-center px-3 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60",
-                                        active ? "bg-surface-raised text-fg" : "text-fg-muted hover:bg-fill-subtle hover:text-fg",
-                                    ].join(" ")}
-                                    onMouseDown={() => props.onSelectCategory(category.id)}
-                                >
-                                    <span className="block truncate">{translateActionCommandCategoryLabel(category, t)}</span>
-                                    {active ? <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 bg-primary/70" aria-hidden /> : null}
-                                </button>
+                                <div key={entry.group.id}>
+                                    <div className="flex items-center gap-1.5 px-2 pb-1 pt-2 text-2xs font-medium uppercase tracking-wide text-fg-subtle">
+                                        <Icon className="h-3 w-3 shrink-0" style={{ color: entry.group.iconColor }} />
+                                        <span>{t(commandCategoryLabelKey(entry.group.id))}</span>
+                                    </div>
+                                    {entry.commands.map(command => {
+                                        const key = `${entry.group.id}:${command.id}`;
+                                        return (
+                                            <ActionCommandMenuRow
+                                                key={key}
+                                                stop={{ key, group: entry.group, command }}
+                                                active={key === props.activeKey}
+                                                onHighlight={props.onHighlight}
+                                                onChoose={props.onChoose}
+                                            />
+                                        );
+                                    })}
+                                </div>
                             );
-                        })}
-                    </div>
-                    <div ref={listRef} className="max-h-64 overflow-auto p-1">
-                        {activeCategory && activeCategory.commands.length === 0 ? (
-                            <button type="button" className="w-full rounded px-2 py-2 text-left text-sm text-fg-muted hover:bg-fill" onMouseDown={props.onCancel}>
-                                {t("story.rows.noCategoryActionFound", { category: translateActionCommandCategoryLabel(activeCategory, t).toLowerCase() })}
-                            </button>
-                        ) : activeCategory?.commands.map(command => {
-                            const Icon = command.icon;
-                            const active = command.id === props.activeCommandId;
-                            const category = getActionCommandCategory(command.category);
-                            return (
-                                <button
-                                    key={command.id}
-                                    type="button"
-                                    role="option"
-                                    aria-selected={active}
-                                    data-action-command-id={command.id}
-                                    className={[
-                                        "flex w-full items-center gap-2 rounded px-2 py-2 text-left transition-colors",
-                                        active ? "bg-primary/15 text-fg" : "hover:bg-fill",
-                                    ].join(" ")}
-                                    onMouseDown={() => props.onChoose(command.id)}
-                                    onMouseEnter={() => props.onHighlightCommand(command.id)}
-                                >
-                                    <Icon className="h-4 w-4 shrink-0" style={{ color: category.iconColor }} />
-                                    <span className="min-w-0 flex-1">
-                                        <span className="block truncate text-sm text-fg">{command.label}</span>
-                                        <span className="block truncate text-2xs text-fg-subtle">{command.detail}</span>
-                                    </span>
-                                </button>
-                            );
-                        })}
-                    </div>
-                </>
+                        })
+                    ) : (
+                        // A query: the matcher's ranking, flat and best-first — headers would fight it.
+                        props.stops.map(stop => (
+                            <ActionCommandMenuRow
+                                key={stop.key}
+                                stop={stop}
+                                active={stop.key === props.activeKey}
+                                onHighlight={props.onHighlight}
+                                onChoose={props.onChoose}
+                            />
+                        ))
+                    )}
+                </div>
             )}
         </div>
     );
@@ -1542,7 +2214,7 @@ function CharacterPicker(props: {
             }}
         >
             {props.characters.length === 0 ? (
-                <button type="button" className="w-full rounded px-2 py-2 text-left text-sm text-fg-muted hover:bg-fill" onMouseDown={props.onClear}>
+                <button type="button" className="w-full rounded-md px-2 py-2 text-left text-sm text-fg-muted hover:bg-fill" onMouseDown={props.onClear}>
                     {t("story.rows.noCharacterFound")}
                 </button>
             ) : (
@@ -1557,7 +2229,7 @@ function CharacterPicker(props: {
                             aria-selected={active}
                             data-character-id={candidate.key}
                             className={[
-                                "flex w-full items-center gap-2 rounded px-2 py-2 text-left transition-colors",
+                                "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors",
                                 active ? "bg-primary/15 text-fg" : "hover:bg-fill",
                             ].join(" ")}
                             onMouseEnter={() => props.onHighlight(candidate.key)}
@@ -1579,7 +2251,7 @@ function CharacterPicker(props: {
                     <div className="my-1 h-px bg-edge" />
                     <button
                         type="button"
-                        className="flex w-full items-center gap-2 rounded px-2 py-2 text-left transition-colors hover:bg-fill"
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors hover:bg-fill"
                         onMouseDown={props.onCreate}
                     >
                         <UserRoundPlus className="h-4 w-4 shrink-0 text-primary" />
@@ -1608,6 +2280,14 @@ function CharacterSelectTrigger(props: {
     onCreateCharacter: (name: string) => void;
     className?: string;
     style?: CSSProperties;
+    /** When the row is selected, drop the accent so the selection highlight owns the nametag colour. */
+    suppressColor?: boolean;
+    /**
+     * The nametag heads its run on its own line (U1): one type size down, no reserved line box, and
+     * its horizontal padding pulled back out by a negative margin — the hover target keeps its 4px,
+     * but the *glyphs* start exactly on the block's text baseline, which is the whole point.
+     */
+    heading?: boolean;
 }) {
     const { t } = useTranslation();
     const rootRef = useRef<HTMLDivElement | null>(null);
@@ -1619,6 +2299,11 @@ function CharacterSelectTrigger(props: {
     const committedName = props.characterId
         ? getCharacterName(props.characters, props.characterId)
         : props.speakerName ?? "";
+    // A real character (not a bare temp speaker) may carry an editor accent colour for its nametag —
+    // but a selected row yields it to the selection highlight (the "you are here" signal wins).
+    const characterColor = props.characterId && !props.speakerName && !props.suppressColor
+        ? getCharacterColor(props.characters, props.characterId)
+        : undefined;
     const candidates = useMemo(
         () => getSpeakerCandidates(props.characters, props.tempSpeakers, draft),
         [draft, props.characters, props.tempSpeakers],
@@ -1673,15 +2358,26 @@ function CharacterSelectTrigger(props: {
     if (!editing) {
         const unassigned = !committedName;
         return (
-            <div ref={rootRef} className="relative shrink-0 overflow-visible">
+            <div ref={rootRef} className={["relative overflow-visible", props.heading ? "w-full" : "shrink-0"].join(" ")}>
                 <button
                     type="button"
                     className={[
-                        "flex h-full min-h-[28px] max-w-full items-center truncate rounded px-1 py-0.5 text-left text-sm hover:bg-fill focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60",
-                        unassigned ? "italic text-fg-subtle hover:text-primary" : props.speakerName ? "text-fg-muted" : "text-primary",
+                        "flex max-w-full items-center truncate rounded-md px-1 py-0.5 text-left hover:bg-fill focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary/60",
+                        // The negative margins are what keep the name line cheap: the hover chip keeps
+                        // its padding, but the padding is pulled back out of the layout, so heading a
+                        // run costs one 16px line and its glyphs start on the baseline, not 4px in.
+                        // `w-fit` matters: the heading's wrapper spans the body width (so a very long
+                        // name truncates at the column rather than at nothing), and without it the
+                        // block-level flex button would stretch its hover chip across the whole line.
+                        props.heading ? "-mx-1 -my-0.5 w-fit text-2xs font-medium leading-4" : "h-full min-h-[28px] text-sm",
+                        unassigned ? "italic text-fg-subtle hover:text-primary" : props.speakerName ? "text-fg-muted" : characterColor ? "" : "text-primary",
                         props.className ?? "",
                     ].join(" ")}
-                    style={props.style}
+                    // A heading takes its size from the class, not from the editor's body type.
+                    style={(() => {
+                        const base = props.heading ? { ...props.style, fontSize: undefined, lineHeight: undefined } : props.style;
+                        return characterColor ? { ...base, color: characterColor } : base;
+                    })()}
                     onMouseDown={event => {
                         event.preventDefault();
                         event.stopPropagation();
@@ -1703,7 +2399,8 @@ function CharacterSelectTrigger(props: {
                 ref={inputRef}
                 value={draft}
                 className={[
-                    "h-full min-h-[28px] w-[128px] rounded border border-primary/50 bg-surface-sunken px-1 py-0.5 text-sm text-fg outline-none",
+                    "h-full min-h-[28px] w-[128px] rounded-md border border-primary/50 bg-surface-sunken px-1 py-0.5 text-sm text-fg outline-none",
+                    props.heading ? "-ml-1" : "",
                     props.className ?? "",
                 ].join(" ")}
                 style={props.style}
@@ -1748,88 +2445,145 @@ function CharacterSelectTrigger(props: {
     );
 }
 
-function BlockBadge({ block, characters }: { block: StoryBlock; characters: Character[] }) {
-    const { label, icon: Icon, iconColor } = getBlockBadgeInfo(block);
-    const characterId = block.kind === "nodeAction" && block.payload.action === "dialogue"
-        ? block.payload.characterId
-        : block.kind === "action" && block.payload.action === "character"
-            ? block.payload.characterId
-            : undefined;
-    const character = characterId
-        ? characters.find(next => next.profile.getId() === characterId)
-        : undefined;
+/**
+ * Which character and appearance a row's badge should picture, and whether to resolve a
+ * differential-specific sprite (vs. fall straight through to the profile thumbnail).
+ *
+ * A character action row (`/show`, `/face`…) pictures its own payload's form/variants. A dialogue row
+ * pictures the speaker's accumulated appearance (WI-3) — but only when one exists; a speaker who has
+ * not been shown keeps the plain thumbnail, so a line before any `/show` does not invent a look.
+ */
+function getBadgeImageSpec(
+    block: StoryBlock,
+    appearance: CharacterAppearanceRef | undefined,
+): { characterId: string; pose?: string; tags?: StoryCharacterTagSelection; resolveVariant: boolean } | null {
+    if (block.kind === "action" && block.payload.action === "character" && block.payload.characterId) {
+        return { characterId: block.payload.characterId, pose: block.payload.pose, tags: block.payload.tags, resolveVariant: true };
+    }
+    if (block.kind === "nodeAction" && block.payload.action === "dialogue" && block.payload.characterId) {
+        // Only a *shown* appearance pictures an avatar — a placement-only appearance (a `/move` on a
+        // never-shown speaker, used by the group-header dropdown) must not invent a look (WI-3, M3.1).
+        return { characterId: block.payload.characterId, pose: appearance?.pose, tags: appearance?.tags, resolveVariant: appearance?.shown === true };
+    }
+    return null;
+}
+
+/**
+ * Longest edge of a composited badge sprite. The plate itself tops out at 40px (U1's comfortable
+ * density) and the head crop reads a sub-rectangle of it, so this is the largest useful size at 2x.
+ */
+const BADGE_COMPOSITE_PX = 96;
+
+/**
+ * The sprite `Asset` + portrait frame a character badge should picture, resolved against the same
+ * rule the runtime uses (shared `representativeAssetId`). The frame is the pose's own portrait
+ * override, else the profile default; `undefined` lets the badge fall back to the automatic head
+ * crop. The `Asset` object (not just its id) is returned because a sprite is a *project* asset and
+ * loads through the asset library, not the editor store.
+ *
+ * A layered character has no single sprite: this returns its bottom-most drawing layer, which the
+ * badge uses only until the composite of the whole stack arrives (and as the fallback when the
+ * compositor cannot draw). See {@link useCharacterBadgeImage}.
+ */
+function resolveCharacterBadgeImage(
+    character: Character,
+    pose: string | undefined,
+    tags: StoryCharacterTagSelection | undefined,
+    lookupAsset: (assetId: string) => Asset<AssetType.Image> | null,
+): { asset: Asset<AssetType.Image> | null; frame?: NormalizedCrop } {
+    const appearance = character.profile.appearance;
+    const summary = appearance.getKind() === "preset"
+        ? { kind: "preset" as const, poses: appearance.getPoses().map(p => ({ id: p.id, name: p.name, assetId: p.assetId })), defaultPoseId: appearance.getDefaultPoseId() }
+        : { kind: "layered" as const, canvas: appearance.getCanvas(), axes: appearance.getAxes(), layers: appearance.getLayers() };
+    const assetId = representativeAssetId(summary, { poseId: pose, tags });
+    const frame = (pose ? appearance.getPose(pose)?.portrait : undefined) ?? character.profile.getPortrait();
+    return { asset: assetId ? lookupAsset(assetId) : null, frame };
+}
+
+/**
+ * The framed avatar a character row should picture: the differential sprite when a look applies
+ * (loaded from the project asset library, framed on the face), else the character thumbnail (an editor
+ * asset, already a square crop). Both share the id-keyed object-URL cache so one sprite is read — and
+ * its head located — once no matter how many rows show it.
+ */
+function useCharacterBadgeImage(
+    block: StoryBlock,
+    appearance: CharacterAppearanceRef | undefined,
+    characters: Character[],
+): { url: string | null; frame?: NormalizedCrop; showingSprite: boolean } {
+    const spec = getBadgeImageSpec(block, appearance);
+    const character = spec ? characters.find(next => next.profile.getId() === spec.characterId) : undefined;
+    // The appearance stores asset ids; the badge cache needs the `Asset` record to fetch bytes, so
+    // the id is resolved against the live library here rather than embedded in the character store
+    // (which is what the old variant slots did, and what made a renamed or replaced asset go stale).
+    const { context, isInitialized } = useWorkspace();
+    const lookupAsset = useCallback((assetId: string): Asset<AssetType.Image> | null => {
+        if (!context || !isInitialized) {
+            return null;
+        }
+        const assets = context.services.get<AssetsService>(Services.Assets).getAssets();
+        return assets?.[AssetType.Image]?.[assetId] ?? null;
+    }, [context, isInitialized]);
+    const resolved = character && spec?.resolveVariant
+        ? resolveCharacterBadgeImage(character, spec.pose, spec.tags, lookupAsset)
+        : { asset: null as Asset<AssetType.Image> | null, frame: undefined };
     const thumbnailId = character?.profile.getThumbnail() ?? null;
-    const thumbnailUrl = useServiceAssetObjectUrl(thumbnailId);
+    const source: BadgeImageSource | null = resolved.asset
+        ? { kind: "project", asset: resolved.asset }
+        : thumbnailId
+            ? { kind: "editor", fileId: thumbnailId }
+            : null;
+    const fallbackUrl = useBadgeImageUrl(source);
+    // A layered character is a stack, so the badge shows the whole thing composited. The single-asset
+    // path above still runs: it is what the badge shows while the composite is being drawn, which
+    // keeps a scrolling list from flashing empty plates.
+    const layered = character && spec?.resolveVariant && character.profile.appearance.getKind() === "layered"
+        ? character
+        : null;
+    const composite = useCompositedSprite(layered, { tags: spec?.tags }, BADGE_COMPOSITE_PX);
+    const url = composite.url ?? fallbackUrl;
+    return { url, frame: resolved.frame, showingSprite: Boolean(composite.url) || resolved.asset !== null };
+}
+
+/**
+ * A row's leading plate: a speaker's face on a dialogue row, the command's category glyph on every
+ * other one.
+ *
+ * `portrait` is what separates the two. A dialogue plate follows the reading density (U1) — 28px in
+ * compact, 40px in comfortable, where it becomes the block's own column — because a differential
+ * head, a crop selection and a nametag colour are all wasted below about 28px. A category glyph does
+ * not grow with it: it is a 14px icon, and a 40px tile around it is chrome.
+ */
+function BlockBadge({ block, characters, appearance, portrait }: { block: StoryBlock; characters: Character[]; appearance?: CharacterAppearanceRef; portrait?: boolean }) {
+    const { label, icon: Icon, iconColor } = getBlockBadgeInfo(block);
+    // A differential-resolved sprite (framed on the face) when a look applies; otherwise the profile
+    // thumbnail (already a square crop, shown as-is); otherwise the category icon.
+    const { url: imageUrl, frame, showingSprite } = useCharacterBadgeImage(block, appearance, characters);
 
     return (
-        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded border border-edge bg-fill-subtle" title={label} aria-label={label}>
-            {thumbnailUrl ? (
-                <img
-                    src={thumbnailUrl}
-                    alt=""
-                    className="h-full w-full object-cover"
-                    draggable={false}
-                />
+        <span
+            className={[
+                "relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-md border border-edge bg-fill-subtle",
+                portrait ? "h-[var(--nl-story-avatar,28px)] w-[var(--nl-story-avatar,28px)]" : "h-7 w-7",
+            ].join(" ")}
+            title={label}
+            aria-label={label}
+        >
+            {imageUrl ? (
+                showingSprite ? (
+                    <HeadThumbnail url={imageUrl} alt="" frame={frame} className="h-full w-full" iconClassName="h-3.5 w-3.5" />
+                ) : (
+                    <img src={imageUrl} alt="" className="h-full w-full object-cover" draggable={false} />
+                )
             ) : (
-                <Icon className="h-3.5 w-3.5" style={{ color: iconColor }} />
+                <>
+                    {/* Badge fill carries the category colour (dimmed), so the icon reads on its own tint. */}
+                    <span aria-hidden className="absolute inset-0" style={{ backgroundColor: iconColor, opacity: 0.14 }} />
+                    <Icon className="relative h-3.5 w-3.5" style={{ color: iconColor }} />
+                </>
             )}
         </span>
     );
-}
-
-function useServiceAssetObjectUrl(fileId: string | null): string | null {
-    const { context, isInitialized } = useWorkspace();
-    const serviceAssets = useMemo(
-        () => context && isInitialized ? context.services.get<ServiceAssetsService>(Services.ServiceAssets) : null,
-        [context, isInitialized],
-    );
-    const [url, setUrl] = useState<string | null>(null);
-    const urlRef = useRef<string | null>(null);
-
-    useEffect(() => {
-        if (urlRef.current) {
-            URL.revokeObjectURL(urlRef.current);
-            urlRef.current = null;
-        }
-        setUrl(null);
-
-        if (!fileId || !serviceAssets) {
-            return;
-        }
-
-        let cancelled = false;
-
-        (async () => {
-            const result = await serviceAssets.readRaw(fileId);
-            if (!result.ok || cancelled) {
-                return;
-            }
-
-            const objectUrl = URL.createObjectURL(new Blob([new Uint8Array(result.data)]));
-            if (cancelled) {
-                URL.revokeObjectURL(objectUrl);
-                return;
-            }
-
-            urlRef.current = objectUrl;
-            setUrl(objectUrl);
-        })();
-
-        return () => {
-            cancelled = true;
-        };
-    }, [fileId, serviceAssets]);
-
-    useEffect(() => {
-        return () => {
-            if (urlRef.current) {
-                URL.revokeObjectURL(urlRef.current);
-                urlRef.current = null;
-            }
-        };
-    }, []);
-
-    return url;
 }
 
 function toSortableTransform(transform: { x: number; y: number } | null): string | undefined {
@@ -1892,30 +2646,48 @@ function BlockPreview(props: {
     tempSpeakers: TempSpeakerRef[];
     onSetSpeaker: (speaker: { characterId: string } | { speakerName: string } | null) => void;
     onCreateCharacter: (name: string) => void;
+    /** In-group dialogue member (WI-5): drop the nametag and indent the text under the group speaker. */
+    hideSpeaker?: boolean;
+    /** Row is selected: the nametag yields its accent colour to the selection highlight. */
+    suppressSpeakerColor?: boolean;
+    /** `comfortable` dialogue block (U1 WI-3): nametag on its own line above the words. */
+    stacked?: boolean;
+    /** Commit an inline quick-param edit (WI-2) through the same history path the inspector uses. */
+    onUpdatePayload: (payload: StoryBlock["payload"]) => void;
 }) {
     const { t } = useTranslation();
     const block = props.block;
     const text = getTextSegment(block);
     const textStyle = useStoryEditorTextStyle();
+    const quickParams = getQuickParams(block);
     if (block.kind === "nodeAction" && block.payload.action === "dialogue") {
         const hasValue = Boolean(text?.value) || Boolean(text?.rich && text.rich.length > 0);
         return (
-            <div className="flex min-w-0 flex-1 items-center gap-2 self-stretch text-sm">
-                <CharacterSelectTrigger
-                    characters={props.characters}
-                    tempSpeakers={props.tempSpeakers}
-                    characterId={block.payload.characterId}
-                    speakerName={block.payload.speakerName}
-                    onChoose={props.onSetSpeaker}
-                    onCreateCharacter={props.onCreateCharacter}
-                    style={textStyle}
-                />
+            <div className={[
+                "flex min-w-0 flex-1 self-stretch text-sm",
+                // Stacked (U1 WI-3): the nametag heads the block on its own line and the words run
+                // full width underneath it, instead of the name eating into the line it introduces.
+                props.stacked ? "flex-col items-start" : "items-center gap-2",
+            ].join(" ")}>
+                {props.hideSpeaker ? null : (
+                    <CharacterSelectTrigger
+                        characters={props.characters}
+                        tempSpeakers={props.tempSpeakers}
+                        characterId={block.payload.characterId}
+                        speakerName={block.payload.speakerName}
+                        onChoose={props.onSetSpeaker}
+                        onCreateCharacter={props.onCreateCharacter}
+                        style={textStyle}
+                        suppressColor={props.suppressSpeakerColor}
+                        heading={props.stacked}
+                    />
+                )}
                 {hasValue && text ? (
-                    <TextClickTarget style={textStyle}>
+                    <TextClickTarget style={textStyle} className={props.stacked ? "w-full" : undefined}>
                         <RichTextView className="min-w-0 flex-1 whitespace-pre-wrap break-words text-fg" segment={text} document={props.document} sceneId={props.scene.id} />
                     </TextClickTarget>
                 ) : (
-                    <TextClickTarget style={textStyle} className="italic text-fg-subtle">{getEmptyTextPlaceholder(block)}</TextClickTarget>
+                    <TextClickTarget style={textStyle} className={["italic text-fg-subtle", props.stacked ? "w-full" : ""].join(" ")}>{getEmptyTextPlaceholder(block)}</TextClickTarget>
                 )}
             </div>
         );
@@ -1939,7 +2711,7 @@ function BlockPreview(props: {
         );
     }
     if (block.kind === "action" && block.payload.action === "setBackground") {
-        return <BackgroundBlockPreview payload={block.payload} />;
+        return <BackgroundBlockPreview payload={block.payload} quickParams={quickParams} onUpdatePayload={props.onUpdatePayload} />;
     }
     if (block.kind === "action" && block.payload.action === "displayable" && block.payload.operation === "transform") {
         return (
@@ -1961,32 +2733,51 @@ function BlockPreview(props: {
         // re-opens the line in place, candidates and all.
         return <DraftRowPreview source={block.payload.source} commandContext={props.commandContext} />;
     }
-    return <span className="min-w-0 flex-1 truncate text-sm text-fg-muted" style={textStyle}>{describeBlock(block, props.characters, props.scene, props.document.scenes)}</span>;
+    // One structured overview path for every action row (bible M5): `[target · modifiers]` with any
+    // quick-edit params inline as clickable tokens; a row with none is just an overview whose only
+    // fragment is the `describeBlock` fallback. setBackground / displayable-transform keep their rich
+    // renderers above (spec-level overrides).
+    return (
+        <BlockOverview
+            block={block}
+            characters={props.characters}
+            scene={props.scene}
+            scenes={props.document.scenes}
+            textStyle={textStyle}
+            onUpdatePayload={props.onUpdatePayload}
+        />
+    );
 }
 
 /**
- * Share of the row width covered by the scrim that keeps the gutter, grip and label legible on top
- * of the artwork. Fixed rather than label-driven so the seam lands in the same place down the list;
- * `BACKGROUND_LABEL_MAX_WIDTH` truncates the label before it can reach the fade.
+ * Width of the artwork strip at the row's trailing edge.
+ *
+ * The artwork used to be painted across the WHOLE row, held down on the left by a blurred scrim. Two
+ * problems, one visual and one mechanical:
+ *
+ *  - A scene with a run of `/bg` rows turned into a wall of photographs with the prose floating on
+ *    top of it. The pictures are a *reference* — "which image is this" — not the content of the line.
+ *  - The scrim used `backdrop-filter`, one of the most expensive things a compositor can be asked
+ *    for, and it was asked for once per background row on every frame that touched them. On a weak
+ *    GPU that is a scroll-killer, and it bought contrast that a plain gradient buys for free.
+ *
+ * A bounded strip fixes both: the row reads as text again, the painted area drops by roughly three
+ * quarters, and the fade is an ordinary gradient mask with no backdrop sampling anywhere.
  */
-const BACKGROUND_SCRIM_WIDTH = "56%";
-/** Softens the scrim's inner edge so it dissolves into the artwork instead of cutting a hard seam. */
-const BACKGROUND_SCRIM_MASK = "linear-gradient(to right, #000 68%, transparent)";
-/**
- * The label's own cap, measured against the content column: the scrim's share of the row, less the
- * gutter + grip + badge that sit ahead of the label. Kept a touch tighter than the fade's start so
- * truncation always wins before the text hits thinning scrim.
- */
-const BACKGROUND_LABEL_MAX_WIDTH = "calc(56% - 84px)";
+const BACKGROUND_STRIP_WIDTH = 180;
+/** Dissolves the strip's leading edge into the row instead of cutting a seam down the list. */
+const BACKGROUND_STRIP_MASK = "linear-gradient(to right, transparent, #000 62%)";
+/** The label's cap: the content column, less the strip it must not run under. */
+const BACKGROUND_LABEL_MAX_WIDTH = `calc(100% - ${BACKGROUND_STRIP_WIDTH + 24}px)`;
 
 /**
- * The picked background, painted across the whole row — gutter and drag grip included — with a
- * translucent blurred panel holding the left side down so the text keeps its contrast. Rendered only
- * for background rows with the inspector closed (its card carries its own picker), which also keeps
- * the asset-url hook off every other row in the list.
+ * The picked background, as a strip at the row's trailing edge. Rendered only for background rows
+ * with the inspector closed (its card carries its own picker), which also keeps the asset-url hook
+ * off every other row in the list.
  *
- * `bg-surface/75` rather than a literal black: on the dark theme it resolves to #0f1115 at 75%, but
- * a fixed black would leave the light theme's near-black `fg` unreadable on top of it.
+ * Under reduce-motion the image is dropped for a plain colour block. That setting is the closest
+ * thing Studio has to "this machine would rather not", and a photograph decoded per background row
+ * is the single most expensive thing the row list asks of a weak machine.
  */
 function BackgroundRowArtwork({ payload, selected, active }: {
     payload: Extract<StoryActionPayload, { action: "setBackground" }>;
@@ -1994,25 +2785,29 @@ function BackgroundRowArtwork({ payload, selected, active }: {
     active: boolean;
 }) {
     const { url } = useAssetObjectUrl(payload.assetId ?? null);
+    const reduceMotion = useReduceMotion();
     const color = !payload.assetId && payload.color ? payload.color : null;
     if (!url && !color) {
         return null;
     }
+    const showImage = Boolean(url) && !reduceMotion;
     return (
-        <span className="pointer-events-none absolute inset-0 select-none overflow-hidden" aria-hidden>
-            {url ? (
-                <img src={url} alt="" draggable={false} className="h-full w-full object-cover object-center" />
+        <span
+            // A hairline top and bottom, so a run of `/bg` rows reads as one strip per row rather
+            // than as a single tall picture down the side of the list.
+            className="pointer-events-none absolute inset-y-px right-0 select-none overflow-hidden rounded-sm"
+            style={{
+                width: BACKGROUND_STRIP_WIDTH,
+                maskImage: BACKGROUND_STRIP_MASK,
+                WebkitMaskImage: BACKGROUND_STRIP_MASK,
+            }}
+            aria-hidden
+        >
+            {showImage ? (
+                <img src={url ?? undefined} alt="" draggable={false} className="h-full w-full object-cover object-center" />
             ) : (
-                <span className="block h-full w-full" style={{ backgroundColor: color ?? undefined }} />
+                <span className="block h-full w-full bg-fill" style={color ? { backgroundColor: color } : undefined} />
             )}
-            <span
-                className="absolute inset-y-0 left-0 bg-surface/75 backdrop-blur-[3px]"
-                style={{
-                    width: BACKGROUND_SCRIM_WIDTH,
-                    maskImage: BACKGROUND_SCRIM_MASK,
-                    WebkitMaskImage: BACKGROUND_SCRIM_MASK,
-                }}
-            />
             {selected ? (
                 <span className="absolute inset-0 bg-primary/25" />
             ) : active ? (
@@ -2022,7 +2817,11 @@ function BackgroundRowArtwork({ payload, selected, active }: {
     );
 }
 
-function BackgroundBlockPreview({ payload }: { payload: Extract<StoryActionPayload, { action: "setBackground" }> }) {
+function BackgroundBlockPreview({ payload, quickParams, onUpdatePayload }: {
+    payload: Extract<StoryActionPayload, { action: "setBackground" }>;
+    quickParams: QuickParam[];
+    onUpdatePayload: (payload: StoryBlock["payload"]) => void;
+}) {
     const { t } = useTranslation();
     const { context, isInitialized } = useWorkspace();
     const textStyle = useStoryEditorTextStyle();
@@ -2034,10 +2833,11 @@ function BackgroundBlockPreview({ payload }: { payload: Extract<StoryActionPaylo
     const label = asset?.name ?? (payload.assetId ? t("story.background.missingImage") : payload.color || t("story.background.unassigned"));
 
     return (
-        <span className="flex min-w-0 flex-1 items-center gap-2 text-sm text-fg-muted" style={textStyle}>
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-fg-muted" style={textStyle}>
             <span className="min-w-0 truncate" style={{ maxWidth: BACKGROUND_LABEL_MAX_WIDTH }}>
                 {t("story.rows.setBackground")} <span className={payload.assetId || payload.color ? "text-fg" : "italic text-fg-subtle"}>{label}</span>
             </span>
+            <QuickParamsInline params={quickParams} onUpdatePayload={onUpdatePayload} />
         </span>
     );
 }
@@ -2094,7 +2894,7 @@ function DisplayableTransformPreview(props: {
 
     return (
         <span className="flex min-w-0 flex-1 items-center gap-2 text-sm text-fg-muted" style={textStyle}>
-            <span className="h-5 w-8 shrink-0 overflow-hidden rounded border border-edge bg-surface">
+            <span className="h-5 w-8 shrink-0 overflow-hidden rounded-md border border-edge bg-surface">
                 {url ? (
                     <img
                         src={url}

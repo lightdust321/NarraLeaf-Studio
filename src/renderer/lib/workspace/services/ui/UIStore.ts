@@ -31,8 +31,16 @@ import {
  */
 export const EDITOR_SPLIT_RATIO_EPSILON = 0.02;
 
+/**
+ * What the app considers "the thing the inspector is about".
+ *
+ * Members are literals rather than a shared enum because each one is owned by the editor that
+ * publishes it (see `storyMotionKeyframe` / `storyBlock`), and the store only has to name them. Note
+ * that nothing in the app switches on this union: every consumer tests it with `if`, so ADDING a
+ * member compiles everywhere and changes nothing — the dispatch sites have to be found by hand.
+ */
 export interface SelectionState {
-    type: "asset" | "character" | "element" | "scene" | "storyMotionKeyframe" | null;
+    type: "asset" | "character" | "element" | "scene" | "storyMotionKeyframe" | "storyBlock" | null;
     data: any | UIElementSelection | null;
 }
 
@@ -1307,6 +1315,40 @@ export class UIStore {
 
     public getEditorLayout(): Readonly<EditorLayout> {
         return this.state.editorLayout;
+    }
+
+    /**
+     * Every open editor tab, ordered most-recently-focused first, across all split groups. Resolves
+     * through the layout's own per-group focus history (the focus keys embed colon-bearing tab ids,
+     * so they can only be resolved in here where the structured entries live). Tabs not yet in the
+     * focus history - e.g. right after a layout restore - are appended in layout order so the list
+     * is always complete.
+     */
+    public getEditorTabsByRecency(): EditorTab[] {
+        const groups = this.collectGroups();
+        const entriesByKey = new Map(this.collectEditorTabFocusEntries().map((entry) => [entry.key, entry]));
+        const findTab = (groupId: string, tabId: string): EditorTab | undefined =>
+            groups.find((group) => group.id === groupId)?.tabs.find((tab) => tab.id === tabId);
+
+        const ordered: EditorTab[] = [];
+        const seen = new Set<string>();
+        for (const key of this.getEditorTabFocusHistoryKeys()) {
+            const entry = entriesByKey.get(key);
+            const tab = entry && findTab(entry.groupId, entry.tabId);
+            if (tab && !seen.has(tab.id)) {
+                ordered.push(tab);
+                seen.add(tab.id);
+            }
+        }
+        for (const group of groups) {
+            for (const tab of group.tabs) {
+                if (!seen.has(tab.id)) {
+                    ordered.push(tab);
+                    seen.add(tab.id);
+                }
+            }
+        }
+        return ordered;
     }
 
     /**

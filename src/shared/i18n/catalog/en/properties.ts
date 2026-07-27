@@ -9,8 +9,6 @@ export const properties = {
         storyMotion: "Story Motion",
         scene: "Scene",
         character: "Character",
-        noSelection: "No item selected",
-        noSelectionHint: "Select an item to view its properties",
     },
     scene: {
         title: "Interface Properties",
@@ -122,7 +120,6 @@ export const properties = {
         base: "Base",
         common: "Common",
         recent: "Recent",
-        noRecent: "No recent colors yet",
         custom: "Custom",
     },
     references: {
@@ -149,12 +146,9 @@ export const properties = {
         add: "Add tag",
         remove: "Remove tag",
         removeAria: "Remove tag {tag}",
-        empty: "No tags yet",
     },
     thumbnail: {
         alt: "Thumbnail",
-        empty: "No thumbnail yet",
-        emptyHint: "Click Select to choose one",
         selectTitle: "Select Thumbnail",
         cropTitle: "Crop Thumbnail",
         error: {

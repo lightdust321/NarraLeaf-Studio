@@ -17,20 +17,23 @@ import type {
     StoryVariableRef,
     StoryVariableScope,
     StoryVariableValueType,
+    StoryVfxBlendMode,
 } from "@shared/types/story";
 import {
+    characterStageName,
     isStoryExpressionEvaluable,
     layerActionTargetRef,
     resolveDisplayableTargetRef,
     resolveStoryLayerRef,
     savedVariableDefs,
+    sceneLabelNames,
     sceneVariableDefs,
 } from "@shared/types/story";
 import { formatStorySecondsValue, storySecondsToMs } from "@shared/utils/storyTime";
 import { useTranslation } from "@/lib/i18n";
 import type { Translator } from "@shared/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, Image as ImageIcon, Music, Palette, Trash2, Video, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, ExternalLink, Image as ImageIcon, Mic, Music, Palette, Play, Square, Trash2, Video } from "lucide-react";
 import { AssetSelector } from "@/apps/workspace/modules/assets/components/AssetSelector";
 import { useWorkspace } from "@/apps/workspace/context";
 import { EnhancedInput } from "@/lib/components/inputs/EnhancedInput";
@@ -49,7 +52,8 @@ import { useOpenBlueprintTarget } from "@/apps/workspace/modules/blueprint-lite/
 import { StoryActionBlueprintPreviewCard } from "./StoryActionBlueprintPreviewCard";
 import { ConditionEditor } from "./ConditionEditor";
 import { useAssetObjectUrl } from "@/lib/workspace/hooks/useAssetObjectUrl";
-import { describeBlock, getBlockBadgeInfo } from "./storySceneBlockUtils";
+import { describeBlockSubject, getBlockBadgeInfo } from "./storySceneBlockUtils";
+import { useStoryVoiceState } from "./useStoryVoiceState";
 import { CharacterAppearancePicker } from "./CharacterAppearancePicker";
 import { DisplayableTargetField } from "./DisplayableTargetField";
 import { StoryLayerField } from "./StoryLayerField";
@@ -83,12 +87,11 @@ function useStoryVariableOptions(document: StoryDocument, sceneId: StorySceneId)
         if (!context || !isInitialized) return;
         const service = context.services.get<LocalBlueprintService>(Services.LocalBlueprint);
         const read = () => {
-            const bpDoc = service.getBlueprintDocument();
             setPersistent(
-                Object.values(bpDoc.persistentVariables ?? {}).map(variable => ({
+                service.listPersistentVariables().map(variable => ({
                     id: variable.storageKey,
                     name: variable.name,
-                    valueType: (variable.valueType as StoryVariableValueType) ?? "string",
+                    valueType: variable.valueType,
                 })),
             );
         };
@@ -112,11 +115,11 @@ function useStoryVariableOptions(document: StoryDocument, sceneId: StorySceneId)
 }
 
 function refVariableId(ref: StoryVariableRef): string {
-    return ref.scope === "persistent" ? ref.storageKey : ref.variableId;
+    return ref.variableId;
 }
 
 function makeVariableRef(scope: StoryVariableScope, id: string): StoryVariableRef {
-    return scope === "persistent" ? { scope: "persistent", storageKey: id } : { scope, variableId: id };
+    return { scope, variableId: id };
 }
 
 function resolveRefValueType(ref: StoryVariableRef, options: StoryVariableOptions): StoryVariableValueType {
@@ -240,8 +243,13 @@ const transitionOptions = (t: TFunc): SelectOption[] => [
     { value: "maskWipe", label: t("storyInspector.transition.maskWipe") },
     { value: "softWipe", label: t("storyInspector.transition.softWipe") },
     { value: "blinds", label: t("storyInspector.transition.blinds") },
+    { value: "barnDoor", label: t("storyInspector.transition.barnDoor") },
+    { value: "clock", label: t("storyInspector.transition.clock") },
+    { value: "fan", label: t("storyInspector.transition.fan") },
+    { value: "dots", label: t("storyInspector.transition.dots") },
     { value: "slide", label: t("storyInspector.transition.slide") },
     { value: "throughColor", label: t("storyInspector.transition.throughColor") },
+    { value: "darkness", label: t("storyInspector.transition.darkness") },
 ];
 
 const wipeDirectionOptions = (t: TFunc): SelectOption[] => [
@@ -254,6 +262,16 @@ const wipeDirectionOptions = (t: TFunc): SelectOption[] => [
 const blindsOrientationOptions = (t: TFunc): SelectOption[] => [
     { value: "horizontal", label: t("storyInspector.blindsOrientation.horizontal") },
     { value: "vertical", label: t("storyInspector.blindsOrientation.vertical") },
+];
+
+const clockDirectionOptions = (t: TFunc): SelectOption[] => [
+    { value: "clockwise", label: t("storyInspector.clockDirection.clockwise") },
+    { value: "counterclockwise", label: t("storyInspector.clockDirection.counterclockwise") },
+];
+
+const irisShapeOptions = (t: TFunc): SelectOption[] => [
+    { value: "circle", label: t("storyInspector.irisShape.circle") },
+    { value: "ellipse", label: t("storyInspector.irisShape.ellipse") },
 ];
 
 const throughColorPatternOptions = (t: TFunc): SelectOption[] => [
@@ -272,8 +290,13 @@ const transitionHints = (t: TFunc): Record<string, string> => ({
     maskWipe: t("storyInspector.transitionHint.maskWipe"),
     softWipe: t("storyInspector.transitionHint.softWipe"),
     blinds: t("storyInspector.transitionHint.blinds"),
+    barnDoor: t("storyInspector.transitionHint.barnDoor"),
+    clock: t("storyInspector.transitionHint.clock"),
+    fan: t("storyInspector.transitionHint.fan"),
+    dots: t("storyInspector.transitionHint.dots"),
     slide: t("storyInspector.transitionHint.slide"),
     throughColor: t("storyInspector.transitionHint.throughColor"),
+    darkness: t("storyInspector.transitionHint.darkness"),
 });
 
 const imageOperationOptions = (t: TFunc): SelectOption[] => [
@@ -293,6 +316,8 @@ const displayableOperationOptions = (t: TFunc): SelectOption[] => [
     { value: "clearClip", label: t("storyInspector.displayableOperation.clearClip") },
     { value: "filter", label: t("storyInspector.displayableOperation.filter") },
     { value: "clearFilter", label: t("storyInspector.displayableOperation.clearFilter") },
+    { value: "backdrop", label: t("storyInspector.displayableOperation.backdrop") },
+    { value: "blend", label: t("storyInspector.displayableOperation.blend") },
     { value: "darken", label: t("storyInspector.displayableOperation.darken") },
     { value: "circleReveal", label: t("storyInspector.displayableOperation.circleReveal") },
     { value: "circleClose", label: t("storyInspector.displayableOperation.circleClose") },
@@ -300,7 +325,7 @@ const displayableOperationOptions = (t: TFunc): SelectOption[] => [
 ];
 
 const DISPLAYABLE_EFFECT_OPERATIONS = new Set([
-    "mask", "clearMask", "clip", "clearClip", "filter", "clearFilter", "darken", "circleReveal", "circleClose", "wipe",
+    "mask", "clearMask", "clip", "clearClip", "filter", "clearFilter", "backdrop", "blend", "darken", "circleReveal", "circleClose", "wipe",
 ]);
 
 const displayableEffectHints = (t: TFunc): Record<string, string> => ({
@@ -310,6 +335,8 @@ const displayableEffectHints = (t: TFunc): Record<string, string> => ({
     clearClip: t("storyInspector.displayableEffectHint.clearClip"),
     filter: t("storyInspector.displayableEffectHint.filter"),
     clearFilter: t("storyInspector.displayableEffectHint.clearFilter"),
+    backdrop: t("storyInspector.displayableEffectHint.backdrop"),
+    blend: t("storyInspector.displayableEffectHint.blend"),
     darken: t("storyInspector.displayableEffectHint.darken"),
     circleReveal: t("storyInspector.displayableEffectHint.circleReveal"),
     circleClose: t("storyInspector.displayableEffectHint.circleClose"),
@@ -340,7 +367,13 @@ const videoOperationOptions = (t: TFunc): SelectOption[] => [
     { value: "create", label: t("common.create") },
     { value: "show", label: t("common.show") },
     { value: "hide", label: t("common.hide") },
+    // `play` waits for the clip to end, `resume` does not - the labels have to carry that, since the
+    // two are otherwise indistinguishable in a list.
     { value: "play", label: t("storyInspector.videoOperation.play") },
+    { value: "pause", label: t("storyInspector.videoOperation.pause") },
+    { value: "resume", label: t("storyInspector.videoOperation.resume") },
+    { value: "stop", label: t("storyInspector.videoOperation.stop") },
+    { value: "seek", label: t("storyInspector.videoOperation.seek") },
 ];
 
 const audioOperationOptions = (t: TFunc): SelectOption[] => [
@@ -388,15 +421,40 @@ export function ActionInspector(props: {
     generateTextId: () => string;
     onCreateLayer: (beforeBlockId: StoryBlockId) => string | null;
 }) {
-    const { t } = useTranslation();
+    const { context, isInitialized } = useWorkspace();
     const block = props.block;
     const { label, icon: Icon, iconColor } = getBlockBadgeInfo(block);
+    const assetsService = useMemo(
+        () => (context && isInitialized ? context.services.get<AssetsService>(Services.Assets) : null),
+        [context, isInitialized],
+    );
+    /** Names, not ids: an asset id in the heading tells the author nothing about what they picked. */
+    const resolveAssetName = useCallback((assetId: string): string | null => {
+        const table = assetsService?.getAssets();
+        if (!table) {
+            return null;
+        }
+        for (const byId of Object.values(table)) {
+            const asset = (byId as Record<string, { name?: string }> | undefined)?.[assetId];
+            if (asset?.name) {
+                return asset.name;
+            }
+        }
+        return null;
+    }, [assetsService]);
+    const subject = describeBlockSubject(
+        block,
+        props.characters,
+        resolveAssetName,
+        props.document.scenes[props.sceneId],
+        props.document.scenes,
+    );
 
     return (
+        // The body of the properties panel: no floating-card chrome, and no close button either — the
+        // rail follows the selection now, so there is nothing here to dismiss. Escape still reaches the
+        // controller (the row keeps its selection, the editor leaves inspector mode).
         <div
-            className="mt-2 max-w-3xl animate-scale-in rounded-xl border border-edge bg-surface-raised p-3 shadow-lg"
-            onClick={event => event.stopPropagation()}
-            onMouseDown={event => event.stopPropagation()}
             onKeyDown={event => {
                 if (event.key === "Escape") {
                     event.stopPropagation();
@@ -413,16 +471,8 @@ export function ActionInspector(props: {
                 </span>
                 <div className="min-w-0 flex-1">
                     <div className="text-sm font-medium text-fg">{label}</div>
-                    <div className="truncate text-xs text-fg-subtle">{describeBlock(block, props.characters, props.document.scenes[props.sceneId], props.document.scenes)}</div>
+                    <div className="truncate text-xs text-fg-subtle">{subject}</div>
                 </div>
-                <button
-                    type="button"
-                    className="grid h-7 w-7 shrink-0 place-items-center rounded-md border border-edge bg-fill-subtle text-fg-muted transition-colors hover:border-edge-strong hover:text-fg"
-                    title={t("storyInspector.closeEditor")}
-                    onClick={props.onClose}
-                >
-                    <X className="h-3.5 w-3.5" />
-                </button>
             </div>
             <InspectorFields
                 block={block}
@@ -457,6 +507,7 @@ function InspectorFields(props: {
                 <div className="grid grid-cols-1 gap-2">
                     <div className="text-xs text-fg-subtle">{t("storyInspector.narration.editHint")}</div>
                     <TextIdReadout text={payload.text} />
+                    <VoiceInspectorSection block={block} />
                 </div>
             );
         }
@@ -497,6 +548,7 @@ function InspectorFields(props: {
                             ) : null}
                         </FieldGrid>
                     </Section>
+                    <VoiceInspectorSection block={block} />
                 </div>
             );
         }
@@ -604,7 +656,9 @@ function InspectorFields(props: {
     if (block.kind === "declaration") {
         return <DeclarationPayloadFields payload={block.payload} onChange={props.onUpdatePayload} />;
     }
-    return <div className="text-sm text-fg-muted">{t("storyInspector.noEditableFields")}</div>;
+    // A block kind with no fields of its own contributes no field stack. The inspector's header
+    // already names the row; a line reporting that there is nothing to edit is that fact twice.
+    return null;
 }
 
 const declarationTypeOptions = (t: TFunc): SelectOption[] => [
@@ -972,8 +1026,18 @@ function ActionPayloadFields(props: {
                     onChange={assetId => props.onChange({ ...payload, assetId })}
                 />
                 <CheckboxField label={t("storyInspector.field.muted")} checked={Boolean(payload.muted)} onChange={muted => props.onChange({ ...payload, muted })} />
+                {payload.operation === "seek" ? (
+                    <SecondsField
+                        label={t("storyInspector.video.seekTime")}
+                        value={payload.timeMs}
+                        onChange={timeMs => props.onChange({ ...payload, timeMs: timeMs === undefined ? undefined : Math.max(0, timeMs) })}
+                    />
+                ) : null}
             </div>
         );
+    }
+    if (payload.action === "vfx") {
+        return <VfxActionEditor payload={payload} onChange={props.onChange} />;
     }
     if (payload.action === "nvl") {
         return (
@@ -991,6 +1055,9 @@ function ActionPayloadFields(props: {
                 />
             </div>
         );
+    }
+    if (payload.action === "camera") {
+        return <CameraActionEditor payload={payload} onChange={props.onChange} />;
     }
     if (payload.action === "screenEffect") {
         return (
@@ -1015,6 +1082,224 @@ function ActionPayloadFields(props: {
         );
     }
     return null;
+}
+
+type VfxActionPayload = Extract<StoryActionPayload, { action: "vfx" }>;
+
+const vfxOperationOptions = (t: TFunc): SelectOption[] => [
+    { value: "create", label: t("common.create") },
+    { value: "show", label: t("common.show") },
+    { value: "hide", label: t("common.hide") },
+    { value: "pause", label: t("storyInspector.vfxOperation.pause") },
+    { value: "resume", label: t("storyInspector.vfxOperation.resume") },
+    { value: "setRate", label: t("storyInspector.vfxOperation.setRate") },
+];
+
+/**
+ * Blend mode, named by the MATERIAL it belongs to rather than by the CSS keyword.
+ *
+ * An author picking here is not expressing a preference, they are declaring which of two production
+ * routes their clip came down: a true-alpha WebM composites plainly, glow rendered on black has to be
+ * added. Naming the routes is what makes the choice answerable without a paragraph of explanation
+ * (M3 card §1) - the keyword alone tells someone who already knows the answer.
+ */
+const vfxBlendOptions = (t: TFunc): SelectOption[] => [
+    { value: "normal", label: t("storyInspector.vfxBlend.normal") },
+    { value: "screen", label: t("storyInspector.vfxBlend.screen") },
+    { value: "multiply", label: t("storyInspector.vfxBlend.multiply") },
+    { value: "lighten", label: t("storyInspector.vfxBlend.lighten") },
+    { value: "color-dodge", label: t("storyInspector.vfxBlend.colorDodge") },
+    { value: "overlay", label: t("storyInspector.vfxBlend.overlay") },
+];
+
+const vfxFitOptions = (t: TFunc): SelectOption[] => [
+    { value: "cover", label: t("storyInspector.vfxFit.cover") },
+    { value: "contain", label: t("storyInspector.vfxFit.contain") },
+    { value: "fill", label: t("storyInspector.vfxFit.fill") },
+];
+
+/**
+ * An ambience overlay's knobs. Two things the layout carries rather than explains:
+ *  - the placement knobs (clip, blend, opacity, fit, z, loop) only appear on the row that CREATES the
+ *    overlay - a later `/hide petals` row cannot change how it composites;
+ *  - there is no transform section at all, because a `Vfx` is not a Displayable and has no transform
+ *    pipeline to offer.
+ */
+function VfxActionEditor(props: { payload: VfxActionPayload; onChange: (payload: StoryBlock["payload"]) => void }) {
+    const { t } = useTranslation();
+    const payload = props.payload;
+    const isCreate = payload.operation === "create";
+    const fades = payload.operation === "show" || payload.operation === "hide" || isCreate;
+    return (
+        <Section title={t("storyInspector.section.vfx")}>
+            <FieldGrid cols={2}>
+                <SelectField
+                    label={t("storyInspector.field.operation")}
+                    options={vfxOperationOptions(t)}
+                    value={payload.operation}
+                    onChange={operation => props.onChange({ ...payload, operation: operation as VfxActionPayload["operation"] })}
+                />
+                <TextField
+                    label={t("storyInspector.vfx.name")}
+                    value={payload.objectName}
+                    onChange={objectName => props.onChange({ ...payload, objectName })}
+                />
+                {isCreate ? (
+                    <>
+                        <AssetField
+                            label={t("storyInspector.vfx.clip")}
+                            assetType={AssetType.Video}
+                            assetId={payload.assetId}
+                            onChange={assetId => props.onChange({ ...payload, assetId })}
+                        />
+                        <SelectField
+                            label={t("storyInspector.vfx.blendMode")}
+                            options={vfxBlendOptions(t)}
+                            value={payload.blendMode ?? "normal"}
+                            onChange={blendMode => props.onChange({ ...payload, blendMode: blendMode as VfxActionPayload["blendMode"] })}
+                        />
+                        <NumberField
+                            label={t("storyInspector.vfx.opacity")}
+                            value={payload.opacity}
+                            onChange={opacity => props.onChange({ ...payload, opacity: opacity === undefined ? undefined : Math.min(1, Math.max(0, opacity)) })}
+                        />
+                        <SelectField
+                            label={t("storyInspector.vfx.fit")}
+                            options={vfxFitOptions(t)}
+                            value={payload.fit ?? "cover"}
+                            onChange={fit => props.onChange({ ...payload, fit: fit as VfxActionPayload["fit"] })}
+                        />
+                        <NumberField
+                            label={t("storyInspector.vfx.zIndex")}
+                            value={payload.zIndex}
+                            onChange={zIndex => props.onChange({ ...payload, zIndex })}
+                        />
+                        <CheckboxField
+                            label={t("storyInspector.vfx.loop")}
+                            checked={payload.loop !== false}
+                            onChange={loop => props.onChange({ ...payload, loop })}
+                        />
+                    </>
+                ) : null}
+                {isCreate || payload.operation === "setRate" ? (
+                    <NumberField
+                        label={t("storyInspector.vfx.rate")}
+                        value={payload.rate}
+                        onChange={rate => props.onChange({ ...payload, rate: rate === undefined ? undefined : Math.max(0, rate) })}
+                    />
+                ) : null}
+                {fades ? (
+                    <SecondsField
+                        label={t("storyInspector.vfx.fade")}
+                        value={payload.durationMs}
+                        onChange={durationMs => props.onChange({ ...payload, durationMs: durationMs === undefined ? undefined : Math.max(0, durationMs) })}
+                    />
+                ) : null}
+                {fades ? (
+                    <SelectField
+                        label={t("storyInspector.field.easing")}
+                        options={easingOptions(t)}
+                        value={payload.easing ?? ""}
+                        onChange={easing => props.onChange({ ...payload, easing: String(easing) || undefined })}
+                    />
+                ) : null}
+            </FieldGrid>
+        </Section>
+    );
+}
+
+type CameraActionPayload = Extract<StoryActionPayload, { action: "camera" }>;
+
+/** Mirrors the compiler's floor - the inspector must not be able to store a shot the compile then rewrites. */
+const MIN_CAMERA_ZOOM = 0.05;
+
+const cameraOperationOptions = (t: TFunc): SelectOption[] => [
+    { value: "zoom", label: t("storyInspector.cameraOperation.zoom") },
+    { value: "pan", label: t("storyInspector.cameraOperation.pan") },
+    { value: "rotate", label: t("storyInspector.cameraOperation.rotate") },
+    { value: "darken", label: t("storyInspector.cameraOperation.darken") },
+    { value: "reset", label: t("storyInspector.cameraOperation.reset") },
+];
+
+/**
+ * The camera's knobs. Three things the *naming* has to carry, because a paragraph of explanation is
+ * not the house style (M3 卡 §1):
+ *  - the section title says the pose is story-wide, so an author does not expect a scene change to
+ *    put the camera back;
+ *  - `darken` is labelled as STAGE brightness, which is what tells it apart from `/vignette`'s
+ *    in-scene mask layer;
+ *  - `reset` sits in the same operation list, one pick away, rather than being a separate command an
+ *    author has to know exists.
+ *
+ * Each operation shows only its own value: a `zoom` row carrying a stale `rotation` field would be
+ * offering to edit a number the compile never reads.
+ */
+function CameraActionEditor(props: { payload: CameraActionPayload; onChange: (payload: StoryBlock["payload"]) => void }) {
+    const { t } = useTranslation();
+    const payload = props.payload;
+    return (
+        <Section title={t("storyInspector.section.camera")}>
+            <FieldGrid cols={2}>
+                <SelectField
+                    label={t("storyInspector.field.operation")}
+                    options={cameraOperationOptions(t)}
+                    value={payload.operation}
+                    onChange={operation => props.onChange({ ...payload, operation: operation as CameraActionPayload["operation"] })}
+                />
+                {payload.operation === "zoom" ? (
+                    <NumberField
+                        label={t("storyInspector.camera.zoom")}
+                        value={payload.zoom}
+                        onChange={zoom => props.onChange({ ...payload, zoom: zoom === undefined ? undefined : Math.max(MIN_CAMERA_ZOOM, zoom) })}
+                    />
+                ) : null}
+                {payload.operation === "rotate" ? (
+                    <NumberField
+                        label={t("storyInspector.camera.rotation")}
+                        value={payload.rotation}
+                        onChange={rotation => props.onChange({ ...payload, rotation })}
+                    />
+                ) : null}
+                {payload.operation === "darken" ? (
+                    <NumberField
+                        label={t("storyInspector.camera.darkness")}
+                        value={payload.darkness}
+                        onChange={darkness => props.onChange({ ...payload, darkness: darkness === undefined ? undefined : Math.min(1, Math.max(0, darkness)) })}
+                    />
+                ) : null}
+                {payload.operation === "pan" ? (
+                    <>
+                        <NumberField
+                            label={t("storyInspector.camera.xalign")}
+                            value={payload.position?.xalign}
+                            onChange={xalign => props.onChange({ ...payload, position: { ...payload.position, xalign: clampAlign(xalign) } })}
+                        />
+                        <NumberField
+                            label={t("storyInspector.camera.yalign")}
+                            value={payload.position?.yalign}
+                            onChange={yalign => props.onChange({ ...payload, position: { ...payload.position, yalign: clampAlign(yalign) } })}
+                        />
+                    </>
+                ) : null}
+                <SecondsField
+                    label={t("storyInspector.field.duration")}
+                    value={payload.durationMs}
+                    onChange={durationMs => props.onChange({ ...payload, durationMs: durationMs === undefined ? undefined : Math.max(0, durationMs) })}
+                />
+                <SelectField
+                    label={t("storyInspector.field.easing")}
+                    options={easingOptions(t)}
+                    value={payload.easing ?? ""}
+                    onChange={easing => props.onChange({ ...payload, easing: String(easing) || undefined })}
+                />
+            </FieldGrid>
+        </Section>
+    );
+}
+
+/** An align is a 0–1 fraction of the stage; outside that the camera is aimed off the world. */
+function clampAlign(value: number | undefined): number | undefined {
+    return value === undefined ? undefined : Math.min(1, Math.max(0, value));
 }
 
 type CharacterActionPayload = Extract<StoryActionPayload, { action: "character" }>;
@@ -1047,8 +1332,47 @@ function CharacterActionEditor(props: {
         // Auto-fill the stage name with the character's name, unless the author set a custom one.
         const autofill = !payload.objectName || payload.objectName === previousName || payload.objectName === payload.characterId;
         const objectName = autofill ? nextCharacter?.profile.getName() ?? payload.objectName : payload.objectName;
-        onChange({ ...payload, characterId, objectName, formName: undefined, variants: undefined });
+        onChange({ ...payload, characterId, objectName, pose: undefined, tags: undefined });
     }, [onChange, payload, props.characters]);
+
+    /**
+     * The name later commands use to reach this character on stage. Two things put a value in there
+     * without anyone typing it: the bare block's literal `"character"`, and the auto-fill from the
+     * profile above. Neither is authored content, so neither prints as a value — they show as a
+     * placeholder, and only a name the author actually chose reads as one.
+     *
+     * "Is this authored?" is `characterStageName`'s question, not a second opinion: that rule
+     * discards `"character"` and keys on the id instead, so a stage key that is not the trimmed
+     * text means the text was never a name.
+     *
+     * Display only. Whatever the payload already carries stays exactly as it is, and typing still
+     * writes exactly what was typed.
+     */
+    const derivedObjectName = selectedCharacter?.profile.getName() ?? "";
+    const authoredObjectName = (payload.objectName ?? "").trim();
+    const objectNameIsDerived = !authoredObjectName
+        || authoredObjectName === derivedObjectName
+        || characterStageName(payload.characterId, payload.objectName) !== authoredObjectName;
+
+    // A rename touches the speaker label and nothing else - no portrait, so no stage name, appearance,
+    // transform or transition. Offering those would be offering to edit fields the compile never reads.
+    if (payload.operation === "setName") {
+        return (
+            <FieldGrid cols={2}>
+                <SelectField
+                    label={t("storyInspector.field.character")}
+                    options={characterOptions}
+                    value={payload.characterId ?? ""}
+                    onChange={updateCharacter}
+                />
+                <TextField
+                    label={t("storyInspector.character.displayName")}
+                    value={payload.displayName ?? ""}
+                    onChange={displayName => onChange({ ...payload, displayName })}
+                />
+            </FieldGrid>
+        );
+    }
 
     return (
         <div className="grid grid-cols-1 gap-3">
@@ -1060,8 +1384,9 @@ function CharacterActionEditor(props: {
                     onChange={updateCharacter}
                 />
                 <TextField
-                    label={t("storyInspector.character.stageName")}
-                    value={payload.objectName ?? ""}
+                    label={t("storyInspector.character.objectName")}
+                    value={objectNameIsDerived ? "" : payload.objectName ?? ""}
+                    placeholder={derivedObjectName}
                     onChange={objectName => onChange({ ...payload, objectName })}
                 />
             </FieldGrid>
@@ -1069,9 +1394,9 @@ function CharacterActionEditor(props: {
                 <Section title={t("storyInspector.section.appearance")}>
                     <CharacterAppearancePicker
                         character={selectedCharacter}
-                        formName={payload.formName}
-                        variants={payload.variants}
-                        onChange={next => onChange({ ...payload, formName: next.formName, variants: next.variants })}
+                        pose={payload.pose}
+                        tags={payload.tags}
+                        onChange={next => onChange({ ...payload, pose: next.pose, tags: next.tags })}
                     />
                 </Section>
             ) : (
@@ -1150,7 +1475,7 @@ function setTransformNumberProp(
     };
 }
 
-function AssetField(props: {
+export function AssetField(props: {
     label: string;
     assetType: AssetType;
     assetId: string | undefined;
@@ -1245,6 +1570,24 @@ function DisplayableEffectEditor(props: {
                 ) : null}
                 {op === "filter" ? (
                     <TextField label={t("storyInspector.displayableEffect.cssFilter")} value={payload.filter ?? ""} onChange={filter => props.onChange({ ...payload, filter: filter || undefined })} />
+                ) : null}
+                {op === "backdrop" ? (
+                    // Sibling of the CSS-filter field: a raw backdrop-filter string (`blur(8px)` for
+                    // frosted glass), edited exactly as `filter` is - the hint below carries the example.
+                    <TextField
+                        label={t("storyInspector.displayableEffect.backdropFilter")}
+                        value={payload.backdropFilter ?? ""}
+                        onChange={backdropFilter => props.onChange({ ...payload, backdropFilter: backdropFilter || undefined })}
+                    />
+                ) : null}
+                {op === "blend" ? (
+                    // The same six curated modes the ambience overlay offers, not the CSS catalogue.
+                    <SelectField
+                        label={t("storyInspector.displayableEffect.blendMode")}
+                        options={vfxBlendOptions(t)}
+                        value={payload.mixBlendMode ?? "normal"}
+                        onChange={mixBlendMode => props.onChange({ ...payload, mixBlendMode: mixBlendMode as StoryVfxBlendMode })}
+                    />
                 ) : null}
                 {op === "darken" ? (
                     <NumberField label={t("storyInspector.displayableEffect.darkness")} value={payload.darkness} onChange={darkness => props.onChange({ ...payload, darkness })} />
@@ -1408,11 +1751,9 @@ function TransitionEditor(props: {
                     </>
                 ) : null}
                 {kind === "maskCircle" ? (
-                    <>
-                        <TextField label={t("storyInspector.field.center")} value={paramString(value.props, "center", "50% 50%")} onChange={center => setParam({ center: center || undefined })} />
-                        <NumberField label={t("storyInspector.field.fromRadius")} value={paramNumber(value.props, "from")} onChange={from => setParam({ from })} />
-                        <NumberField label={t("storyInspector.field.toRadius")} value={paramNumber(value.props, "to")} onChange={to => setParam({ to })} />
-                    </>
+                    // 0.16.0: a hard iris (Mask.iris feather 0). The old partial from/to radii have no
+                    // engine equivalent and are no longer offered - only the centre is adjustable.
+                    <TextField label={t("storyInspector.field.center")} value={paramString(value.props, "center", "50% 50%")} onChange={center => setParam({ center: center || undefined })} />
                 ) : null}
                 {kind === "maskWipe" ? (
                     <SelectField
@@ -1456,6 +1797,52 @@ function TransitionEditor(props: {
                     <>
                         <TextField label={t("storyInspector.field.center")} value={paramString(value.props, "center", "50% 50%")} onChange={center => setParam({ center: center || undefined })} />
                         <NumberField label={t("storyInspector.field.feather")} value={paramNumber(value.props, "feather")} onChange={feather => setParam({ feather })} />
+                        <SelectField
+                            label={t("storyInspector.field.shape")}
+                            options={irisShapeOptions(t)}
+                            value={paramString(value.props, "shape", "circle")}
+                            onChange={shape => setParam({ shape: String(shape) })}
+                        />
+                    </>
+                ) : null}
+                {kind === "barnDoor" ? (
+                    <>
+                        <SelectField
+                            label={t("storyInspector.field.axis")}
+                            options={blindsOrientationOptions(t)}
+                            value={paramString(value.props, "axis", "horizontal")}
+                            onChange={axis => setParam({ axis: String(axis) })}
+                        />
+                        <NumberField label={t("storyInspector.field.feather")} value={paramNumber(value.props, "feather")} onChange={feather => setParam({ feather })} />
+                    </>
+                ) : null}
+                {kind === "clock" ? (
+                    <>
+                        <TextField label={t("storyInspector.field.center")} value={paramString(value.props, "center", "50% 50%")} onChange={center => setParam({ center: center || undefined })} />
+                        <NumberField label={t("storyInspector.field.fromAngle")} value={paramNumber(value.props, "from")} onChange={from => setParam({ from })} />
+                        <NumberField label={t("storyInspector.field.feather")} value={paramNumber(value.props, "feather")} onChange={feather => setParam({ feather })} />
+                        <SelectField
+                            label={t("storyInspector.field.direction")}
+                            options={clockDirectionOptions(t)}
+                            value={paramString(value.props, "direction", "clockwise")}
+                            onChange={direction => setParam({ direction: String(direction) })}
+                        />
+                    </>
+                ) : null}
+                {kind === "fan" ? (
+                    <>
+                        <NumberField label={t("storyInspector.field.blades")} value={paramNumber(value.props, "blades")} onChange={blades => setParam({ blades })} />
+                        <TextField label={t("storyInspector.field.center")} value={paramString(value.props, "center", "50% 50%")} onChange={center => setParam({ center: center || undefined })} />
+                        <NumberField label={t("storyInspector.field.fromAngle")} value={paramNumber(value.props, "from")} onChange={from => setParam({ from })} />
+                        <NumberField label={t("storyInspector.field.feather")} value={paramNumber(value.props, "feather")} onChange={feather => setParam({ feather })} />
+                    </>
+                ) : null}
+                {kind === "dots" ? (
+                    <>
+                        <NumberField label={t("storyInspector.field.rows")} value={paramNumber(value.props, "rows")} onChange={rows => setParam({ rows })} />
+                        <NumberField label={t("storyInspector.field.cols")} value={paramNumber(value.props, "cols")} onChange={cols => setParam({ cols })} />
+                        <NumberField label={t("storyInspector.field.feather")} value={paramNumber(value.props, "feather")} onChange={feather => setParam({ feather })} />
+                        <NumberField label={t("storyInspector.field.stagger")} value={paramNumber(value.props, "stagger")} onChange={stagger => setParam({ stagger })} />
                     </>
                 ) : null}
                 {kind === "blurDissolve" ? (
@@ -1499,6 +1886,14 @@ function TransitionEditor(props: {
                     <>
                         <TextField label={t("storyInspector.field.center")} value={paramString(value.props, "center", "50% 50%")} onChange={center => setParam({ center: center || undefined })} />
                         <NumberField label={t("storyInspector.field.feather")} value={paramNumber(value.props, "feather")} onChange={feather => setParam({ feather })} />
+                    </>
+                ) : null}
+                {kind === "darkness" ? (
+                    // Left empty, the compiler applies the 1 → 0 pair: the new frame emerges out of
+                    // black. Values outside 0-1 are clamped by the compiler, not by this field.
+                    <>
+                        <NumberField label={t("storyInspector.transition.darknessFrom")} value={paramNumber(value.props, "from")} onChange={from => setParam({ from })} />
+                        <NumberField label={t("storyInspector.transition.darknessTo")} value={paramNumber(value.props, "to")} onChange={to => setParam({ to })} />
                     </>
                 ) : null}
             </FieldGrid>
@@ -1784,6 +2179,39 @@ function ControlPayloadFields(props: { document: StoryDocument; sceneId: StorySc
     if (props.payload.control === "condition") {
         return <div className="text-sm text-fg-muted">{t("storyInspector.control.conditionContainer")}</div>;
     }
+    if (props.payload.control === "label") {
+        const labelPayload = props.payload;
+        return (
+            <div className="max-w-sm">
+                <TextField
+                    label={t("storyInspector.control.labelName")}
+                    value={labelPayload.name}
+                    onChange={name => props.onChange({ ...labelPayload, name })}
+                />
+            </div>
+        );
+    }
+    if (props.payload.control === "goto") {
+        const gotoPayload = props.payload;
+        // A picker, not a free field: the target must be a label declared in THIS scene or the build
+        // fails, so offering the scene's own labels is the difference between a choice and a guess.
+        // Any dangling value already stored stays selectable, or switching rows would silently rewrite it.
+        const names = sceneLabelNames(props.document.scenes[props.sceneId]);
+        const options: SelectOption[] = names.map(name => ({ value: name, label: name }));
+        if (gotoPayload.targetLabel && !names.includes(gotoPayload.targetLabel)) {
+            options.unshift({ value: gotoPayload.targetLabel, label: gotoPayload.targetLabel });
+        }
+        return (
+            <div className="max-w-sm">
+                <SelectField
+                    label={t("storyInspector.control.gotoTarget")}
+                    options={options.length > 0 ? options : [{ value: "", label: t("storyInspector.control.noLabels") }]}
+                    value={gotoPayload.targetLabel}
+                    onChange={targetLabel => props.onChange({ ...gotoPayload, targetLabel: String(targetLabel) })}
+                />
+            </div>
+        );
+    }
     if (props.payload.control !== "conditionBranch") {
         const groupPayload = props.payload as Extract<StoryControlPayload, { control: "sequence" | "parallel" | "race" | "repeat" }>;
         return (
@@ -1900,14 +2328,41 @@ function TextSegmentEditor(props: {
     );
 }
 
+/**
+ * The line's localization key: the id translation and voice-over file this line under. It is a uuid,
+ * which is nothing an author reads — so it stays folded away and copies in one click, the same shape
+ * the asset overview's storage row uses for hashes and shard paths (U3a).
+ */
 function TextIdReadout(props: { text: StoryTextSegment }) {
     const { t } = useTranslation();
+    const [open, setOpen] = useState(false);
     return (
         <div>
-            <div className={FIELD_LABEL_CLASS}>{t("storyInspector.textId")}</div>
-            <div className="flex h-9 min-h-[34px] min-w-0 items-center rounded-md border border-edge bg-surface-raised px-3 text-xs text-fg-muted">
-                <span className="truncate font-mono">{props.text.textId}</span>
-            </div>
+            <button
+                type="button"
+                onClick={() => setOpen(value => !value)}
+                aria-expanded={open}
+                className="flex items-center gap-1 rounded-md text-2xs text-fg-subtle transition-colors hover:text-fg-muted"
+            >
+                <ChevronDown className={`h-3 w-3 transition-transform ${open ? "" : "-rotate-90"}`} />
+                {t("storyInspector.textId")}
+            </button>
+            {open && (
+                <div className="mt-1 flex items-center gap-2 rounded-md border border-edge bg-surface-raised px-2.5 py-1.5">
+                    <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-muted" title={props.text.textId}>
+                        {props.text.textId}
+                    </span>
+                    <button
+                        type="button"
+                        title={t("common.copy")}
+                        aria-label={t("common.copy")}
+                        onClick={() => void navigator.clipboard?.writeText(props.text.textId)}
+                        className="shrink-0 rounded-md p-0.5 text-fg-subtle transition-colors hover:bg-fill hover:text-fg-muted"
+                    >
+                        <Copy className="h-3 w-3" />
+                    </button>
+                </div>
+            )}
         </div>
     );
 }
@@ -1928,7 +2383,14 @@ function SelectField(props: { label: string; options: SelectOption[]; value: str
     );
 }
 
-function TextField(props: { label: string; value: string; onChange: (value: string) => void; options?: SelectOption[] }) {
+function TextField(props: {
+    label: string;
+    value: string;
+    onChange: (value: string) => void;
+    options?: SelectOption[];
+    /** Shown when `value` is empty — used for a derived default, which is not authored content. */
+    placeholder?: string;
+}) {
     if (props.options) {
         return (
             <SelectField
@@ -1944,6 +2406,7 @@ function TextField(props: { label: string; value: string; onChange: (value: stri
             <label className={FIELD_LABEL_CLASS}>{props.label}</label>
             <EnhancedInput
                 value={props.value}
+                placeholder={props.placeholder}
                 onChange={props.onChange}
             />
         </div>
@@ -2001,6 +2464,56 @@ function LabeledTextarea(props: { label: string; value: string; onChange: (value
  * A titled, boxed group used to organise the compact action editor into scannable
  * sections (Basics / Appearance / Motion / Transition / Timing / ...).
  */
+/**
+ * The inspector's voice region (WI-4): the current take's state in the primary locale, an audition
+ * play/stop button when a take exists, and a jump to the voice table where binding lives. Assignment
+ * stays import-first in the voice table (no inline assignment, `dialogue.voiceAssetId` is not revived).
+ * Hidden when the project has no voiced language or the block carries no voiceable line.
+ */
+function VoiceInspectorSection({ block }: { block: StoryBlock }) {
+    const { t } = useTranslation();
+    const voice = useStoryVoiceState(block);
+    if (!voice.segment || !voice.primary) {
+        return null;
+    }
+    const statusLabel = voice.stale
+        ? t("storyInspector.voice.stale")
+        : voice.hasTake
+            ? t("storyInspector.voice.voiced")
+            : t("storyInspector.voice.none");
+    const statusClass = voice.stale ? "text-warning" : voice.hasTake ? "text-fg" : "text-fg-subtle";
+    return (
+        <Section
+            title={t("storyInspector.section.voice")}
+            right={
+                <button
+                    type="button"
+                    className="grid h-6 w-6 place-items-center rounded-md text-fg-muted transition-colors hover:bg-fill hover:text-fg"
+                    title={t("storyInspector.voice.openTable")}
+                    onClick={voice.openVoiceTable}
+                >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                </button>
+            }
+        >
+            <div className="flex items-center gap-2">
+                <Mic className={`h-4 w-4 shrink-0 ${statusClass}`} />
+                <span className={`min-w-0 flex-1 truncate text-sm ${statusClass}`}>{statusLabel}</span>
+                {voice.hasTake ? (
+                    <button
+                        type="button"
+                        className={`grid h-7 w-7 shrink-0 place-items-center rounded-md border border-edge bg-surface-raised transition-colors hover:text-fg ${voice.isPlaying ? "text-primary" : "text-fg-muted"}`}
+                        title={voice.isPlaying ? t("story.rows.voiceStop") : t("story.rows.voicePlay")}
+                        onClick={voice.toggleAudition}
+                    >
+                        {voice.isPlaying ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                    </button>
+                ) : null}
+            </div>
+        </Section>
+    );
+}
+
 function Section(props: { title?: string; right?: ReactNode; className?: string; children: ReactNode }) {
     return (
         <section className={["rounded-lg border border-edge bg-fill-subtle p-2.5", props.className ?? ""].join(" ")}>

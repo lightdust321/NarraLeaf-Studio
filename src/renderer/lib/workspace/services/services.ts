@@ -1,6 +1,7 @@
 import { FsRequestResult } from "@shared/types/os";
-import { FileDetails, FileStat } from "@shared/utils/fs";
-import { Porject, ProjectConfig, ProjectIconConfig, ProjectIconPlatform, ProjectMetadata } from "../project/project";
+import { FileDetails, FileStat, FileEntry, DirectorySizeResult } from "@shared/utils/fs";
+import { Porject, ProjectConfig, ProjectMetadata } from "../project/project";
+import type { ProjectIconSet, ProjectIconSource } from "@shared/types/projectIcons";
 import type { MobileConfiguration, NetworkConfiguration, SecurityConfiguration } from "../project/configuration";
 import type {
     LocalizationConfiguration,
@@ -18,7 +19,7 @@ import { ServiceRegistry } from "./serviceRegistry";
 import { AssetData, AssetType } from "./assets/assetTypes";
 import { RequestStatus } from "@shared/types/ipcEvents";
 import { Character } from "./character/Character";
-import { CharacterGroup } from "./character/types";
+import { CharacterAppearanceKind, CharacterGroup } from "./character/types";
 import type {
     UIDocument,
     UISurface,
@@ -39,9 +40,11 @@ import type {
     BlueprintFieldValueSource,
     BlueprintFrontendKind,
     BlueprintGraphIr,
+    BlueprintPersistentVariable,
     BlueprintPrivateOwnerRecord,
     Blueprint,
 } from "@shared/types/blueprint/document";
+import type { VariableRegistry, VariableRegistryEntry } from "@shared/types/variables/registry";
 import type {
     ReadonlyBlueprintSurfaceSummary,
     ReadonlyBlueprintWidgetSummary,
@@ -83,9 +86,11 @@ import type {
     StoryId,
     StoryLibraryEntry,
     StoryLibraryIndex,
+    StoryLiteralValue,
     StoryScene,
     StorySceneId,
     StorySceneUpdate,
+    StoryVariableValueType,
 } from "@shared/types/story";
 import type {
     BlueprintNodeDef,
@@ -144,6 +149,10 @@ enum Services {
     ProjectDependency = "projectDependency",
     /** Accumulated authoring activity (writing curve, active time, build history) */
     ProjectStats = "projectStats",
+    /** Project-level persistent variable registry (blueprint-declared persistent vars); M-VAR */
+    VariableRegistry = "variableRegistry",
+    /** Aggregate "is my work on disk?" state: auto-saver states + the table of files that failed */
+    SaveStatus = "saveStatus",
     // Texture = "texture",
     // Audio = "audio",
     // Video = "video",
@@ -160,6 +169,7 @@ enum Services {
 // Core Services
 interface IProjectService extends IService {
     getProjectConfig(): ProjectConfig;
+    reloadProjectConfig(): Promise<ProjectConfig>;
     updateProjectConfig(updater: (config: ProjectConfig) => ProjectConfig): Promise<ProjectConfig>;
     updateProjectName(name: string): Promise<ProjectConfig>;
     updateProjectMetadata(patch: Partial<ProjectMetadata>): Promise<ProjectConfig>;
@@ -168,15 +178,13 @@ interface IProjectService extends IService {
     getSecurityConfiguration(): SecurityConfiguration;
     updateSecurityConfiguration(patch: Partial<SecurityConfiguration>): Promise<ProjectConfig>;
     updateMobileConfiguration(patch: Partial<MobileConfiguration>): Promise<ProjectConfig>;
-    importProjectIcon(platform: ProjectIconPlatform): Promise<{
-        platform: ProjectIconPlatform;
-        sourcePath: string;
-        projectPath: string;
-        relativePath: string;
-        icon: ProjectIconConfig;
-        bytes: Uint8Array;
-    } | null>;
-    readProjectIcon(platform: ProjectIconPlatform): Promise<Uint8Array | null>;
+    getProjectIconSet(): ProjectIconSet;
+    updateProjectIconSet(updater: (set: ProjectIconSet) => ProjectIconSet): Promise<ProjectIconSet>;
+    importProjectIconSource(slot: string): Promise<{ source: ProjectIconSource; bytes: Uint8Array } | null>;
+    readProjectIconFile(relativePath: string): Promise<Uint8Array | null>;
+    projectIconFileExists(relativePath: string): Promise<boolean>;
+    writeProjectIconBake(relativePath: string, bytes: Uint8Array): Promise<boolean>;
+    deleteProjectIconFile(relativePath: string): Promise<void>;
     getDependencyTable(): ProjectDependencyTable | undefined;
     setDependencyTable(table: ProjectDependencyTable | undefined): Promise<ProjectConfig>;
 }
@@ -187,8 +195,9 @@ interface IUuidService extends IService {
 
 interface IFileSystemService extends IService {
     stat(path: string): Promise<FsRequestResult<FileStat>>;
-    list(path: string): Promise<FsRequestResult<FileStat[]>>;
+    list(path: string): Promise<FsRequestResult<FileEntry[]>>;
     details(path: string): Promise<FsRequestResult<FileDetails>>;
+    directorySize(path: string): Promise<FsRequestResult<DirectorySizeResult>>;
     read(path: string, encoding: BufferEncoding): Promise<FsRequestResult<string>>;
     readRaw(path: string): Promise<FsRequestResult<Uint8Array>>;
     write(path: string, data: string, encoding: BufferEncoding): Promise<FsRequestResult<void>>;
@@ -384,6 +393,28 @@ interface IUIGraphService extends IService {
     }): UIGraph;
     updateGraph(graphId: string, updater: (graph: UIGraph) => void): void;
     deleteGraph(graphId: string): void;
+    /** One-shot: the raw persistent variables read at load before the M-VAR migration relocated them. */
+    consumeLegacyPersistentVariables(): Record<string, BlueprintPersistentVariable> | null;
+}
+
+interface IVariableRegistryService extends IService {
+    load(): Promise<VariableRegistry>;
+    save(registry: VariableRegistry): Promise<void>;
+    getRegistry(): VariableRegistry;
+    listEntries(): VariableRegistryEntry[];
+    getEntry(id: string): VariableRegistryEntry | undefined;
+    onRegistryChanged(handler: (registry: VariableRegistry) => void): () => void;
+    onDirtyChanged(handler: (dirty: boolean) => void): () => void;
+    isDirty(): boolean;
+    getRevision(): number;
+    applyRegistryMutation(mutator: (registry: VariableRegistry) => void): void;
+    createEntry(input?: { name?: string; valueType?: string; defaultValue?: StoryLiteralValue; description?: string }): VariableRegistryEntry;
+    renameEntry(id: string, name: string): void;
+    setEntryValueType(id: string, valueType: StoryVariableValueType): void;
+    setEntryDefault(id: string, defaultValue: StoryLiteralValue | undefined): void;
+    setEntryDescription(id: string, description: string | undefined): void;
+    deleteEntry(id: string): void;
+    replaceRegistry(registry: VariableRegistry): void;
 }
 
 interface ILocalBlueprintService extends IService {
@@ -472,7 +503,7 @@ interface ILocalBlueprintService extends IService {
             valueType?: string;
             defaultValue?: import("@shared/types/blueprint/document").LiteralValue;
         },
-    ): import("@shared/types/blueprint/document").BlueprintPersistentVariable;
+    ): VariableRegistryEntry;
     renamePersistentVariable(historyBlueprintId: string, variableId: string, name: string): void;
     setPersistentVariableDefault(
         historyBlueprintId: string,
@@ -785,7 +816,7 @@ interface IUIEditorHistoryService extends IService {
 interface ICharacterService extends IService {
     getCharacter(id: string): Character | undefined;
     listCharacter(): Character[];
-    createCharacter(name: string): Character;
+    createCharacter(name: string, kind?: CharacterAppearanceKind): Character;
     renameCharacter(id: string, name: string): boolean;
     deleteCharacter(id: string): boolean;
     listGroups(): CharacterGroup[];
@@ -909,7 +940,7 @@ export {
     ITextureService, IUIService, IUuidService, IVersionControlService, IVideoService,
     ICharacterService, IUIDocumentService, IUIEditorHistoryService, IUIGraphService, ILocalBlueprintService, IUIBlueprintLifecycleCoordinator,
     IUIRuntimeBridgeService, IUIEditorFontFaceService, IUIEditorStateService, IDevModeService, IConsoleService, UIEditorStateEvents,
-    IProjectDependencyService, IVoiceService,
+    IProjectDependencyService, IVoiceService, IVariableRegistryService,
     Services, WorkspaceContext
 };
 

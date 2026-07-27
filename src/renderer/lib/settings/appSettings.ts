@@ -8,10 +8,17 @@ import {
     EDITOR_FONT_SIZE_MIN,
 } from "@/lib/settings/editorFontOptions";
 import {
+    EDITOR_SURFACE_OPACITY_DEFAULT,
+    EDITOR_SURFACE_OPACITY_MAX,
+    EDITOR_SURFACE_OPACITY_MIN,
+    EDITOR_SURFACE_OPACITY_STEP,
+} from "@/lib/settings/editorSurfaceOptions";
+import {
     MAX_ACTIVE_EDITORS_DEFAULT,
     MAX_ACTIVE_EDITORS_MAX,
     MAX_ACTIVE_EDITORS_MIN,
 } from "@/lib/settings/editorLayoutOptions";
+import { SLASH_AT_ALIAS_KEY, slashAtAliasDefault } from "@/lib/settings/slashAliasOptions";
 import {
     ACCENT_COLOR_DEFAULT,
     ACCENT_PRESETS,
@@ -72,12 +79,20 @@ export const AppSettingCategories: SettingCategory[] = [
         order: 4,
     },
     {
+        key: "plugins",
+        label: "Plugins",
+        labelKey: "settings.categories.plugins.label",
+        description: "Plugin store and registry.",
+        descriptionKey: "settings.categories.plugins.description",
+        order: 5,
+    },
+    {
         key: "advanced",
         label: "Advanced",
         labelKey: "settings.categories.advanced.label",
         description: "Telemetry, developer helpers and experimental toggles.",
         descriptionKey: "settings.categories.advanced.description",
-        order: 5,
+        order: 6,
     },
 ];
 
@@ -211,6 +226,26 @@ export const AppSettings: AppSettingDefinition[] = [
         defaultValue: EDITOR_FONT_SIZE_DEFAULT,
     },
     {
+        // Published as the `--nl-editor-surface-opacity` custom property by `lib/appearance`, and
+        // consumed by the one `.nl-editor-surface` rule in styles.css — the story editor's prose
+        // area, the inspector's field area and the Dev Mode debug panel all resolve their fill
+        // through it. Only meaningful with a workspace wallpaper on: the wallpaper is opt-in, so
+        // the hard opaque plate it puts under the prose has to be adjustable rather than pinned.
+        key: "editor.surfaceOpacity",
+        category: "editor",
+        scope: SettingScope.Global,
+        type: SettingValueType.Integer,
+        label: "Editor surface opacity",
+        labelKey: "settings.items.editorSurfaceOpacity.label",
+        description: "Opacity of the reading surfaces behind story text, inspector fields, and the Dev Mode debug panel.",
+        descriptionKey: "settings.items.editorSurfaceOpacity.description",
+        defaultValue: EDITOR_SURFACE_OPACITY_DEFAULT,
+        min: EDITOR_SURFACE_OPACITY_MIN,
+        max: EDITOR_SURFACE_OPACITY_MAX,
+        step: EDITOR_SURFACE_OPACITY_STEP,
+        unit: "%",
+    },
+    {
         // Applied by the Story scene editor via `storyEditorTextStyle.tsx`.
         key: "editor.fontFamily",
         category: "editor",
@@ -235,6 +270,62 @@ export const AppSettings: AppSettingDefinition[] = [
         descriptionKey: "settings.items.maxActiveEditors.description",
         descriptionParams: { min: MAX_ACTIVE_EDITORS_MIN, max: MAX_ACTIVE_EDITORS_MAX },
         defaultValue: MAX_ACTIVE_EDITORS_DEFAULT,
+    },
+    {
+        // Read by the blueprint editor (useBlueprintDragConnectSettings): when on, dragging off an
+        // execution (next) output pin onto empty canvas opens a menu of compatible nodes and wires
+        // the chosen one automatically. Gates only the exec-output direction.
+        key: "blueprint.dragConnect.execOutput",
+        category: "editor",
+        scope: SettingScope.Global,
+        type: SettingValueType.Boolean,
+        label: "Drag from execution output pins to create nodes",
+        labelKey: "settings.items.blueprintDragConnectExecOutput.label",
+        description: "Dragging off an execution (next) output pin onto empty canvas opens a menu of compatible nodes and connects the new node automatically.",
+        descriptionKey: "settings.items.blueprintDragConnectExecOutput.description",
+        defaultValue: true,
+    },
+    {
+        // Read by the blueprint editor (useBlueprintDragConnectSettings). Gates the data-output
+        // direction: only nodes that accept the dragged pin's value type are offered.
+        key: "blueprint.dragConnect.dataOutput",
+        category: "editor",
+        scope: SettingScope.Global,
+        type: SettingValueType.Boolean,
+        label: "Drag from data output pins to create nodes",
+        labelKey: "settings.items.blueprintDragConnectDataOutput.label",
+        description: "Dragging off a data output pin onto empty canvas opens a menu of nodes that accept that value type and connects the new node automatically.",
+        descriptionKey: "settings.items.blueprintDragConnectDataOutput.description",
+        defaultValue: true,
+    },
+    {
+        // Read by the blueprint editor (useBlueprintDragConnectSettings). Gates dragging off any
+        // input pin: the new node's matching output is wired into that input.
+        key: "blueprint.dragConnect.input",
+        category: "editor",
+        scope: SettingScope.Global,
+        type: SettingValueType.Boolean,
+        label: "Drag from input pins to create nodes",
+        labelKey: "settings.items.blueprintDragConnectInput.label",
+        description: "Dragging off an input pin onto empty canvas opens a menu of compatible nodes and wires the new node's output into that input.",
+        descriptionKey: "settings.items.blueprintDragConnectInput.description",
+        defaultValue: true,
+    },
+    {
+        // Applied by the Story scene editor: `handleInsertValueChange` rewrites a leading "@" to "/"
+        // in the insert slot, so "@" opens the action creator exactly as "/" does. The default is
+        // device-locale dependent (on for Simplified Chinese, where the "/" key types "、"), which is
+        // why nothing is stored under this key until the user toggles it - the value shown here, and
+        // the editor's fallback, both come from `slashAtAliasDefault()`. See globalState.ts.
+        key: SLASH_AT_ALIAS_KEY,
+        category: "editor",
+        scope: SettingScope.Global,
+        type: SettingValueType.Boolean,
+        label: "Use “@” to open the action creator",
+        labelKey: "settings.items.slashAtAlias.label",
+        description: "Avoids the clash between / and 、 in Chinese input methods.",
+        descriptionKey: "settings.items.slashAtAlias.description",
+        defaultValue: slashAtAliasDefault(),
     },
     {
         // Applied by the main process in `App.handleWorkspaceCloseRequest`: the workspace
@@ -386,6 +477,34 @@ export const AppSettings: AppSettingDefinition[] = [
         labelKey: "settings.items.electronMirror.label",
         description: "Mirror URL for downloading Electron when building games for other platforms. Leave empty to use the official source.",
         descriptionKey: "settings.items.electronMirror.description",
+        defaultValue: "",
+    },
+    {
+        // Read by the main process (pluginRegistryClient.resolveRegistryUrl) when the
+        // launcher's Plugins store fetches the index or installs a plugin. Empty = the
+        // official NarraLeaf/Plugins registry index.
+        key: "plugins.registryUrl",
+        category: "plugins",
+        scope: SettingScope.Global,
+        type: SettingValueType.String,
+        label: "Registry URL",
+        labelKey: "settings.items.pluginRegistryUrl.label",
+        description: "Registry index URL for the plugin store. Leave empty to use the official NarraLeaf registry.",
+        descriptionKey: "settings.items.pluginRegistryUrl.description",
+        defaultValue: "",
+    },
+    {
+        // Read by the main process (uiTemplateRegistryClient.resolveTemplateRegistryUrl)
+        // when the UI editor's template store fetches the index or a template bundle.
+        // Empty = the official NarraLeaf/UI-Templates registry index.
+        key: "uiTemplates.registryUrl",
+        category: "plugins",
+        scope: SettingScope.Global,
+        type: SettingValueType.String,
+        label: "UI template registry URL",
+        labelKey: "settings.items.uiTemplateRegistryUrl.label",
+        description: "Registry index URL for the UI template store. Leave empty to use the official NarraLeaf registry.",
+        descriptionKey: "settings.items.uiTemplateRegistryUrl.description",
         defaultValue: "",
     },
 ];

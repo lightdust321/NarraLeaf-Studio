@@ -22,6 +22,8 @@ import { TitleBarSearchBox } from "./TitleBarSearchBox";
 import { StatusBar, STATUS_BAR_HEIGHT } from "./StatusBar";
 import { QuickOpenPicker } from "./QuickOpenPicker";
 import { BackgroundImageDialog } from "./BackgroundImageDialog";
+import { useWorkspaceBackgroundImage } from "./useWorkspaceBackgroundImage";
+import { backgroundLayerStyle } from "@/lib/workspace/services/ui/backgroundSettings";
 import { useRegistry } from "../../registry";
 import { PanelPosition, type PanelDefinition } from "../../registry/types";
 import { useWorkspace } from "../../context";
@@ -623,8 +625,28 @@ export function WorkspaceLayout({ title, iconSrc }: WorkspaceLayoutProps) {
 
     const isMac = isMacPlatform();
 
+    // Custom workspace background. Rendered as ONE pre-composited backdrop behind all chrome: the
+    // surface colour with the wallpaper already blended in at its configured strength (the 2–40%
+    // "opacity" the dialog exposes). When it is active, `nl-has-workspace-bg` makes every base
+    // `bg-surface` fill fully TRANSPARENT (see styles.css), so the panels AND the seams between them
+    // reveal this single layer uniformly. Because no element ever paints the raw picture, there is
+    // no bright bleed through the gaps; and text, icons, borders, raised/overlay surfaces and content
+    // images all keep their own opaque paints, so real content never reads as see-through.
+    const { settings: backgroundSettings, url: backgroundUrl } = useWorkspaceBackgroundImage();
+
     return (
-        <div className="h-screen w-screen flex flex-col bg-surface text-fg">
+        <div
+            className={`relative isolate h-screen w-screen flex flex-col bg-surface text-fg${backgroundUrl ? " nl-has-workspace-bg" : ""}`}
+        >
+            {backgroundUrl && (
+                <div
+                    aria-hidden
+                    className="pointer-events-none fixed inset-0 overflow-hidden"
+                    style={{ zIndex: -1, backgroundColor: "rgb(var(--nl-surface))" }}
+                >
+                    <div className="absolute" style={backgroundLayerStyle(backgroundSettings, backgroundUrl)} />
+                </div>
+            )}
             {/* Title Bar with Action Bar and Control Bar */}
             <TitleBar
                 title=""
@@ -667,11 +689,7 @@ export function WorkspaceLayout({ title, iconSrc }: WorkspaceLayoutProps) {
                         onClose={() => setLeftSidebarVisible(false)}
                         width={effective.left}
                     />
-                    <ResizableHandle
-                        direction="horizontal"
-                        onResize={handleLeftSidebarResize}
-                        className="w-1 border-r border-edge hover:bg-primary/20"
-                    />
+                    <ResizableHandle direction="horizontal" onResize={handleLeftSidebarResize} />
                 </div>
 
                 {/* Center Area (min-w-0/min-h-0 so it can shrink below content in the flex chain) */}
@@ -691,14 +709,10 @@ export function WorkspaceLayout({ title, iconSrc }: WorkspaceLayoutProps) {
                     {/* Bottom Panel - Always rendered, controlled by CSS visibility. shrink-0 keeps
                         its height so the editor above yields space instead of the panel collapsing. */}
                     <div
-                        className={bottomPanelVisible && activeBottomPanelId ? "shrink-0 border-t border-edge" : "hidden"}
+                        className={bottomPanelVisible && activeBottomPanelId ? "shrink-0" : "hidden"}
                         style={{ height: bottomPanelVisible && activeBottomPanelId ? `${effective.bottom}px` : 0 }}
                     >
-                        <ResizableHandle
-                            direction="vertical"
-                            onResize={handleBottomPanelResize}
-                            className="h-1 border-t border-edge hover:bg-primary/20"
-                        />
+                        <ResizableHandle direction="vertical" onResize={handleBottomPanelResize} />
                         <BottomPanel
                             panelId={activeBottomPanelId || ""}
                             onClose={() => setBottomPanelVisible(false)}
@@ -711,11 +725,7 @@ export function WorkspaceLayout({ title, iconSrc }: WorkspaceLayoutProps) {
                 <div 
                     className={rightSidebarVisible && activeRightPanelId ? "flex" : "hidden"}
                 >
-                    <ResizableHandle
-                        direction="horizontal"
-                        onResize={handleRightSidebarResize}
-                        className="w-1 border-l border-edge hover:bg-primary/20"
-                    />
+                    <ResizableHandle direction="horizontal" onResize={handleRightSidebarResize} />
                     <RightSidebar
                         panelId={activeRightPanelId || ""}
                         onClose={() => setRightSidebarVisible(false)}

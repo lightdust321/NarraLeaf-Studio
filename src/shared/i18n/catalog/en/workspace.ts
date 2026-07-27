@@ -8,7 +8,6 @@ export const workspace = {
         panel: {
             languagesTitle: "Languages",
             languagesHint: "Languages of the game itself. The source language is the one you write in; every other language is translated against it.",
-            empty: "No languages yet. Add the source language first.",
             addLanguage: "Add language",
             codePlaceholder: "Code (en, ja, zh-CN…)",
             namePlaceholder: "Display name",
@@ -33,7 +32,6 @@ export const workspace = {
             storyLabel: "Source",
             sourceUi: "Interface text",
             sourceKeys: "Named keys",
-            emptyUi: "No interface text is marked for localization yet. Enable \"Localize text\" on a text or button widget.",
             modeTranslate: "Translate",
             modeReview: "Review",
             filterAll: "All",
@@ -78,7 +76,6 @@ export const workspace = {
         panel: {
             languagesTitle: "Voice languages",
             languagesHint: "Languages you have voice-over for. Independent of text languages, so you can voice a game in Japanese while its text stays English.",
-            empty: "No voice languages yet. Add one, then assign imported audio to your lines.",
             addLanguage: "Add voice language",
             codePlaceholder: "Code (ja, en, zh-CN…)",
             namePlaceholder: "Display name",
@@ -152,6 +149,11 @@ export const workspace = {
         noActiveEditor: "No active editor",
         closePanel: "Close panel",
         closeTab: "Close {name}",
+        newTab: "New tab",
+        // Browser-style blank tab opened by the tab strip's "+".
+        newTabPage: {
+            title: "New Tab",
+        },
         tabMenu: {
             close: "Close",
             closeOthers: "Close others",
@@ -200,7 +202,6 @@ export const workspace = {
         // Notification center (bell in the control bar; ring-buffered history of all toasts).
         notifications: {
             title: "Notifications",
-            empty: "No notifications yet.",
             clearAll: "Clear",
         },
         // The custom background dialog (opened from Settings or the command palette).
@@ -241,29 +242,67 @@ export const workspace = {
         },
         // The bottom status strip. Signals only show while meaningful (running/ building/dirty).
         statusBar: {
+            // Mode names for the unified run-status cell, which reads "<mode> | <phase>" and tints
+            // the whole bar with the theme colour while any mode runs.
             devMode: "Dev Mode",
-            devModeRunning: "Dev Mode is running",
             preview: "Preview",
-            previewRunning: "Preview is running",
-            building: "Building…",
+            production: "Production",
+            // The phase after the divider. Not every phase applies to every mode.
+            phase: {
+                starting: "Starting…",
+                preparing: "Preparing…",
+                compiling: "Compiling…",
+                launching: "Launching…",
+                packaging: "Packaging…",
+                running: "Running",
+                reloading: "Reloading…",
+                stopping: "Stopping…",
+            },
+            openConsole: "Open the console",
             unsavedChanges: "Unsaved changes",
             saveNow: "Save now",
+            saving: "Saving…",
+            saveFailed: "Save failed",
+            retrySave: "Retry saving now",
             resetZoom: "Reset zoom to 100%",
             shortcuts: "Keyboard shortcuts",
             words: "{count} words",
+            lines: "{count} lines",
+            noStoryOpen: "No story open",
             openDashboard: "Open the project dashboard",
+            openCurrentScene: "Open the current scene",
             // Names for the registered entries, shown only in the bar's right-click toggle menu -
             // the cells themselves are icon-first and label their own state.
             entries: {
-                devMode: "Dev Mode status",
-                preview: "Preview status",
-                build: "Build status",
+                runStatus: "Run status",
                 unsavedChanges: "Unsaved changes",
-                wordCount: "Word count",
+                wordCount: "Story stats",
                 shortcuts: "Keyboard shortcuts",
                 notifications: "Notifications",
                 theme: "Theme switcher",
                 zoom: "Zoom level",
+            },
+        },
+        // Save reporting: the sticky toast raised when a file cannot be written, and the lines the
+        // "Storage" console channel carries. A failed write retries on a backoff that never gives
+        // up, so the wording says "still trying" rather than "lost".
+        save: {
+            failedTitle: "Couldn't save {file}",
+            failedDetailTransient: "Still retrying in the background. {error}",
+            failedDetailPermanent: "This one needs your attention — retrying will not help until it is fixed. {error}",
+            retry: "Retry now",
+            consoleFailed: "write failed ({code}, attempt {attempt}): {path} - {error}",
+            consoleRecovered: "write succeeded: {path}",
+            flushFailed: "could not flush {label}: {error}",
+            // Names for the things that auto-save, used when a flush fails.
+            stores: {
+                uiDocument: "interface document",
+                uiGraph: "interface blueprints",
+                story: "story",
+                localization: "localization",
+                voice: "voice library",
+                variables: "variable registry",
+                characters: "characters",
             },
         },
         // Keyboard-shortcut customization (Settings window → Editor) + the "?" cheat sheet overlay.
@@ -328,8 +367,9 @@ export const workspace = {
         // Global project search: the dock panel and the palette's search mode share these.
         search: {
             placeholder: "Search project…",
-            // Label on the title-bar search pill (opens the palette in search mode).
-            titleBarPlaceholder: "Search in project",
+            // Label on the title-bar search pill (opens the palette in search mode). `{name}` is the
+            // current project's name.
+            titleBarPlaceholder: "Search in {name}",
             building: "Building search index…",
             empty: "No results",
             more: "{count} more",

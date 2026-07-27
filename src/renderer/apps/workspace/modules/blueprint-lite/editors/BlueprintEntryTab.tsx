@@ -8,6 +8,7 @@ import { useKeybindings, whenEditorFocused } from "@/apps/workspace/hooks";
 import { useRegistry } from "@/apps/workspace/registry";
 import type { EditorLayout } from "@/apps/workspace/registry/types";
 import type { LocalBlueprintService } from "@/lib/workspace/services/ui-editor/LocalBlueprintService";
+import { VariableRegistryService } from "@/lib/workspace/services/variables/VariableRegistryService";
 import type { BlueprintNodeCatalogService } from "@/lib/workspace/services/ui-editor/BlueprintNodeCatalogService";
 import type { UIDocumentService } from "@/lib/workspace/services/ui-editor/UIDocumentService";
 import type { UuidService } from "@/lib/workspace/services/core/UuidService";
@@ -34,6 +35,7 @@ import {
 import { buildBlueprintPaletteContext } from "@/lib/ui-editor/behavior-graph/nodeEditorCatalog";
 import { useBlueprintDocumentRevision } from "../hooks/useBlueprintDocumentRevision";
 import { useBlueprintDiagnostics } from "../hooks/useBlueprintDiagnostics";
+import { useBlueprintDragConnectSettings } from "../hooks/useBlueprintDragConnectSettings";
 import { useBlueprintEditorState, type BlueprintEditorGraphView } from "../state/useBlueprintEditorState";
 import { BlueprintEditorLayout } from "../components/BlueprintEditorLayout";
 import { BlueprintMemberTree, type BlueprintVariableGroupKey } from "../components/BlueprintMemberTree";
@@ -414,7 +416,7 @@ function ElementLiteralSurfacePreview({
     return (
         <div className="relative flex h-[72px] w-full items-center justify-center overflow-hidden rounded-sm bg-surface-sunken">
             <div
-                className="relative overflow-hidden rounded-[3px] border border-edge shadow-sm"
+                className="relative overflow-hidden rounded-sm border border-edge shadow-sm"
                 style={{
                     width: frameWidth,
                     height: frameHeight,
@@ -498,6 +500,10 @@ function BlueprintEntryTabInner({ tabId, payload }: EditorComponentProps<Bluepri
     const nodeCatalog = context.services.get<BlueprintNodeCatalogService>(Services.BlueprintNodeCatalog);
     const runtimeBridge = context.services.get<UIRuntimeBridgeService>(Services.RuntimeBridge);
     const storyService = context.services.get<StoryService>(Services.Story);
+    const variableRegistry = context.services.get<VariableRegistryService>(Services.VariableRegistry);
+    // Persistent variables live in the M-VAR registry; its edits do not bump the blueprint revision.
+    const [registryRevision, setRegistryRevision] = useState(0);
+    useEffect(() => variableRegistry.onRegistryChanged(() => setRegistryRevision(r => r + 1)), [variableRegistry]);
     const [uiDocumentRevision, setUiDocumentRevision] = useState(() => uidoc.getRevision());
     const [storyDocumentsById, setStoryDocumentsById] = useState<Record<string, StoryDocument>>({});
     const [storyLibraryRevision, setStoryLibraryRevision] = useState(0);
@@ -576,13 +582,15 @@ function BlueprintEntryTabInner({ tabId, payload }: EditorComponentProps<Bluepri
     );
 
     const editor = useBlueprintEditorState(payload, { eventIds, functionIds });
-    const diagnostics = useBlueprintDiagnostics(doc, payload.blueprintId, revision, {
+    const diagnostics = useBlueprintDiagnostics(doc, payload.blueprintId, revision + registryRevision, {
         widgetElement,
         widgetSurfaceId: payload.surfaceId,
         widgetBlueprintEvents: widgetLogicEvents,
         isComponentDefinitionGraph,
+        persistentVariables: localBp.listPersistentVariables(),
     });
     const openBlueprint = useOpenBlueprintTarget();
+    const dragConnectCreate = useBlueprintDragConnectSettings();
     const focusBlueprintEditor = useCallback(() => {
         uiService.focus.setFocus(FocusArea.Editor, tabId);
     }, [tabId, uiService]);
@@ -847,6 +855,68 @@ function BlueprintEntryTabInner({ tabId, payload }: EditorComponentProps<Bluepri
                 // Mutate `draft` in place — `ensureBlueprintGraphIr(draft)` returns a new object, so assigning
                 // to that copy would not update the IR reference held by LocalBlueprintService.
                 draft.nodes = { ...(draft.nodes ?? {}), [node.id]: node };
+                if (entry.magicElementRef) {
+                    draft.edges = applyBlueprintIrConnection(draft, {
+                        source: entry.magicElementRef.sourceNodeId,
+                        sourceHandle: entry.magicElementRef.sourcePortId,
+                        target: node.id,
+                        targetHandle: entry.magicElementRef.targetPortId,
+                    });
+                }
+            };
+            if (editor.graphView.kind === "event") {
+                localBp.updateEventGraphIr(payload.blueprintId, editor.graphView.graphId, mut);
+            } else {
+                localBp.updateFunctionGraphIr(payload.blueprintId, editor.graphView.graphId, mut);
+            }
+            return id;
+        },
+        [editor.graphView, localBp, payload.blueprintId, uuid],
+    );
+
+    const onAddGraphNodeAtFlowPositionAndConnect = useCallback(
+        (
+            entry: BlueprintNodeEditorCatalogEntry,
+            flowPosition: { x: number; y: number },
+            connect: {
+                existingNodeId: string;
+                existingHandleId: string;
+                existingHandleType: "source" | "target";
+                newNodePinId: string;
+            },
+        ): string | undefined => {
+            if (!editor.graphView) {
+                return undefined;
+            }
+            const id = uuid.generate();
+            const node = createGraphNodeForPalette(entry.type, id);
+            if (entry.magicElementRef) {
+                node.params = {
+                    ...(node.params ?? {}),
+                    [BLUEPRINT_NODE_PARAM_SHOW_MAGIC_ELEMENT_TARGET_PIN]: true,
+                };
+            }
+            writeNodeEditorLayout(node, flowPosition);
+            const mut = (draft: BlueprintGraphIr) => {
+                draft.nodes = { ...(draft.nodes ?? {}), [node.id]: node };
+                // Wire the dragged pin to the new node. The dragged pin's direction decides which
+                // end of the edge the new node is: an output pin feeds the new node's input, an
+                // input pin is fed by the new node's output.
+                const wiring =
+                    connect.existingHandleType === "source"
+                        ? {
+                              source: connect.existingNodeId,
+                              sourceHandle: connect.existingHandleId,
+                              target: node.id,
+                              targetHandle: connect.newNodePinId,
+                          }
+                        : {
+                              source: node.id,
+                              sourceHandle: connect.newNodePinId,
+                              target: connect.existingNodeId,
+                              targetHandle: connect.existingHandleId,
+                          };
+                draft.edges = applyBlueprintIrConnection(draft, wiring);
                 if (entry.magicElementRef) {
                     draft.edges = applyBlueprintIrConnection(draft, {
                         source: entry.magicElementRef.sourceNodeId,
@@ -1296,15 +1366,14 @@ function BlueprintEntryTabInner({ tabId, payload }: EditorComponentProps<Bluepri
     }, [doc, revision, payload.blueprintId, payload.surfaceId]);
 
     const blueprintPersistentVariables = useMemo(() => {
-        return Object.values(doc.persistentVariables ?? {})
-            .sort((a, b) => a.name.localeCompare(b.name))
+        return localBp.listPersistentVariables()
             .map(variable => ({
                 id: variable.id,
                 name: variable.name,
                 value: variable.id,
                 valueType: variable.valueType,
             }));
-    }, [doc, revision]);
+    }, [localBp, registryRevision]);
 
     const blueprintMembersSig = useMemo(
         () =>
@@ -1592,6 +1661,8 @@ function BlueprintEntryTabInner({ tabId, payload }: EditorComponentProps<Bluepri
                         onSelectNodeIds={editor.setSelectedNodeIds}
                         onCommitIr={commitIr}
                         onAddNodeAtFlowPosition={onAddGraphNodeAtFlowPosition}
+                        dragConnectCreate={dragConnectCreate}
+                        onAddNodeAtFlowPositionAndConnect={onAddGraphNodeAtFlowPositionAndConnect}
                         paletteContext={paletteContext}
                         deleteKeyCode={memberPanelFocusContained ? null : undefined}
                         dynamicSelectOptions={dynamicSelectOptions}

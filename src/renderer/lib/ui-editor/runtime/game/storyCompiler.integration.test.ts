@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { DevTools } from "narraleaf-react";
+import { BlurDissolve, Darkness, DevTools, Push, Reveal, ThroughColor, Transition } from "narraleaf-react";
+import type { CharacterAppearanceSummary, DevModeCharacterSummary } from "@shared/types/devMode";
 import type { StoryAnimationAsset, StoryBlock, StoryDocument, StoryTransitionRef } from "@shared/types/story";
 import { STORY_DOCUMENT_SCHEMA_VERSION } from "@shared/types/story";
 import { compileStudioStoryToNlr } from "@/lib/ui-editor/runtime/game/storyCompiler";
+import { characterAvatarAssetId } from "@shared/utils/characterAvatar";
+
+/** A character with no sprites: enough to be a speaker, which is all these cases need. */
+const EMPTY_APPEARANCE: CharacterAppearanceSummary = { kind: "preset", poses: [], defaultPoseId: null };
+import { computeStoryStageSnapshot } from "@/lib/ui-editor/runtime/game/storyStageSnapshot";
 
 function declarationBlock(id: string, valueType: "boolean" | "number", defaultValue?: number | boolean): StoryBlock {
     return {
@@ -135,7 +141,7 @@ describe("compileStudioStoryToNlr", () => {
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument(blocks, ["bg", "say", "wait", "jump"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             resolveAssetUrl: async (assetId, assetType) => {
                 calls.push(`${assetType}:${assetId}`);
                 return `nlr://${assetId}`;
@@ -148,6 +154,43 @@ describe("compileStudioStoryToNlr", () => {
         expect(compiled.actionIdBindings.map(binding => binding.blockId)).toEqual(expect.arrayContaining(["bg", "say", "wait", "jump"]));
         expect(compiled.actionIdBindings.every(binding => DevTools.getStaticId(binding.action) === binding.staticId)).toBe(true);
         expect(compiled.actionIdBindings.find(binding => binding.blockId === "say")?.staticId).toContain("text-say");
+    });
+
+    it("compiles a disabled row out — no output, no diagnostic (schema v7)", async () => {
+        const blocks: Record<string, StoryBlock> = {
+            a: narrationBlock("a", "text-a", "Kept."),
+            skip: { ...narrationBlock("skip", "text-skip", "Skipped."), disabled: true },
+            b: narrationBlock("b", "text-b", "Also kept."),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["a", "skip", "b"]),
+            sceneId: "scene-1",
+            characters: [],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+        expect(compiled.diagnostics).toEqual([]);
+        const compiledIds = compiled.actionIdBindings.map(binding => binding.blockId);
+        expect(compiledIds).toEqual(expect.arrayContaining(["a", "b"]));
+        expect(compiledIds).not.toContain("skip");
+    });
+
+    it("skips a disabled container's whole subtree", async () => {
+        const blocks: Record<string, StoryBlock> = {
+            grp: { id: "grp", kind: "control", parentId: null, childrenIds: ["inner"], disabled: true, payload: { control: "sequence", mode: "do" } },
+            inner: { ...narrationBlock("inner", "text-inner", "Inside."), parentId: "grp" },
+            after: narrationBlock("after", "text-after", "After."),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["grp", "after"]),
+            sceneId: "scene-1",
+            characters: [],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+        expect(compiled.diagnostics).toEqual([]);
+        const compiledIds = compiled.actionIdBindings.map(binding => binding.blockId);
+        expect(compiledIds).not.toContain("grp");
+        expect(compiledIds).not.toContain("inner");
+        expect(compiledIds).toContain("after");
     });
 
     it("uses the NarraLeaf scene initial background for scene defaults", async () => {
@@ -195,18 +238,7 @@ describe("compileStudioStoryToNlr", () => {
             characters: [{
                 id: "char-alice",
                 name: "Alice",
-                defaultForm: "base",
-                forms: [{
-                    name: "base",
-                    groups: [{
-                        name: "Expression",
-                        defaultVariant: "Neutral",
-                        variants: [{ name: "Neutral" }],
-                    }],
-                    variantAssets: {
-                        Neutral: { assetId: "asset-alice-neutral" },
-                    },
-                }],
+                appearance: { kind: "preset", poses: [{ id: "pose-Neutral", name: "Neutral", assetId: "asset-alice-neutral" }], defaultPoseId: "pose-Neutral" },
             }],
             resolveAssetUrl: async (assetId, assetType) => {
                 calls.push(`${assetType}:${assetId}`);
@@ -436,14 +468,7 @@ describe("compileStudioStoryToNlr", () => {
             characters: [{
                 id: "char-alice",
                 name: "Alice",
-                defaultForm: "base",
-                forms: [{
-                    name: "base",
-                    groups: [],
-                    variantAssets: {
-                        base: { assetId: "asset-alice" },
-                    },
-                }],
+                appearance: { kind: "preset", poses: [{ id: "pose-base", name: "base", assetId: "asset-alice" }], defaultPoseId: "pose-base" },
             }],
             animations: { [animation.id]: animation },
             resolveAssetUrl: async (assetId, assetType) => {
@@ -768,11 +793,143 @@ describe("compileStudioStoryToNlr", () => {
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument(blocks, ["say"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
         });
 
         expect(compiled.diagnostics).toEqual([]);
         expect(compiled.actionIdBindings.map(binding => binding.blockId)).toContain("say");
+    });
+
+    describe("inline expression events", () => {
+        /** A character summary whose "angry" form resolves to one differential asset. */
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            appearance: {
+                kind: "preset",
+                poses: [
+                    { id: "pose-default", name: "default", assetId: "asset-default" },
+                    { id: "pose-angry", name: "angry", assetId: "asset-angry" },
+                ],
+                defaultPoseId: "pose-default",
+            },
+        };
+
+        function eventDialogue(event: unknown): Record<string, StoryBlock> {
+            return {
+                say: {
+                    id: "say",
+                    kind: "nodeAction",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: {
+                        action: "dialogue",
+                        characterId: "char-alice",
+                        text: {
+                            textId: "text-say",
+                            value: "AB",
+                            role: "dialogue",
+                            rich: [{ text: "A" }, event as never, { text: "B" }],
+                        },
+                    },
+                },
+            };
+        }
+
+        /** The compiled say sentence's NLR word array. */
+        function sayWords(compiled: Awaited<ReturnType<typeof compileStudioStoryToNlr>>): any[] {
+            const binding = compiled.actionIdBindings.find(entry => entry.blockId === "say");
+            const content = (binding!.action as any).contentNode?.getContent?.();
+            const sentence = Array.isArray(content) ? content.find((item: any) => item?.text) : content;
+            return sentence.text as any[];
+        }
+
+        /** Plain projection: a token word (Pause/TextEvent) contributes no glyphs. */
+        function plainText(words: any[]): string {
+            return words.map(word => (typeof word.text === "string" ? word.text : "")).join("");
+        }
+
+        it("compiles an expression event into a zero-width TextEvent token", async () => {
+            // The expression swaps the character's *on-stage* portrait, so the character must be shown
+            // first - otherwise the swap has no target and the compiler warns (see `compileEventRun`).
+            const enter: StoryBlock = {
+                id: "enter",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "character", operation: "enter", characterId: "char-alice" },
+            };
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument(
+                    { enter, ...eventDialogue({ event: { expression: { characterId: "char-alice", pose: "pose-angry" } } }) },
+                    ["enter", "say"],
+                ),
+                sceneId: "scene-1",
+                characters: [alice],
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            expect(compiled.diagnostics).toEqual([]);
+            const words = sayWords(compiled);
+            const tokens = words.filter(word => word.isTextEvent?.());
+            expect(tokens).toHaveLength(1);
+            const event = tokens[0].text as any;
+            expect(event.config.expression?.appearance).toBe("nlr://asset-angry");
+            expect(event.config.expression?.image).toBeTruthy();
+            // The token contributes no glyphs: the plain projection is just the surrounding text.
+            expect(plainText(words)).toBe("AB");
+        });
+
+        it("compiles a sound-only event into a TextEvent carrying the SE", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument(eventDialogue({ event: { sound: { assetId: "asset-sting" } } }), ["say"]),
+                sceneId: "scene-1",
+                characters: [alice],
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            expect(compiled.diagnostics).toEqual([]);
+            const tokens = sayWords(compiled).filter(word => word.isTextEvent?.());
+            expect(tokens).toHaveLength(1);
+            const event = tokens[0].text as any;
+            expect(event.config.sound).toBeTruthy();
+            expect(event.config.expression).toBeUndefined();
+        });
+
+        it("warns and omits an event whose character image cannot be resolved", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument(eventDialogue({ event: { expression: { characterId: "char-ghost", formName: "angry" } } }), ["say"]),
+                sceneId: "scene-1",
+                characters: [alice],
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            expect(compiled.diagnostics).toEqual([
+                { level: "warning", blockId: "say", message: "Inline event: character image source not found for char-ghost." },
+            ]);
+            // The event is dropped, but the surrounding line still compiles.
+            const words = sayWords(compiled);
+            expect(words.some(word => word.isTextEvent?.())).toBe(false);
+            expect(plainText(words)).toBe("AB");
+        });
+
+        it("warns and omits an expression whose character is not on stage", async () => {
+            // The image resolves, but char-alice was never shown, so there is no on-stage portrait to
+            // swap - the token would be a silent no-op. WI-0.1: surface it instead of dropping it quietly.
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument(eventDialogue({ event: { expression: { characterId: "char-alice", pose: "pose-angry" } } }), ["say"]),
+                sceneId: "scene-1",
+                characters: [alice],
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            expect(compiled.diagnostics).toHaveLength(1);
+            expect(compiled.diagnostics[0]).toMatchObject({ level: "warning", blockId: "say" });
+            expect(compiled.diagnostics[0].message).toContain("not on stage");
+            const words = sayWords(compiled);
+            expect(words.some(word => word.isTextEvent?.())).toBe(false);
+            expect(plainText(words)).toBe("AB");
+        });
     });
 
     it("compiles dialogue pauseAfter without diagnostics", async () => {
@@ -794,7 +951,7 @@ describe("compileStudioStoryToNlr", () => {
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument(blocks, ["say"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
         });
 
         expect(compiled.diagnostics).toEqual([]);
@@ -819,7 +976,7 @@ describe("compileStudioStoryToNlr", () => {
         }
 
         /** The Character the compiler bound to the `say` block, via `sentence.config.character`. */
-        async function compileSpeaker(characters: { id: string; name: string }[], characterId = "char-alice") {
+        async function compileSpeaker(characters: DevModeCharacterSummary[], characterId = "char-alice") {
             const compiled = await compileStudioStoryToNlr({
                 document: baseDocument(dialogueBlocks(characterId), ["say"]),
                 sceneId: "scene-1",
@@ -833,7 +990,7 @@ describe("compileStudioStoryToNlr", () => {
         }
 
         it("keeps an authored name as the nametag", async () => {
-            const speaker = await compileSpeaker([{ id: "char-alice", name: "Alice" }]);
+            const speaker = await compileSpeaker([{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }]);
             expect(speaker.state.name).toBe("Alice");
         });
 
@@ -844,7 +1001,7 @@ describe("compileStudioStoryToNlr", () => {
             ["empty", ""],
             ["whitespace-only", "   "],
         ])("does not collapse a %s character name into the Narrator", async (_label, name) => {
-            const speaker = await compileSpeaker([{ id: "char-alice", name }]);
+            const speaker = await compileSpeaker([{ id: "char-alice", name, appearance: EMPTY_APPEARANCE }]);
 
             expect(speaker.state.name).not.toBe("");
             expect(speaker.state.name).toBeTruthy();
@@ -854,7 +1011,7 @@ describe("compileStudioStoryToNlr", () => {
             const uuid = "0f1c6b3e-8a2d-4c77-9f5a-1b2c3d4e5f60";
 
             // Unnamed character, and a character the host never sent a summary for.
-            const unnamed = await compileSpeaker([{ id: uuid, name: "" }], uuid);
+            const unnamed = await compileSpeaker([{ id: uuid, name: "", appearance: EMPTY_APPEARANCE }], uuid);
             const missing = await compileSpeaker([], uuid);
 
             for (const speaker of [unnamed, missing]) {
@@ -880,7 +1037,7 @@ describe("compileStudioStoryToNlr", () => {
                     },
                 }, ["say", "say2"]),
                 sceneId: "scene-1",
-                characters: [{ id: "char-alice", name: "" }, { id: "char-bob", name: "" }],
+                characters: [{ id: "char-alice", name: "", appearance: { kind: "preset", poses: [], defaultPoseId: null } }, { id: "char-bob", name: "", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             });
 
             const speakers = ["say", "say2"].map(blockId => {
@@ -912,7 +1069,7 @@ describe("compileStudioStoryToNlr", () => {
             };
         }
 
-        async function compileSpeakers(blocks: Record<string, StoryBlock>, characters: { id: string; name: string }[] = []) {
+        async function compileSpeakers(blocks: Record<string, StoryBlock>, characters: DevModeCharacterSummary[] = []) {
             const compiled = await compileStudioStoryToNlr({
                 document: baseDocument(blocks, Object.keys(blocks)),
                 sceneId: "scene-1",
@@ -944,7 +1101,7 @@ describe("compileStudioStoryToNlr", () => {
         it("prefers a resolving characterId over speakerName", async () => {
             const [speaker] = await compileSpeakers(
                 { say: speakerLine("say", { characterId: "char-alice", speakerName: "Stale" }) },
-                [{ id: "char-alice", name: "Alice" }],
+                [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             );
             expect(speaker.state.name).toBe("Alice");
         });
@@ -1061,6 +1218,50 @@ describe("compileStudioStoryToNlr", () => {
                 message: "Code/Script blocks are not part of the NLR Story action surface and were skipped.",
             },
         ]);
+    });
+
+    it("validates persistent references against the declared set (bible §3.3)", async () => {
+        const persistentDecl: StoryBlock = {
+            id: "flag-decl",
+            kind: "declaration",
+            parentId: null,
+            childrenIds: [],
+            payload: { scope: "persistent", name: "flag", valueType: "boolean", storageKey: "flag" },
+        };
+        const setDeclared: StoryBlock = {
+            id: "set-declared",
+            kind: "action",
+            parentId: null,
+            childrenIds: [],
+            payload: { action: "setVariable", target: { scope: "persistent", variableId: "flag" }, value: true },
+        };
+        const setGhost: StoryBlock = {
+            id: "set-ghost",
+            kind: "action",
+            parentId: null,
+            childrenIds: [],
+            payload: { action: "setVariable", target: { scope: "persistent", variableId: "ghost" }, value: true },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({ "flag-decl": persistentDecl, "set-declared": setDeclared, "set-ghost": setGhost }, ["flag-decl", "set-declared", "set-ghost"]),
+            sceneId: "scene-1",
+        });
+        // The undeclared reference is caught; the declared one passes validation and only trips the
+        // separate "needs host persistence" gate (no persistence bridge in this compile).
+        expect(compiled.diagnostics).toContainEqual({ level: "warning", blockId: "set-ghost", message: "Persistent variable not found; the assignment was skipped." });
+        expect(compiled.diagnostics.find(d => d.blockId === "set-declared")?.message).toContain("require Dev Mode host persistence");
+        expect(compiled.diagnostics.some(d => d.blockId === "set-declared" && d.message.includes("not found"))).toBe(false);
+    });
+
+    it("flags two scenes sharing a runtime name (colliding scene-local namespaces)", async () => {
+        const document = baseDocument({ say: narrationBlock("say", "text-say", "Hi.") }, ["say"]);
+        // Force the collision: both scenes now resolve to the same NLR Scene name.
+        document.scenes["scene-2"].runtimeName = document.scenes["scene-1"].runtimeName;
+        const compiled = await compileStudioStoryToNlr({ document, sceneId: "scene-1" });
+        expect(compiled.diagnostics).toContainEqual({
+            level: "error",
+            message: `Two scenes share the name "${document.scenes["scene-1"].runtimeName}"; their scene-local variables would collide. Rename one.`,
+        });
     });
 
     it("seeds declared scene-local defaults at the scene head and compiles declaration rows to nothing", async () => {
@@ -1183,32 +1384,149 @@ describe("compileStudioStoryToNlr", () => {
     it("maps the custom transition kinds onto real NLR transitions without diagnostics", async () => {
         // Each new kind must be handled by createTransition; an unmapped kind
         // falls through to a "not supported" diagnostic, which this guards against.
-        const kinds: StoryTransitionRef["kind"][] = ["softWipe", "blinds", "slide", "softIris", "blurDissolve", "throughColor"];
+        const kinds: StoryTransitionRef["kind"][] = ["softWipe", "blinds", "slide", "softIris", "blurDissolve", "throughColor", "darkness"];
         for (const kind of kinds) {
-            const bg: StoryBlock = {
-                id: "bg",
-                kind: "action",
-                parentId: null,
-                childrenIds: [],
-                payload: {
-                    action: "setBackground",
-                    assetId: "asset-bg",
-                    transition: {
-                        kind,
-                        durationMs: 400,
-                        // Superset of every custom transition's params; each kind reads only its own.
-                        props: { pattern: "iris", color: "#000000", blur: 12, direction: "right", orientation: "vertical", slats: 6, feather: 20, hold: 40, center: "50% 50%" },
-                    },
-                },
-            };
-            const compiled = await compileStudioStoryToNlr({
-                document: baseDocument({ bg }, ["bg"]),
-                sceneId: "scene-1",
-                resolveAssetUrl: async assetId => `nlr://${assetId}`,
-            });
+            const compiled = await compileBackgroundTransition(kind);
             expect(compiled.diagnostics, `kind=${kind}`).toEqual([]);
         }
     });
+
+    it("builds each whole-screen kind out of the engine's own transitions", async () => {
+        // 0.16.1 adoption: `slide` is native `Push` (no Studio-side Slide any more) and `darkness` is
+        // the now-exported `Darkness`. Both are engine classes, so a future engine rename breaks here
+        // rather than silently downgrading a transition to a no-op.
+        const expected: Partial<Record<NonNullable<StoryTransitionRef["kind"]>, unknown>> = {
+            slide: Push,
+            darkness: Darkness,
+            softWipe: Reveal,
+            softIris: Reveal,
+            blinds: Reveal,
+            blurDissolve: BlurDissolve,
+            throughColor: ThroughColor,
+        };
+        for (const [kind, ctor] of Object.entries(expected)) {
+            const compiled = await compileBackgroundTransition(kind as StoryTransitionRef["kind"]);
+            expect(findTransition(compiled), `kind=${kind}`).toBeInstanceOf(ctor as never);
+        }
+    });
+
+    it("keeps the stored shape of `slide` untouched by the native-Push switch", async () => {
+        // Hard requirement of the 0.16.1 adoption: existing projects migrate by doing nothing. The
+        // stored ref keeps `kind: "slide"` with a `direction` prop, and the compiler still honours it.
+        const stored: StoryTransitionRef = { kind: "slide", durationMs: 400, props: { direction: "right" } };
+        const bg: StoryBlock = {
+            id: "bg",
+            kind: "action",
+            parentId: null,
+            childrenIds: [],
+            payload: { action: "setBackground", assetId: "asset-bg", transition: stored },
+        };
+        const document = baseDocument({ bg }, ["bg"]);
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect((document.scenes["scene-1"].blocks.bg.payload as any).transition).toEqual(stored);
+        const transition = findTransition(compiled) as any;
+        expect(transition).toBeInstanceOf(Push);
+        expect(transition.direction).toBe("right");
+        expect(transition.duration).toBe(400);
+    });
+
+    it("slides in stage-relative %, never viewport units", async () => {
+        // The whole reason Studio shipped its own `Slide` until 0.16.1: a `100vw`/`100vh` travel is
+        // measured against the *window*, so on any non-design aspect ratio the slide overshoots the
+        // letterboxed stage and exposes the backdrop mid-transition. This is the seam test that used
+        // to live beside the custom class - it now guards the engine's `Push` in its place.
+        const compiled = await compileBackgroundTransition("slide");
+        const push = findTransition(compiled) as any;
+        // The asPrev/asTarget resolvers merge the transition's srcs in and throw when unset.
+        push._setPrevSrc("#000000");
+        push._setTargetSrc("#000000");
+        const task = push.createTask();
+        const translateAt = (index: number, t: number) => {
+            const entry = task.resolve[index];
+            return (typeof entry === "function" ? entry(t) : entry.resolver(t)).style.translate as string;
+        };
+
+        expect(task.resolve).toHaveLength(2);
+        // Outgoing rests at offset 0 (no jump) and travels one full stage width toward `direction`.
+        expect(translateAt(0, 0)).toBe("0% 0px");
+        expect(translateAt(0, 1)).toBe("100% 0px");
+        // Incoming starts one stage width away on the opposite edge and lands at rest.
+        expect(translateAt(1, 0)).toBe("-100% 0px");
+        expect(translateAt(1, 1)).toBe("0% 0px");
+        expect([translateAt(0, 0.5), translateAt(1, 0.5)].join(" ")).not.toMatch(/vw|vh/);
+    });
+
+    it("clamps the darkness pair into the 0-1 the engine's filter can express", async () => {
+        // `Darkness` renders darkness `d` as `brightness(1 - d)` and, unlike `Image.darken`, does not
+        // clamp its own inputs. An inspector value outside 0-1 would emit `brightness(-1)` - invalid
+        // CSS the browser drops entirely, turning the transition into a silent no-op instead of
+        // saturating at black. So the compiler clamps before the value ever reaches the engine.
+        const compiled = await compileBackgroundTransition("darkness", { from: 2, to: -0.5 });
+        const darkness = findTransition(compiled) as any;
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(darkness).toBeInstanceOf(Darkness);
+        expect(darkness.from).toBe(1);
+        expect(darkness.to).toBe(0);
+    });
+
+    /** Compile a one-row scene whose `/bg` carries `kind`, with every custom transition's props set. */
+    async function compileBackgroundTransition(kind: StoryTransitionRef["kind"], overrides: StoryTransitionRef["props"] = {}) {
+        const bg: StoryBlock = {
+            id: "bg",
+            kind: "action",
+            parentId: null,
+            childrenIds: [],
+            payload: {
+                action: "setBackground",
+                assetId: "asset-bg",
+                transition: {
+                    kind,
+                    durationMs: 400,
+                    // Superset of every custom transition's params; each kind reads only its own.
+                    props: { pattern: "iris", color: "#000000", blur: 12, direction: "right", orientation: "vertical", slats: 6, feather: 20, hold: 40, center: "50% 50%", ...overrides },
+                },
+            },
+        };
+        return compileStudioStoryToNlr({
+            document: baseDocument({ bg }, ["bg"]),
+            sceneId: "scene-1",
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+    }
+
+    /**
+     * The engine transition a compiled scene carries, found by walking the recorded actions.
+     *
+     * Where exactly NLR parks the instance inside an action is an engine implementation detail, so the
+     * walk looks for the base class rather than for a path that an engine bump could move.
+     */
+    function findTransition(compiled: Awaited<ReturnType<typeof compileStudioStoryToNlr>>): Transition | undefined {
+        const seen = new Set<unknown>();
+        const visit = (node: unknown, depth: number): Transition | undefined => {
+            if (!node || typeof node !== "object" || depth > 24 || seen.has(node)) {
+                return undefined;
+            }
+            seen.add(node);
+            if (node instanceof Transition) {
+                return node;
+            }
+            for (const value of Object.values(node as Record<string, unknown>)) {
+                const found = visit(value, depth + 1);
+                if (found) {
+                    return found;
+                }
+            }
+            return undefined;
+        };
+        return visit(compiled.actionIdBindings.map(binding => binding.action), 0);
+    }
 });
 
 describe("compileStudioStoryToNlr localization", () => {
@@ -1288,6 +1606,15 @@ describe("compileStudioStoryToNlr localization", () => {
 
     it("maps {n} placeholders in translations back to the source interpolation words", async () => {
         let locale = "en";
+        // The persistent variable the interpolation reads must be declared (bible §3.3), so a
+        // persistent `//persis playerName` row seeds it; the host still supplies the live value.
+        const playerNameDecl: StoryBlock = {
+            id: "playerName",
+            kind: "declaration",
+            parentId: null,
+            childrenIds: [],
+            payload: { scope: "persistent", name: "playerName", valueType: "string", storageKey: "playerName" },
+        };
         const say: StoryBlock = {
             id: "say",
             kind: "nodeAction",
@@ -1301,14 +1628,14 @@ describe("compileStudioStoryToNlr localization", () => {
                     role: "narration",
                     rich: [
                         { text: "你好，" },
-                        { interpolation: { kind: "variable", target: { scope: "persistent", storageKey: "playerName" } } },
+                        { interpolation: { kind: "variable", target: { scope: "persistent", variableId: "playerName" } } },
                         { text: "！" },
                     ],
                 },
             },
         };
         const compiled = await compileStudioStoryToNlr({
-            document: baseDocument({ say }, ["say"]),
+            document: baseDocument({ playerName: playerNameDecl, say }, ["playerName", "say"]),
             sceneId: "scene-1",
             persistence: {
                 get: key => (key === "playerName" ? "Alice" : undefined),
@@ -1431,7 +1758,7 @@ describe("compileStudioStoryToNlr localization", () => {
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument(blocks, ["enter", "darken"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             resolveAssetUrl: async assetId => `nlr://${assetId}`,
         });
 
@@ -1477,7 +1804,7 @@ describe("compileStudioStoryToNlr voice", () => {
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument({ say: dialogueBlock("say", "text-say", "こんにちは。") }, ["say"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             voice: voiceSetup(() => "ja"),
             resolveAssetUrl: async assetId => `nlr://${assetId}`,
         });
@@ -1502,7 +1829,7 @@ describe("compileStudioStoryToNlr voice", () => {
         const partial = await compileStudioStoryToNlr({
             document: baseDocument({ say: dialogueBlock("say", "text-other", "no take") }, ["say"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             voice: voiceSetup(() => "ja"),
             resolveAssetUrl: async assetId => `nlr://${assetId}`,
         });
@@ -1512,7 +1839,7 @@ describe("compileStudioStoryToNlr voice", () => {
         const none = await compileStudioStoryToNlr({
             document: baseDocument({ say: dialogueBlock("say", "text-say", "hi") }, ["say"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
         });
         expect(getSaySentence(none, "say").config?.voiceId ?? null).toBeNull();
         expect((none.scenes["scene-1"] as any).config?.voices ?? null).toBeNull();
@@ -1522,12 +1849,479 @@ describe("compileStudioStoryToNlr voice", () => {
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument({ say: dialogueBlock("say", "text-legacy", "hi", { voiceAssetId: "asset-voice" }) }, ["say"]),
             sceneId: "scene-1",
-            characters: [{ id: "char-alice", name: "Alice" }],
+            characters: [{ id: "char-alice", name: "Alice", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
             resolveAssetUrl: async assetId => `nlr://${assetId}`,
         });
         const sentence = getSaySentence(compiled, "say");
         // Inline voice remains for back-compat; no id-keyed take overrides it.
         expect(sentence.config?.voice).toBeTruthy();
         expect(sentence.config?.voiceId ?? null).toBeNull();
+    });
+
+    it("compiles /camera onto story.camera and clamps every numeric input", async () => {
+        // The clamp is the point: the engine's Darkness does not clamp, so an out-of-range darkness
+        // compiles to an invalid filter and fails SILENTLY. Same reasoning for a zero/negative zoom.
+        const cameraBlock = (id: string, payload: Extract<StoryBlock["payload"], { action: "camera" }>): StoryBlock => ({
+            id,
+            kind: "action",
+            parentId: null,
+            childrenIds: [],
+            payload,
+        });
+        const blocks: Record<string, StoryBlock> = {
+            zoom: cameraBlock("zoom", { action: "camera", operation: "zoom", zoom: 0, durationMs: 800 }),
+            pan: cameraBlock("pan", { action: "camera", operation: "pan", position: { xalign: 0.25, yalign: 0.5 }, durationMs: 600 }),
+            rotate: cameraBlock("rotate", { action: "camera", operation: "rotate", rotation: 15, durationMs: 400 }),
+            dark: cameraBlock("dark", { action: "camera", operation: "darken", darkness: 2, durationMs: 500 }),
+            reset: cameraBlock("reset", { action: "camera", operation: "reset", durationMs: 600 }),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["zoom", "pan", "rotate", "dark", "reset"]),
+            sceneId: "scene-1",
+        });
+
+        const propsOf = (blockId: string) => getDisplayableTransformProps(
+            compiled.actionIdBindings
+                .filter(binding => binding.blockId === blockId)
+                .flatMap(binding => collectActionTree(binding.action, compiled.story)),
+        );
+
+        expect(compiled.diagnostics).toEqual([]);
+        // Every camera row produced a statement bound back to its block.
+        for (const blockId of Object.keys(blocks)) {
+            expect(compiled.actionIdBindings.some(binding => binding.blockId === blockId)).toBe(true);
+        }
+        // zoom 0 would be a degenerate transform; it lands on the floor instead.
+        expect(propsOf("zoom")).toEqual([expect.objectContaining({ zoom: 0.05 })]);
+        expect(propsOf("pan")).toEqual([expect.objectContaining({ position: expect.objectContaining({ xalign: 0.25, yalign: 0.5 }) })]);
+        expect(propsOf("rotate")).toEqual([expect.objectContaining({ rotation: 15 })]);
+        // darkness 2 → brightness(-1), which renders as nothing at all. Clamped to 1 → brightness(0).
+        expect(propsOf("dark")).toEqual([expect.objectContaining({ filter: "brightness(0)" })]);
+    });
+
+    it("pre-poses the stage camera when a row-precise launch starts after a /camera op", async () => {
+        // A launch that starts after `/camera zoom 2` must open on the zoomed shot. The pose is
+        // pre-posed onto story.camera through the same DevTools path the built-in layers use, and its
+        // darkness compiles to a `camera.darken(d, 0)` statement here - this guards that the camera
+        // element is actually reachable at compile time (an undefined `story.camera` would throw).
+        const cameraBlock = (id: string, payload: Extract<StoryBlock["payload"], { action: "camera" }>): StoryBlock => ({
+            id, kind: "action", parentId: null, childrenIds: [], payload,
+        });
+        const document = baseDocument({
+            zoom: cameraBlock("zoom", { action: "camera", operation: "zoom", zoom: 2 }),
+            dark: cameraBlock("dark", { action: "camera", operation: "darken", darkness: 0.6 }),
+            target: narrationBlock("target", "target-text", "Here"),
+        }, ["zoom", "dark", "target"]);
+        const snapshot = computeStoryStageSnapshot({ document, sceneId: "scene-1", targetBlockId: "target" });
+        expect(snapshot.camera).toEqual({ props: { zoom: 2 }, effects: { darkness: 0.6 } });
+
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            launch: { targetBlockId: "target", snapshot },
+        });
+        expect(compiled.diagnostics.filter(diagnostic => diagnostic.level === "error")).toEqual([]);
+        expect(compiled.story).toBeDefined();
+    });
+
+    it("compiles /label and /goto, and refuses the two shapes the engine would refuse", async () => {
+        const control = (id: string, payload: Extract<StoryBlock["payload"], { control: string }>): StoryBlock => ({
+            id, kind: "control", parentId: null, childrenIds: [], payload,
+        });
+        const blocks: Record<string, StoryBlock> = {
+            start: control("start", { control: "label", name: "start" }),
+            back: control("back", { control: "goto", targetLabel: "start" }),
+            // Both faults make the engine's own Story.build throw, with no row to blame - which is
+            // why the compiler diagnoses them first, and at `error` so a production build refuses.
+            dupe: control("dupe", { control: "label", name: "start" }),
+            nowhere: control("nowhere", { control: "goto", targetLabel: "elsewhere" }),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["start", "back", "dupe", "nowhere"]),
+            sceneId: "scene-1",
+        });
+
+        const typeOf = (blockId: string) => compiled.actionIdBindings.find(binding => binding.blockId === blockId)?.action as { type?: string } | undefined;
+        expect(typeOf("start")?.type).toBe("control:label");
+        expect(typeOf("back")?.type).toBe("control:jump");
+        // The faulted rows emit nothing at all - a half-built jump is worse than an absent one.
+        expect(typeOf("dupe")).toBeUndefined();
+        expect(typeOf("nowhere")).toBeUndefined();
+        expect(compiled.diagnostics).toEqual([
+            { level: "error", blockId: "dupe", message: 'Label "start" is declared more than once in this scene.' },
+            { level: "error", blockId: "nowhere", message: "Go to target label not found in this scene: elsewhere" },
+        ]);
+    });
+
+    it("matches label names exactly, as the engine's own label Map does", async () => {
+        // `Scene.constructLabels` keys a plain `Map` on the declared string. Studio compared folded, so
+        // it was wrong in both directions: a `/goto start` left behind by a label renamed `Start` passed
+        // here and then threw in `Story.build`, and a legal `start`/`Start` pair was faulted as a
+        // duplicate. Both directions are pinned here, because both defeat the check's whole purpose.
+        const control = (id: string, payload: Extract<StoryBlock["payload"], { control: string }>): StoryBlock => ({
+            id, kind: "control", parentId: null, childrenIds: [], payload,
+        });
+        const blocks: Record<string, StoryBlock> = {
+            lower: control("lower", { control: "label", name: "start" }),
+            upper: control("upper", { control: "label", name: "Start" }),
+            exact: control("exact", { control: "goto", targetLabel: "Start" }),
+            miscased: control("miscased", { control: "goto", targetLabel: "START" }),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["lower", "upper", "exact", "miscased"]),
+            sceneId: "scene-1",
+        });
+
+        const typeOf = (blockId: string) => compiled.actionIdBindings.find(binding => binding.blockId === blockId)?.action as { type?: string } | undefined;
+        // Two labels the engine accepts, so both compile - neither is a duplicate of the other.
+        expect(typeOf("lower")?.type).toBe("control:label");
+        expect(typeOf("upper")?.type).toBe("control:label");
+        // A goto spelled exactly as declared resolves; one that only case-folds to it does not.
+        expect(typeOf("exact")?.type).toBe("control:jump");
+        expect(typeOf("miscased")).toBeUndefined();
+        expect(compiled.diagnostics).toEqual([
+            { level: "error", blockId: "miscased", message: "Go to target label not found in this scene: START" },
+        ]);
+    });
+
+    it("compiles /vfx onto one Vfx, showing on create and clamping its knobs", async () => {
+        const vfxBlock = (id: string, payload: Extract<StoryBlock["payload"], { action: "vfx" }>): StoryBlock => ({
+            id, kind: "action", parentId: null, childrenIds: [], payload,
+        });
+        const blocks: Record<string, StoryBlock> = {
+            create: vfxBlock("create", {
+                action: "vfx", operation: "create", objectName: "rain", assetId: "asset-rain",
+                blendMode: "screen", opacity: 2, loop: true, fit: "cover", zIndex: 3, durationMs: 600,
+            }),
+            rate: vfxBlock("rate", { action: "vfx", operation: "setRate", objectName: "rain", rate: -1 }),
+            freeze: vfxBlock("freeze", { action: "vfx", operation: "pause", objectName: "rain" }),
+            hide: vfxBlock("hide", { action: "vfx", operation: "hide", objectName: "rain", durationMs: 400 }),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["create", "rate", "freeze", "hide"]),
+            sceneId: "scene-1",
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        const actionOf = (blockId: string) => compiled.actionIdBindings.find(binding => binding.blockId === blockId)?.action as any;
+
+        expect(compiled.diagnostics).toEqual([]);
+        // A create puts the overlay on screen - the row an author writes to "start the rain" must.
+        expect(actionOf("create")?.type).toBe("vfx:show");
+        expect(actionOf("freeze")?.type).toBe("vfx:pause");
+        expect(actionOf("hide")?.type).toBe("vfx:hide");
+        expect(actionOf("hide")?.contentNode?.getContent?.()[0]).toMatchObject({ duration: 400 });
+        // Out-of-range knobs are clamped here, not trusted: a negative rate is not a speed.
+        expect(actionOf("rate")?.contentNode?.getContent?.()).toEqual([0]);
+        // Every row addresses the SAME overlay - `create` is what registers the name.
+        expect(actionOf("hide")?.callee).toBe(actionOf("create")?.callee);
+        expect(actionOf("create")?.callee?.config).toMatchObject({ blendMode: "screen", opacity: 1, zIndex: 3, fit: "cover" });
+    });
+
+    it("compiles the video transport operations, converting seek to seconds", async () => {
+        const videoBlock = (id: string, payload: Extract<StoryBlock["payload"], { action: "video" }>): StoryBlock => ({
+            id, kind: "action", parentId: null, childrenIds: [], payload,
+        });
+        const blocks: Record<string, StoryBlock> = {
+            create: videoBlock("create", { action: "video", operation: "create", objectName: "clip", assetId: "asset-clip" }),
+            pause: videoBlock("pause", { action: "video", operation: "pause", objectName: "clip" }),
+            resume: videoBlock("resume", { action: "video", operation: "resume", objectName: "clip" }),
+            stop: videoBlock("stop", { action: "video", operation: "stop", objectName: "clip" }),
+            // Negative is not a frame; it floors at the start of the clip.
+            seek: videoBlock("seek", { action: "video", operation: "seek", objectName: "clip", timeMs: 3500 }),
+            rewind: videoBlock("rewind", { action: "video", operation: "seek", objectName: "clip", timeMs: -1000 }),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["create", "pause", "resume", "stop", "seek", "rewind"]),
+            sceneId: "scene-1",
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        const typeOf = (blockId: string) => compiled.actionIdBindings
+            .filter(binding => binding.blockId === blockId)
+            .map(binding => (binding.action as { type?: string }).type);
+        const contentOf = (blockId: string) => compiled.actionIdBindings
+            .filter(binding => binding.blockId === blockId)
+            .flatMap(binding => (binding.action as any).contentNode?.getContent?.() ?? []);
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(typeOf("pause")).toEqual(["video:pause"]);
+        expect(typeOf("resume")).toEqual(["video:resume"]);
+        expect(typeOf("stop")).toEqual(["video:stop"]);
+        // Milliseconds in the payload, seconds at the engine boundary.
+        expect(contentOf("seek")).toEqual([3.5]);
+        expect(contentOf("rewind")).toEqual([0]);
+    });
+
+    it("compiles /rename onto the same Character the dialogue rows speak through", async () => {
+        // The point of setName is that the NEXT line by that character reads differently, so the
+        // rename and the dialogue must resolve to one Character instance, not two.
+        const blocks: Record<string, StoryBlock> = {
+            rename: {
+                id: "rename",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "character", operation: "setName", characterId: "char-alice", displayName: "Alice" },
+            },
+            line: {
+                id: "line",
+                kind: "nodeAction",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "dialogue", characterId: "char-alice", text: { textId: "t1", role: "dialogue", value: "Hello." } },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["rename", "line"]),
+            sceneId: "scene-1",
+            characters: [{ id: "char-alice", name: "？？？", appearance: { kind: "preset", poses: [], defaultPoseId: null } }],
+        });
+
+        const actionsOf = (blockId: string) => compiled.actionIdBindings
+            .filter(binding => binding.blockId === blockId)
+            .flatMap(binding => collectActionTree(binding.action, compiled.story));
+        const setName = actionsOf("rename").find(action => action?.type === "character:setName");
+        const say = actionsOf("line").find(action => action?.type === "character:say");
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(setName?.contentNode?.getContent?.()).toEqual(["Alice"]);
+        expect(setName?.callee).toBe(say?.callee);
+    });
+
+    it("warns when a persistent name is declared in both the registry and a story row (M-VAR merged view)", async () => {
+        // Story `/persis Score` row and a blueprint-registry entry also named "Score" - ambiguous.
+        const scoreRow: StoryBlock = {
+            id: "score-decl",
+            kind: "declaration",
+            parentId: null,
+            childrenIds: [],
+            payload: { scope: "persistent", name: "Score", valueType: "number", storageKey: "story_score" },
+        };
+        const document = baseDocument({ "score-decl": scoreRow }, ["score-decl"]);
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            characters: [],
+            persistentVariables: {
+                bp_score: { id: "bp_score", name: "Score", valueType: "number", storageKey: "bp_score" },
+            },
+        });
+        expect(compiled.diagnostics).toContainEqual({
+            level: "warning",
+            blockId: undefined,
+            message: 'Persistent variable "Score" is declared in both the variable registry and a story row; references are ambiguous.',
+        });
+    });
+});
+
+describe("dialog avatars", () => {
+    /** Read the avatar strategy the compiler installed, the way the engine's `useAvatar` does. */
+    function resolveAvatar(
+        compiled: Awaited<ReturnType<typeof compileStudioStoryToNlr>>,
+        characterId: string,
+        context: { currentSrc?: string | null; tags?: string[] | null },
+    ): string | null | undefined {
+        // `Character.config` is `@internal` and stripped from the published types, so the probe
+        // duck-types it the way `nlrDialogReaders` does. Production code never reads it - it only
+        // calls the public `setAvatar`.
+        const character = compiled.characters.get(characterId) as unknown as { config?: { avatar?: unknown } } | undefined;
+        const avatar = character?.config?.avatar;
+        if (typeof avatar !== "function") {
+            return avatar as null | undefined;
+        }
+        return (avatar as (ctx: unknown) => string | null | undefined)({
+            currentSrc: context.currentSrc ?? null,
+            tags: context.tags ?? null,
+        });
+    }
+
+    function enterBlock(characterId: string, tags?: Record<string, string>): Record<string, StoryBlock> {
+        return {
+            enter: {
+                id: "enter",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "character", operation: "enter", characterId, ...(tags ? { tags } : {}) },
+            },
+        };
+    }
+
+    it("resolves a preset character's avatar from the pose src the engine reports", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            appearance: {
+                kind: "preset",
+                poses: [
+                    { id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" },
+                    { id: "pose-angry", name: "Angry", assetId: "asset-angry" },
+                ],
+                defaultPoseId: "pose-neutral",
+                avatars: {
+                    "pose-neutral": { overrideAssetId: "asset-avatar-neutral" },
+                    "pose-angry": { overrideAssetId: "asset-avatar-angry" },
+                },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(enterBlock("char-alice"), ["enter"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // The engine hands back the sprite currently on screen; the avatar has to follow it, not the
+        // pose the row happened to name.
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-angry" }))
+            .toBe("nlr://asset-avatar-angry");
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-neutral" }))
+            .toBe("nlr://asset-avatar-neutral");
+    });
+
+    it("resolves a layered character's avatar from the active tags", async () => {
+        const bob: DevModeCharacterSummary = {
+            id: "char-bob",
+            name: "Bob",
+            appearance: {
+                kind: "layered",
+                canvas: { width: 100, height: 200 },
+                axes: [{
+                    id: "mood",
+                    name: "Mood",
+                    tags: [{ id: "happy", name: "Happy" }, { id: "sad", name: "Sad" }],
+                    defaultTagId: "happy",
+                }],
+                layers: [{ id: "face", name: "Face", axisId: "mood", options: { happy: "asset-happy", sad: "asset-sad" } }],
+                avatars: {
+                    happy: { overrideAssetId: "asset-avatar-happy" },
+                    sad: { overrideAssetId: "asset-avatar-sad" },
+                },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(enterBlock("char-bob"), ["enter"]),
+            sceneId: "scene-1",
+            characters: [bob],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // A layered image has no single src, so the engine reports tags instead of a URL.
+        expect(resolveAvatar(compiled, "char-bob", { tags: ["sad"] })).toBe("nlr://asset-avatar-sad");
+        expect(resolveAvatar(compiled, "char-bob", { tags: ["happy"] })).toBe("nlr://asset-avatar-happy");
+    });
+
+    it("falls back to the character default when the speaker has no differential on stage", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            defaultAvatarAssetId: "asset-avatar-default",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" }],
+                defaultPoseId: "pose-neutral",
+                avatars: { "pose-neutral": { overrideAssetId: "asset-avatar-neutral" } },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(enterBlock("char-alice"), ["enter"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // No portrait on stage: the engine reports neither a src nor tags.
+        expect(resolveAvatar(compiled, "char-alice", {})).toBe("nlr://asset-avatar-default");
+        // A src the appearance does not know (a sprite swapped by an `/image` row) is not guessed at.
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-stranger" }))
+            .toBe("nlr://asset-avatar-default");
+    });
+
+    it("resolves a baked avatar through its synthetic id", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-angry", name: "Angry", assetId: "asset-angry" }],
+                defaultPoseId: "pose-angry",
+                // No override: the bake is the avatar, addressed by the id the baker wrote it under.
+                avatars: { "pose-angry": { baked: true } },
+            },
+        };
+        const requested: string[] = [];
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(enterBlock("char-alice"), ["enter"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => {
+                requested.push(assetId);
+                return `nlr://${assetId}`;
+            },
+        });
+
+        const bakedId = characterAvatarAssetId("char-alice", "pose-angry");
+        expect(requested).toContain(bakedId);
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-angry" }))
+            .toBe(`nlr://${bakedId}`);
+        // And the inverse the dialog bridge maps back through carries it too.
+        expect(compiled.avatarAssetIdByUrl.get(`nlr://${bakedId}`)).toBe(bakedId);
+    });
+
+    it("answers null rather than substituting the sprite when nothing resolves", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" }],
+                defaultPoseId: "pose-neutral",
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(enterBlock("char-alice"), ["enter"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-neutral" })).toBeNull();
+    });
+
+    it("keeps avatars out of the scene preloader, which caches them where nothing can read them", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            defaultAvatarAssetId: "asset-avatar-default",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" }],
+                defaultPoseId: "pose-neutral",
+                avatars: { "pose-neutral": { overrideAssetId: "asset-avatar-neutral" } },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(enterBlock("char-alice"), ["enter"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // `ImageCacheManager` stores a base64 re-encoding and decodes that, reachable only through
+        // `cacheManager.get(url)`. The engine's `<Image>` reads it; its `<Avatar>` and a Studio
+        // Image widget do not. Registering avatars here would buy a fetch, a base64 blowup, a
+        // decode and a retained full-resolution bitmap that every avatar consumer then ignores.
+        const srcManager = (compiled.scene as unknown as { srcManager: { src: { type: string; src: unknown }[] } }).srcManager;
+        const preloaded = srcManager.src.filter(entry => entry.type === "image").map(entry => entry.src);
+        expect(preloaded).not.toContain("nlr://asset-avatar-neutral");
+        expect(preloaded).not.toContain("nlr://asset-avatar-default");
+
+        // Not vacuous: the compile really did resolve those avatars, it just routed them to the
+        // warm that helps (`characterAvatarAssets`) instead of to the cache that does not.
+        expect([...compiled.avatarAssetIdByUrl]).toEqual(expect.arrayContaining([
+            ["nlr://asset-avatar-neutral", "asset-avatar-neutral"],
+            ["nlr://asset-avatar-default", "asset-avatar-default"],
+        ]));
     });
 });

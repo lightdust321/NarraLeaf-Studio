@@ -1,8 +1,8 @@
 /** `storyInspector` - the per-action-type inspector in the story scene editor. */
 export const storyInspector = {
-    closeEditor: "Close editor",
-    noEditableFields: "No editable fields for this action yet.",
-    textId: "Text ID",
+    // The disclosure that hides this line's translation/voice unit id. The id itself is a uuid, so
+    // the label names what it is FOR rather than what it is.
+    textId: "Localization key",
     advanced: "Advanced",
     advancedParams: "Advanced params",
     noVariablesDeclared: "No variables declared",
@@ -16,6 +16,18 @@ export const storyInspector = {
         effect: "Effect",
         transform: "Transform",
         transition: "Transition",
+        voice: "Voice",
+        // Names the scope the camera has, which no field can: the pose outlives the scene.
+        camera: "Camera · story-wide",
+        // Says the scope no field can: an overlay sits above the whole stage, not inside a layer.
+        vfx: "Ambience · full-screen overlay",
+    },
+
+    voice: {
+        voiced: "Voiced",
+        none: "No take",
+        stale: "Outdated",
+        openTable: "Open voice table",
     },
 
     field: {
@@ -38,6 +50,13 @@ export const storyInspector = {
         feather: "Feather %",
         orientation: "Orientation",
         slats: "Slats",
+        axis: "Axis",
+        blades: "Blades",
+        fromAngle: "From angle °",
+        rows: "Rows",
+        cols: "Columns",
+        stagger: "Stagger",
+        shape: "Shape",
         pattern: "Pattern",
         kind: "Kind",
         effect: "Effect",
@@ -104,12 +123,19 @@ export const storyInspector = {
         maskWipe: "Slide reveal",
         softWipe: "Soft wipe",
         blinds: "Blinds",
+        barnDoor: "Barn door",
+        clock: "Clock",
+        fan: "Fan",
+        dots: "Dots",
         slide: "Push",
         throughColor: "Through color",
+        darkness: "Darkness",
         startX: "Start X",
         startY: "Start Y",
         blurPx: "Blur px",
         holdPct: "Hold %",
+        darknessFrom: "From darkness 0-1",
+        darknessTo: "To darkness 0-1",
     },
 
     transitionHint: {
@@ -121,7 +147,12 @@ export const storyInspector = {
         maskWipe: "Hard-edged directional reveal. The new image is uncovered by a sweeping straight edge (no feather).",
         softWipe: "Feathered directional wipe. The new image erases in with a soft gradient edge.",
         blinds: "Venetian blinds reveal. Slats widen to uncover the new image.",
+        barnDoor: "Barn doors. Two soft edges close from opposite sides toward the centre.",
+        clock: "Clock wipe. A radial edge sweeps a full turn around the centre.",
+        fan: "Fan / windmill. Several blades sweep in parallel around the centre.",
+        dots: "Polka dots. A grid of dots grows until the cells flood together.",
         slide: "Push. The new image slides in from one edge as the old one slides out.",
+        darkness: "Darkness. Swaps to the new image at the starting darkness and animates its brightness to the ending one - 1 → 0 emerges out of black, 0 → 1 dims into it.",
         throughColor: "Covers the frame with a solid colour (using the chosen pattern), holds, then uncovers on the new image. The target appears only after the colour hold. Covers fade-to-black/white, soft wipe through black, blinds black hold, iris to black, and flash (hold 0).",
     },
 
@@ -137,6 +168,16 @@ export const storyInspector = {
         vertical: "Vertical",
     },
 
+    clockDirection: {
+        clockwise: "Clockwise",
+        counterclockwise: "Counter-clockwise",
+    },
+
+    irisShape: {
+        circle: "Circle",
+        ellipse: "Ellipse",
+    },
+
     throughColorPattern: {
         plain: "Plain (fade)",
         linear: "Soft edge",
@@ -149,6 +190,58 @@ export const storyInspector = {
         setSource: "Set source",
     },
 
+    vfxOperation: {
+        pause: "Freeze",
+        resume: "Continue",
+        setRate: "Set speed",
+    },
+
+    // Named by the material each mode is FOR, not by the CSS keyword: the choice is a production fact
+    // about the clip, and the keyword alone only helps someone who already knows the answer.
+    vfxBlend: {
+        normal: "Normal — transparent clip (alpha WebM)",
+        screen: "Screen — glow on black",
+        multiply: "Multiply — shadow on white",
+        lighten: "Lighten",
+        colorDodge: "Color dodge",
+        overlay: "Overlay",
+    },
+
+    vfxFit: {
+        cover: "Cover",
+        contain: "Contain",
+        fill: "Fill",
+    },
+
+    vfx: {
+        name: "Effect name",
+        clip: "Looping clip",
+        blendMode: "Blend",
+        opacity: "Opacity (0-1)",
+        fit: "Fit",
+        zIndex: "Z-index",
+        loop: "Loop",
+        rate: "Speed (1 = normal)",
+        fade: "Fade (s)",
+    },
+
+    cameraOperation: {
+        zoom: "Zoom",
+        pan: "Pan",
+        rotate: "Rotate",
+        // "stage", not "screen": this is the camera's brightness, not `/vignette`'s in-scene mask.
+        darken: "Darken stage",
+        reset: "Reset camera",
+    },
+
+    camera: {
+        zoom: "Zoom (1 = neutral)",
+        rotation: "Rotation °",
+        darkness: "Stage darkness (0-1)",
+        xalign: "X align (0-1)",
+        yalign: "Y align (0-1)",
+    },
+
     displayableOperation: {
         transform: "Transform",
         mask: "Mask",
@@ -157,6 +250,8 @@ export const storyInspector = {
         clearClip: "Clear clip",
         filter: "Filter",
         clearFilter: "Clear filter",
+        backdrop: "Backdrop",
+        blend: "Blend mode",
         darken: "Darken",
         circleReveal: "Circle reveal",
         circleClose: "Circle close",
@@ -170,6 +265,8 @@ export const storyInspector = {
         clearClip: "Removes the current clip-path.",
         filter: "Applies a CSS filter (e.g. blur(4px) grayscale(1)).",
         clearFilter: "Removes the current filter.",
+        backdrop: "Frosts what shows through via CSS backdrop-filter (e.g. blur(8px)).",
+        blend: "Blends with what is behind via mix-blend-mode.",
         darken: "Fades a darkness overlay 0..1 (image / character targets only).",
         circleReveal: "Circular reveal via an animated mask.",
         circleClose: "Circular close via an animated mask.",
@@ -188,7 +285,12 @@ export const storyInspector = {
     },
 
     videoOperation: {
-        play: "Play",
+        // "Play" waits for the clip to finish before the story continues; "Resume" does not.
+        play: "Play (wait for end)",
+        pause: "Pause",
+        resume: "Resume",
+        stop: "Stop",
+        seek: "Seek to",
     },
 
     audioOperation: {
@@ -281,6 +383,7 @@ export const storyInspector = {
     video: {
         videoName: "Video name",
         videoAsset: "Video asset",
+        seekTime: "Seek to",
     },
 
     nvl: {
@@ -289,7 +392,12 @@ export const storyInspector = {
     },
 
     character: {
-        stageName: "Stage name",
+        // The handle later rows use to reach this character — `/move Nattou`, `/hide Nattou`. Named
+        // for what the author does with it; "stage name" was the engine's word for the object.
+        objectName: "Refer to as",
+        // Named for what the player reads, not for the field it writes: this is the speaker label from
+        // this row on, which is what makes "？？？" become a name.
+        displayName: "Speaks as",
         chooseHint: "Choose a character to pick its appearance.",
         overrideImage: "Override image",
     },
@@ -305,6 +413,8 @@ export const storyInspector = {
         maskImage: "Mask image",
         clipPath: "Clip path",
         cssFilter: "CSS filter",
+        backdropFilter: "CSS backdrop-filter",
+        blendMode: "Blend mode",
         darkness: "Darkness 0-1",
     },
 
@@ -331,6 +441,9 @@ export const storyInspector = {
     },
 
     control: {
+        labelName: "Label name",
+        gotoTarget: "Go to label",
+        noLabels: "No labels in this scene",
         conditionContainer: "Condition container. Add condition branches as children.",
         control: "Control",
         sequence: "Sequence",

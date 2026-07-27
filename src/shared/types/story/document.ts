@@ -13,7 +13,32 @@ export const STORY_LIBRARY_INDEX_SCHEMA_VERSION = 1 as const;
 // are derived by scanning (see `declarations.ts`), and deleting the row deletes the variable. The
 // migration synthesizes a declaration block per registry entry, with the block id taking over the
 // old `variableId` so every stored ref keeps resolving.
-export const STORY_DOCUMENT_SCHEMA_VERSION = 6 as const;
+// v7 adds the block-level `disabled` flag (a compiled-out, build-tolerated row — distinct from
+// `invalid` and `note`). Purely additive: a v6 document loads with every block enabled, so the
+// migration is a no-op version bump. The bump exists only so a v6 Studio refuses a v7 document
+// rather than silently compiling a row the author meant to skip.
+// v8 adds the `event` rich-text run (a zero-width inline reveal-time event — expression switch
+// and/or SE — see `StoryInlineEvent`). Purely additive: a v7 document simply has no event runs, so
+// the migration is a no-op version bump. The bump exists only so a v7 Studio refuses a v8 document
+// rather than dropping event tokens it does not understand.
+// v9 (M-VAR) symmetrizes `StoryVariableRef`: the persistent arm now addresses by `variableId` like
+// the scene/saved arms, replacing the old `storageKey`. The migration renames the field on every
+// persistent ref with the identical value (a persistent variable's id equals its storage key), so
+// old references keep resolving unchanged - `storyVariableRefKey` collapses to `scope:variableId`.
+// v10 follows the character appearance rework: a character no longer has forms, so a row can no
+// longer name one. `formName` + `variants` become `pose` (a preset character's pose id) or `tags`
+// (a layered character's tag per axis). The migration derives the pose id from the old
+// `(formName, variantName)` pair with the same deterministic function the character migration used,
+// so the two migrations need not run together, or even in the same session. A row whose derived id
+// names no pose compiles to a diagnostic — which is the point: the model this replaced answered an
+// unresolvable differential with an arbitrary other image.
+// v11 is a burned number. It added a `{action:"plugin"}` marker block for plugin compile passes;
+// that feature was withdrawn (designed against a Studio that has since moved, and never validated
+// by a consumer), but the number stays spent: documents saved while it existed carry
+// `schemaVersion: 11`, and `assertSupportedStoryDocument` refuses anything newer than this
+// constant. Since v11's migration was a pure no-op bump, such a document is shape-identical to a
+// v10 one, so keeping the number costs nothing and reclaiming it would lock those projects out.
+export const STORY_DOCUMENT_SCHEMA_VERSION = 11 as const;
 /** Story animation index/asset schema version (independent of the story document version). */
 export const STORY_ANIMATION_SCHEMA_VERSION = 1 as const;
 
@@ -118,14 +143,24 @@ export type StorySceneUpdate = {
  * Story-declarable variable classes:
  *  - "scene": per-scene, backed by NLR `Scene.local` (survives save/load); declared on `StoryScene`.
  *  - "saved": per save-file, backed by NLR `Storable`; declared on `StoryDocument`; serializable-only.
- *  - "persistent": app-level, shared with UI blueprints (`BlueprintDocument.persistentVariables`),
- *     referenced by stable `storageKey`; serializable-only. Not stored in the story document.
+ *  - "persistent": app-level, shared with UI blueprints via the project variable registry
+ *     (`VariableRegistry`, `@shared/types/variables/registry`), referenced by stable `storageKey`;
+ *     serializable-only. Not stored in the story document. (The former
+ *     `BlueprintDocument.persistentVariables` map was deleted in the M-VAR registry migration; it now
+ *     survives only as a legacy migration seed - see `variableRegistryModel.ts`.)
  * The blueprint-local "var" class is a Blueprint concern (`Blueprint.members.variables`), not a story scope.
  */
 export type StoryVariableScope = "scene" | "saved" | "persistent";
 export type StoryVariableValueType = "boolean" | "number" | "string" | "json";
-export type StoryStageObjectKind = "image" | "text" | "layer" | "video";
-export type StoryDisplayableTargetKind = Exclude<StoryStageObjectKind, "video"> | "character";
+export type StoryStageObjectKind = "image" | "text" | "layer" | "video" | "vfx";
+/**
+ * The stage objects that ARE Displayables, and so answer `/transform` and `/fx`.
+ *
+ * Video and Vfx are `Actionable`s in the engine, not Displayables: they carry no transform pipeline
+ * at all. Excluding them here is what makes "a vfx cannot be transformed" a fact of the type system
+ * rather than a rule every target picker has to remember.
+ */
+export type StoryDisplayableTargetKind = Exclude<StoryStageObjectKind, "video" | "vfx"> | "character";
 
 /** Declaration for a scene variable (backed by NLR `Scene.local`). */
 export type StorySceneVariableDefinition = {
@@ -192,6 +227,12 @@ export type StoryBlockBase<TKind extends StoryBlockKind, TPayload> = {
     childrenIds: StoryBlockId[];
     payload: TPayload;
     diagnosticsMeta?: StoryDiagnosticsMeta;
+    /**
+     * A disabled row (schema v7) is skipped by the compiler — with its whole subtree, if it is a
+     * container — and is invisible at runtime, but the build does not reject it (unlike `invalid`) and
+     * it keeps its payload (unlike `note`). Absent means enabled; the three states are disjoint.
+     */
+    disabled?: boolean;
 };
 
 export type StoryNodeActionBlock = StoryBlockBase<"nodeAction", StoryNodeActionPayload>;
@@ -285,12 +326,25 @@ export type StoryActionPayload =
       }
     | {
           action: "character";
-          operation: "enter" | "move" | "exit" | "expression";
+          /**
+           * `setName` is the one operation that touches no portrait: it renames the *speaker label*
+           * (NLR `Character.setName`), which is how "？？？" becomes a real name mid-scene. Every other
+           * operation acts on the character's stage image.
+           */
+          operation: "enter" | "move" | "exit" | "expression" | "setName";
           characterId?: string;
           assetId?: string;
           objectName?: string;
-          formName?: string;
-          variants?: StoryCharacterVariantSelection;
+          /** `preset` character: which finished sprite to show. */
+          pose?: string;
+          /**
+           * `layered` character: the tag chosen on each axis. Deliberately partial on `expression` —
+           * it names only the axes the author touched, and the engine leaves the rest alone, so
+           * changing the mood keeps the outfit. `enter` resolves it out to every axis first.
+           */
+          tags?: StoryCharacterTagSelection;
+          /** `setName` — the label shown from this row on. Empty is legal: some reveals hide the name again. */
+          displayName?: string;
           transition?: StoryTransitionRef;
           transform?: StoryTransformRef;
       }
@@ -357,6 +411,8 @@ export type StoryActionPayload =
               | "clearClip"
               | "filter"
               | "clearFilter"
+              | "backdrop"
+              | "blend"
               | "darken"
               | "circleReveal"
               | "circleClose"
@@ -369,6 +425,17 @@ export type StoryActionPayload =
           clipPath?: string;
           /** CSS filter for the `filter` operation. */
           filter?: string;
+          /**
+           * CSS backdrop-filter for the `backdrop` operation - the frosted-glass knob, a sibling of
+           * `filter` (its raw CSS twin), e.g. `blur(8px)`. Additive: no document before this carries it.
+           */
+          backdropFilter?: string;
+          /**
+           * mix-blend-mode for the `blend` operation. NLR's `blend()` takes the full CSS type, but only
+           * the six modes its `Vfx` overlay exposes are offered (`StoryVfxBlendMode`) - the same curated
+           * set, not the CSS catalogue. Additive.
+           */
+          mixBlendMode?: StoryVfxBlendMode;
           /** Darkness 0..1 for the `darken` operation (image/character targets only). */
           darkness?: number;
           /** Shared effect timing. */
@@ -400,11 +467,80 @@ export type StoryActionPayload =
           transform?: StoryTransformRef;
       }
     | {
+          /**
+           * A `Video` — an Actionable, not a Displayable, which is why it has its own verb set rather
+           * than sharing `displayable`'s. `play` waits for the clip to finish; `resume` does not.
+           *
+           * Additive: the four transport operations and `timeMs` are new in A3, and no document
+           * written before them carries either, so no schema bump.
+           */
           action: "video";
-          operation: "create" | "show" | "hide" | "play";
+          operation: "create" | "show" | "hide" | "play" | "pause" | "resume" | "stop" | "seek";
           objectName: string;
           assetId?: string;
           muted?: boolean;
+          /** `seek` — where to jump to, in milliseconds. The engine's `seek` takes seconds; the compiler converts. */
+          timeMs?: number;
+      }
+    | {
+          /**
+           * The story's stage camera (`story.camera`) — a Displayable like any other in the engine, but
+           * its own action kind here because an author does not file "move the camera" next to "move a
+           * sprite" (plan 2026-07-24-006 §3.3).
+           *
+           * Two facts this payload cannot state but every consumer must respect: the camera is a
+           * **story-level singleton** whose pose survives a scene change (and rides the save file), and
+           * `darken` drives the same CSS `filter` channel `Displayable.filter` does — it is stage
+           * brightness, not the scene's `screenEffect` vignette layer.
+           *
+           * Additive: no document written before this carries it, so no schema bump.
+           */
+          action: "camera";
+          operation: "pan" | "zoom" | "rotate" | "darken" | "reset";
+          /** `pan` — where the view centres. The command line fills the three placements; the inspector, any align. */
+          position?: StoryAlignPositionValue;
+          /** `zoom` — 1 is neutral. Clamped away from 0/negative at compile time. */
+          zoom?: number;
+          /** `rotate` — degrees. */
+          rotation?: number;
+          /** `darken` — 0 (normal) to 1 (black). Clamped at compile time; the engine does not clamp. */
+          darkness?: number;
+          durationMs?: number;
+          easing?: string;
+      }
+    | {
+          /**
+           * A `Vfx` (NLR 0.16.0) — a full-screen looping video overlay for ambience: falling petals,
+           * rain, dust, light flares. An `Actionable`, **not** a Displayable: it has no transform
+           * pipeline, which is why `StoryDisplayableTargetKind` excludes it and `/transform` `/fx`
+           * never offer it as a target.
+           *
+           * `create` is what puts it on stage AND registers the name the later verbs address, the
+           * same shape `video` uses. Additive: no document before A3 carries it, so no schema bump.
+           */
+          action: "vfx";
+          operation: "create" | "show" | "hide" | "pause" | "resume" | "setRate";
+          objectName: string;
+          /** The looping clip — a video asset, the same pipeline `/video` uses. */
+          assetId?: string;
+          /**
+           * How the overlay composites. The choice IS the material route: `normal` for a true-alpha
+           * WebM, `screen` for glow rendered on black, `multiply` for shadow rendered on white.
+           */
+          blendMode?: StoryVfxBlendMode;
+          opacity?: number;
+          loop?: boolean;
+          fit?: "cover" | "contain" | "fill";
+          zIndex?: number;
+          /**
+           * Playback speed; 0.5 drifts slowly, 2 falls twice as fast. On `setRate` it is the change;
+           * on `create` it is the loop's resting speed — and only the latter survives a save, since
+           * the engine does not persist a runtime rate change.
+           */
+          rate?: number;
+          /** `show` / `hide` — the fade the action waits out. */
+          durationMs?: number;
+          easing?: string;
       }
     | {
           action: "nvl";
@@ -425,6 +561,9 @@ export type StoryActionPayload =
           blueprintId: string;
       };
 
+/** Mirrors NLR's `VfxBlendMode`; the compiler passes it straight through to the overlay's CSS. */
+export type StoryVfxBlendMode = "normal" | "screen" | "multiply" | "lighten" | "color-dodge" | "overlay";
+
 export type StoryControlPayload =
     | {
           control: "condition";
@@ -438,6 +577,27 @@ export type StoryControlPayload =
           control: "sequence" | "parallel" | "race" | "repeat";
           mode?: "do" | "doAsync" | "all" | "allAsync" | "any";
           times?: number;
+      }
+    | {
+          /**
+           * A named point inside a scene (`Control.label`). Invisible at runtime — it passes straight
+           * through to the next row — and it is the only thing `goto` can address.
+           *
+           * Names are scoped to their scene, so the same name may recur in another one; declaring it
+           * twice within a scene is an error the engine's build rejects, which is why the compiler
+           * diagnoses it here first.
+           */
+          control: "label";
+          name: string;
+      }
+    | {
+          /**
+           * Move the play head to a `label` in the SAME scene (`Control.jump`). Distinct from a
+           * `jump` block, which changes scene and therefore unloads and re-initializes one — this
+           * unloads nothing, so it is the loop and the retry, not the transition.
+           */
+          control: "goto";
+          targetLabel: string;
       };
 
 export type StoryJumpPayload = {
@@ -493,16 +653,37 @@ export type StoryInterpolationRef =
      */
     | { kind: "expression"; expression: StoryExpression };
 
+/**
+ * An inline reveal-time event (phase B1): a zero-width dialogue token that fires a restricted,
+ * closed set of side effects the instant the typewriter reveals it — the editor analogue of NLR's
+ * `TextEvent`. It is NOT a general action escape hatch; only an expression switch and/or a sound
+ * effect. `expression` targets the speaking character (the row's `characterId`) and reuses the
+ * `pose`/`tags` selection every `/show` `/face` action already uses.
+ */
+export type StoryInlineEvent = {
+    expression?: {
+        characterId: string;
+        pose?: string;
+        tags?: StoryCharacterTagSelection;
+    };
+    sound?: { assetId: string };
+};
+
 export type StoryRichRun =
     | { text: string; marks?: StoryTextMarks }
     | { pause: number | true }
     /** An inline value (variable/blueprint), stylable like a word: bold/italic/color apply to its text. */
-    | { interpolation: StoryInterpolationRef; marks?: StoryTextMarks };
+    | { interpolation: StoryInterpolationRef; marks?: StoryTextMarks }
+    /** A zero-width reveal-time event (expression switch and/or SE). Projects to no plain text. */
+    | { event: StoryInlineEvent };
 
 export type StoryVariableRef =
     | { scope: "scene"; variableId: string }
     | { scope: "saved"; variableId: string }
-    | { scope: "persistent"; storageKey: string };
+    // v9 (M-VAR): symmetric with the other scopes. `variableId` is the persistent variable's identity
+    // (registry entry id, or declaration block id for a story `/persis` row) - which equals its storage
+    // key, so the resolver still hands that value to the host persistence bridge.
+    | { scope: "persistent"; variableId: string };
 
 /** Legacy (schema v1) free-form variable reference, retained for migration + picker safety-net. */
 export type StoryVariableRefLegacy = {
@@ -551,7 +732,8 @@ export type StoryLayerRef =
     | { kind: "default"; layer: "background" | "displayable" }
     | { kind: "custom"; sourceBlockId?: StoryBlockId; name?: string };
 
-export type StoryCharacterVariantSelection = string[] | Record<string, string>;
+/** Tag id per axis id. Partial selections are legal and mean "leave every other axis alone". */
+export type StoryCharacterTagSelection = Record<string, string>;
 
 export type StoryConditionRef =
     | {
@@ -625,6 +807,12 @@ export type StoryTransitionRef = {
         | "blinds"
         | "slide"
         | "softIris"
+        // 0.16.0 Mask-vocabulary additions (engine `Reveal` + `Mask.*`). Additive: existing documents
+        // never carry these, so no schema bump is needed.
+        | "barnDoor"
+        | "clock"
+        | "fan"
+        | "dots"
         | "blurDissolve"
         | "throughColor"
         | "darkness"

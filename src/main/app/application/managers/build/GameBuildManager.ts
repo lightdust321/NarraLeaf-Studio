@@ -1,5 +1,4 @@
 import crypto from "crypto";
-import type { Dirent } from "fs";
 import fs from "fs/promises";
 import path from "path";
 import { shell, utilityProcess, type UtilityProcess } from "electron";
@@ -30,16 +29,23 @@ import {
     type GameBuildTarget,
 } from "@shared/types/gameBuild";
 import { resolveGameRuntimeInitialBackgroundColor } from "@shared/utils/gameRuntimeEntrySurface";
+import { Fs } from "@shared/utils/fs";
 import type { ProjectConfigData } from "@shared/utils/nlproj";
 import { sanitizeProjectFileName } from "@shared/utils/nlproj";
 import {
+    buildDependencyPlatformKey,
+    checkBuildDependencies,
     checkIcon,
     checkOutputDir,
+    collectBuildDependencyRequirements,
+    collectSidecarRequirements,
     isValidProjectVersion,
     MIN_ICON_SIZE,
     readMobileOrientation,
     readProjectIdentifier,
     readProjectVersion,
+    sidecarLosesExecBit,
+    sidecarTargetPlatform,
 } from "./preflight";
 import { readIconSlotSizes, writeScaledIcons } from "./mobileIcons";
 import { loadMobileShellTemplateForApp } from "./mobileShellTemplate";
@@ -49,11 +55,9 @@ import type { MobileShellConfigV1 } from "@/buildWorker/mobile/mobileShellManife
 import { readProjectConfigFromDir } from "../../utils/projectConfigFile";
 import { emitWorkspaceConsoleLog } from "../../utils/workspaceConsole";
 import { resolvePackEncryptionKey } from "../security/packKeyService";
-import {
-    compileGameRuntimeArtifact,
-    type GameRuntimeArtifactCompileResult,
-} from "../preview/compiler/gameRuntimeArtifactCompiler";
-import { buildWebIndexHtml, WEB_FAVICON_FILENAME } from "../preview/compiler/webShell";
+import { type GameRuntimeArtifactCompileResult } from "../preview/compiler/gameRuntimeArtifactCompiler";
+import { compileGameRuntimeArtifactInWorker } from "../preview/compiler/compileGameRuntimeArtifactInWorker";
+import { buildWebIndexHtml, WEB_APPLE_TOUCH_FILENAME, WEB_FAVICON_FILENAME } from "../preview/compiler/webShell";
 import { formatPreviewProcessOutput } from "../preview/PreviewManager";
 import { selectRuntimePluginsForPack, type RuntimePluginPackSelection } from "../preview/selectRuntimePlugins";
 import type {
@@ -241,17 +245,50 @@ export class GameBuildManager {
             }
         }
         // Only icons for platforms actually being built are worth reporting.
-        for (const target of [...desktopTargets, ...mobileTargets]) {
-            const icon = await checkIcon(normalizedProjectPath, projectConfig, target.platform);
-            if (icon.status === "ok") {
+        // "Missing" is reported once rather than per platform: with one master
+        // behind every target, five copies of the same sentence said nothing
+        // five times.
+        const iconChecks = await Promise.all(
+            [...desktopTargets, ...mobileTargets].map(async target => ({
+                platform: target.platform,
+                check: await checkIcon(normalizedProjectPath, projectConfig, target.platform),
+            })),
+        );
+        if (iconChecks.length > 0 && iconChecks.every(({ check }) => check.status === "missing")) {
+            findings.push({ code: "icon-missing", severity: "warning", section: "identity" });
+        }
+        for (const { platform, check } of iconChecks) {
+            if (check.status === "unusable") {
+                findings.push({
+                    code: "icon-unusable",
+                    severity: "warning",
+                    section: "identity",
+                    detail: { platform },
+                });
                 continue;
             }
-            findings.push({
-                code: icon.status === "missing" ? "icon-missing" : "icon-unusable",
-                severity: "warning",
-                section: "identity",
-                detail: { platform: target.platform },
-            });
+            if (check.status !== "ok") {
+                continue;
+            }
+            if (check.lowResolution) {
+                findings.push({
+                    code: "icon-low-resolution",
+                    severity: "warning",
+                    section: "identity",
+                    detail: { platform, minimum: String(MIN_ICON_SIZE) },
+                });
+            }
+            // An un-baked icon still ships, but it skipped the per-platform
+            // recipe - no inset, and on iOS no flattening - so what lands on
+            // the device is not what the panel drew.
+            if (!check.baked) {
+                findings.push({
+                    code: "icon-stale",
+                    severity: "warning",
+                    section: "identity",
+                    detail: { platform },
+                });
+            }
         }
 
         const pluginSelection = await this.selectRuntimePlugins(normalizedProjectPath, projectConfig);
@@ -263,6 +300,69 @@ export class GameBuildManager {
                 detail: { errors: pluginSelection.errors.join("\n") },
             });
         }
+        // Only desktop targets carry a plugin's native binaries, so only they
+        // can need a build dependency fetched.
+        const binaryPlatformKeys = [...new Set(desktopTargets.map(target => buildDependencyPlatformKey(
+            target.platform,
+            normalizeGameBuildArch(target.platform, target.arch),
+        )))];
+        const dependencyGaps = await checkBuildDependencies(
+            this.app.getUserDataDir(),
+            collectBuildDependencyRequirements(
+                pluginSelection.selected.map(source => source.manifest),
+                binaryPlatformKeys,
+            ),
+        );
+        for (const gap of dependencyGaps) {
+            findings.push({
+                code: "build-dependency-unavailable",
+                severity: "error",
+                section: "content",
+                detail: {
+                    plugin: gap.pluginId,
+                    dependency: gap.dependencyId,
+                    platform: gap.platformKey,
+                    url: gap.target.url,
+                    reason: gap.reason,
+                    path: gap.cachePath,
+                },
+            });
+        }
+        // Sidecars are the other half of the same story: what a plugin ships as
+        // a native program, per platform. A platform it declares nothing for is
+        // a supported shape (the runtime degrades), but the author has to hear
+        // about it before the build, not from a player.
+        for (const requirement of collectSidecarRequirements(
+            pluginSelection.selected.map(source => source.manifest),
+            binaryPlatformKeys,
+        )) {
+            if (!requirement.target) {
+                findings.push({
+                    code: "sidecar-target-missing",
+                    severity: "warning",
+                    section: "content",
+                    detail: {
+                        plugin: requirement.pluginId,
+                        sidecar: requirement.sidecarId,
+                        platform: requirement.platformKey,
+                    },
+                });
+                continue;
+            }
+            if (sidecarLosesExecBit(requirement, hostPlatform)) {
+                findings.push({
+                    code: "sidecar-crossbuild-exec-bit",
+                    severity: "error",
+                    section: "targets",
+                    detail: {
+                        plugin: requirement.pluginId,
+                        sidecar: requirement.sidecarId,
+                        platform: requirement.platformKey,
+                        targetPlatform: sidecarTargetPlatform(requirement.platformKey),
+                    },
+                });
+            }
+        }
         if (desktopTargets.length > 0 && this.encryptAssetsEnabled(projectConfig)) {
             const key = await this.resolveEncryptionKey(normalizedProjectPath, projectConfig).catch(() => undefined);
             if (!key) {
@@ -273,9 +373,6 @@ export class GameBuildManager {
             findings.push({ code: "web-unprotected", severity: "warning", section: "content" });
         }
         if (mobileTargets.length > 0) {
-            if (this.encryptAssetsEnabled(projectConfig)) {
-                findings.push({ code: "mobile-unprotected", severity: "warning", section: "content" });
-            }
             findings.push(...await this.mobilePreflight(normalizedProjectPath, mobileTargets));
         }
         if (desktopTargets.length > 0) {
@@ -388,11 +485,17 @@ export class GameBuildManager {
         if (pluginSelection.errors.length > 0) {
             throw new Error(`Plugin validation failed:\n${pluginSelection.errors.join("\n")}`);
         }
-        const encryptionKey = desktopTargets.length > 0
+        // Desktop and mobile both protect their assets on the same key; the web
+        // export never does (its files are served over HTTP by nature). Resolving
+        // once here keeps the desktop and mobile paths on one key.
+        const encryptionKey = (desktopTargets.length > 0 || mobileTargets.length > 0)
             ? await this.resolveEncryptionKey(projectPath, projectConfig)
             : undefined;
-        if (encryptionKey) {
+        if (encryptionKey && desktopTargets.length > 0) {
             this.emit(session, { level: "info", source: "Build", message: "asset protection enabled; sealing pack" });
+        }
+        if (encryptionKey && mobileTargets.length > 0) {
+            this.emit(session, { level: "info", source: "Build", message: "asset protection enabled; protecting the mobile payload" });
         }
         if (webTarget && this.encryptAssetsEnabled(projectConfig)) {
             this.emit(session, {
@@ -401,24 +504,38 @@ export class GameBuildManager {
                 message: "asset protection does not apply to the web export; its files ship unprotected",
             });
         }
-        if (mobileTargets.length > 0 && this.encryptAssetsEnabled(projectConfig)) {
-            // "does not yet": unlike the web export, mobile protection is a
-            // planned milestone - the shells carry the interception point
-            // already. This branch becomes the protected path then.
-            this.emit(session, {
-                level: "info",
-                source: "Build",
-                message: "asset protection does not yet apply to mobile exports; their files ship unprotected",
-            });
-        }
         this.ensureNotCancelled(session);
 
         session.snapshot = { ...session.snapshot, status: "compiling" };
         const runtimeDistDir = path.join(this.app.getDistDir(), "runtime");
         const runtimeVersion = this.readRuntimeVersion();
         let desktopArtifact: GameRuntimeArtifactCompileResult | null = null;
+        // Plugin sidecars are per <platform>-<arch>, but one compiled app dir
+        // serves every desktop target in the request (the packaging worker takes
+        // a single appDir). So they can only ship when the request resolves to
+        // one key: with several, one platform's package would carry the other's
+        // binaries, and the game would try to spawn an executable its OS cannot
+        // run. Ship none and say why, rather than ship the wrong one.
+        const sidecarPlatformKeys = [...new Set(desktopTargets.map(target => buildDependencyPlatformKey(
+            target.platform,
+            normalizeGameBuildArch(target.platform, target.arch),
+        )))];
+        const sidecarPlatformKey = sidecarPlatformKeys.length === 1 ? sidecarPlatformKeys[0] : undefined;
+        if (!sidecarPlatformKey
+            && pluginSelection.selected.some(source => source.manifest.contributes.sidecars.length > 0)) {
+            this.emit(session, {
+                level: "warning",
+                source: "Build",
+                message: `plugin sidecars ship for one platform per build, but this build targets `
+                    + `${sidecarPlatformKeys.join(", ")}; no sidecar is packaged. `
+                    + "Build one desktop target at a time to include them.",
+            });
+        }
         if (desktopTargets.length > 0) {
-            desktopArtifact = await compileGameRuntimeArtifact({
+            // Off the main thread: sealing a protected pack is many seconds of
+            // synchronous native-codec CPU. session.worker tracks the compile so
+            // cancel() kills it, same as the packaging worker below.
+            desktopArtifact = await compileGameRuntimeArtifactInWorker(this.app, {
                 projectPath,
                 entry,
                 runtimeDistDir,
@@ -427,7 +544,16 @@ export class GameBuildManager {
                 runtimePlugins: pluginSelection.selected,
                 mode: "production",
                 encryptionKey,
+                ...(sidecarPlatformKey ? { sidecarPlatformKey } : {}),
+                // The compile runs in a utility process, so the build dependency
+                // cache root travels with the input rather than being read from
+                // Electron on the far side.
+                hostUserDataDir: this.app.getUserDataDir(),
+            }, {
+                onStart: worker => { session.worker = worker; },
+                cancelled: () => session.cancelled,
             });
+            session.worker = null;
             this.emit(session, {
                 level: "info",
                 source: "Build",
@@ -440,7 +566,7 @@ export class GameBuildManager {
         // must not compile the game twice.
         let webArtifact: GameRuntimeArtifactCompileResult | null = null;
         if (webTarget || mobileTargets.length > 0) {
-            webArtifact = await compileGameRuntimeArtifact({
+            webArtifact = await compileGameRuntimeArtifactInWorker(this.app, {
                 projectPath,
                 entry,
                 runtimeDistDir,
@@ -449,7 +575,11 @@ export class GameBuildManager {
                 runtimePlugins: pluginSelection.selected,
                 mode: "production",
                 shell: "web",
+            }, {
+                onStart: worker => { session.worker = worker; },
+                cancelled: () => session.cancelled,
             });
+            session.worker = null;
             this.emit(session, {
                 level: "info",
                 source: "Build",
@@ -518,6 +648,9 @@ export class GameBuildManager {
                     identity,
                     platforms: mobileTargets.map(target => target.platform),
                     site: webArtifact,
+                    // When set, the repack protects every payload file with this
+                    // key and writes it into shell-config for the shell's decoder.
+                    contentKey: encryptionKey,
                 }),
             } : {}),
         };
@@ -557,8 +690,10 @@ export class GameBuildManager {
 
     /**
      * Resolve the configured app icon for a target platform into a worker
-     * `iconPath`. Missing or too-small icons are a console warning, not a
-     * failure: electron-builder then ships the default Electron icon.
+     * `iconPath`. An absent or corrupt icon falls back to NarraLeaf's mark - an
+     * icon that is merely smaller than the packager's floor still ships,
+     * upscaled, because a blurry version of the author's icon beats a packaged
+     * game wearing somebody else's logo.
      */
     private async resolveTargetIcon(
         session: BuildSession,
@@ -568,16 +703,26 @@ export class GameBuildManager {
     ): Promise<{ iconPath?: string }> {
         const icon = await checkIcon(projectPath, projectConfig, platform);
         if (icon.status === "ok") {
+            if (icon.lowResolution) {
+                this.emit(session, {
+                    level: "warning",
+                    source: "Build",
+                    message: `the ${platform} icon is smaller than ${MIN_ICON_SIZE}×${MIN_ICON_SIZE}; `
+                        + "it ships upscaled",
+                });
+            }
             return { iconPath: icon.iconPath };
         }
+        const fallback = this.app.getDefaultGameIconPath();
         this.emit(session, {
             level: "warning",
             source: "Build",
-            message: icon.status === "missing"
-                ? `no usable ${platform} app icon configured; using the default Electron icon`
-                : `the ${platform} icon is invalid or smaller than ${MIN_ICON_SIZE}×${MIN_ICON_SIZE}; using the default Electron icon`,
+            message: (icon.status === "missing"
+                ? `no ${platform} app icon configured; `
+                : `the ${platform} icon could not be read; `)
+                + (fallback ? "using the NarraLeaf icon" : "using the default Electron icon"),
         });
-        return {};
+        return fallback ? { iconPath: fallback } : {};
     }
 
     /**
@@ -609,7 +754,7 @@ export class GameBuildManager {
         // runtime all move the number), so a payload under the bar says nothing
         // and reports nothing - the worker still enforces the real limit on the
         // real bytes.
-        const assetBytes = await directorySize(path.join(projectPath, "assets"));
+        const assetBytes = (await Fs.directorySize(path.join(projectPath, "assets"))).totalBytes;
         if (payloadExceedsLimit(assetBytes)) {
             findings.push({
                 code: "mobile-payload-too-large",
@@ -645,6 +790,8 @@ export class GameBuildManager {
             identity: { appId: string; productName: string; artifactBaseName: string; version: string };
             platforms: GameBuildMobilePlatform[];
             site: GameRuntimeArtifactCompileResult;
+            /** Opaque protection key, or undefined for a plain (unprotected) build. */
+            contentKey?: string;
         },
     ): Promise<GameBuildWorkerMobileJob> {
         const template = await loadMobileShellTemplateForApp(this.app);
@@ -661,16 +808,24 @@ export class GameBuildManager {
             // Same pre-boot background the entry document paints, so the native
             // window and the document agree on the first frame.
             backgroundColor: resolveGameRuntimeInitialBackgroundColor(site.pack),
+            // Present only when the payload is protected; the shell reads it to
+            // decode, and it stays plain in shell-config (the bootstrap file).
+            ...(input.contentKey ? { contentKey: input.contentKey } : {}),
         };
+        // The mobile shells serve the compiled web site, so its icon files are
+        // already staged; the entry document just has to reference the ones
+        // that exist.
         const hasFavicon = await fileExists(path.join(site.appDir, WEB_FAVICON_FILENAME));
+        const hasAppleTouchIcon = await fileExists(path.join(site.appDir, WEB_APPLE_TOUCH_FILENAME));
 
         const job: GameBuildWorkerMobileJob = {
             sourceDir: site.appDir,
+            ...(input.contentKey ? { contentKey: input.contentKey } : {}),
             templateManifest: template.manifest,
             productName: identity.productName,
             appDirBaseName: identity.artifactBaseName,
             orientation,
-            indexHtmlOverride: buildWebIndexHtml(site.pack, { hasFavicon, variant: "mobile" }),
+            indexHtmlOverride: buildWebIndexHtml(site.pack, { hasFavicon, hasAppleTouchIcon, variant: "mobile" }),
             shellConfigJson: JSON.stringify(shellConfig),
         };
 
@@ -742,9 +897,10 @@ export class GameBuildManager {
 
     /**
      * Scale the configured app icon into this template's icon slots. A missing
-     * or unusable icon is a warning, not a failure: the repack then leaves the
+     * or corrupt icon is a warning, not a failure: the repack then leaves the
      * shell's placeholder icons in place, mirroring how a desktop build falls
-     * back to the default Electron icon.
+     * back to the default Electron icon. A merely small one still ships, for
+     * the reason given on resolveTargetIcon.
      */
     private async resolveMobileIcons(
         session: BuildSession,
@@ -757,23 +913,32 @@ export class GameBuildManager {
             entryPrefix?: string;
         },
     ): Promise<{ iconPngBySlot?: Record<string, string> }> {
+        // iOS must ship an icon with no alpha channel at all, so its fallback is
+        // the pre-flattened NarraLeaf mark and its scaled slots get the channel
+        // stripped after nativeImage re-adds it.
+        const opaque = input.platform === "ios";
         const icon = await checkIcon(input.projectPath, input.projectConfig, input.platform);
-        if (icon.status !== "ok") {
+        let sourceIconPath = icon.status === "ok" ? icon.iconPath : null;
+        if (!sourceIconPath) {
+            sourceIconPath = this.app.getDefaultGameIconPath(opaque);
             this.emit(session, {
                 level: "warning",
                 source: "Build",
-                message: icon.status === "missing"
-                    ? `no usable ${input.platform} app icon configured; using the shell's placeholder icon`
-                    : `the ${input.platform} icon is invalid or smaller than ${MIN_ICON_SIZE}×${MIN_ICON_SIZE}; `
-                        + "using the shell's placeholder icon",
+                message: (icon.status === "missing"
+                    ? `no ${input.platform} app icon configured; `
+                    : `the ${input.platform} icon could not be read; `)
+                    + (sourceIconPath ? "using the NarraLeaf icon" : "using the shell's placeholder icon"),
             });
-            return {};
+            if (!sourceIconPath) {
+                return {};
+            }
         }
         const slots = readIconSlotSizes(await fs.readFile(input.templatePath), input.slots, input.entryPrefix);
         const iconPngBySlot = await writeScaledIcons(
-            icon.iconPath,
+            sourceIconPath,
             slots,
             path.join(input.projectPath, ".nlstudio", "build", "mobile-icons", input.platform),
+            { opaque },
         );
         return { iconPngBySlot };
     }
@@ -962,26 +1127,6 @@ export class GameBuildManager {
     }
 }
 
-/** Total bytes of a directory tree; a missing directory is simply empty. */
-async function directorySize(dir: string): Promise<number> {
-    let total = 0;
-    let entries: Dirent[];
-    try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-        return 0;
-    }
-    for (const entry of entries) {
-        const entryPath = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-            total += await directorySize(entryPath);
-        } else if (entry.isFile()) {
-            total += await fs.stat(entryPath).then(stat => stat.size).catch(() => 0);
-        }
-    }
-    return total;
-}
-
 async function fileExists(filePath: string): Promise<boolean> {
     try {
         await fs.access(filePath);
@@ -1034,9 +1179,16 @@ function normalizeTargets(targets: GameBuildTarget[] | undefined): GameBuildTarg
  * readFile/stat/ranged createReadStream, which Electron serves from inside
  * app.asar transparently - so they ship in the archive instead of as a loose
  * per-file tree on disk.
+ *
+ * Plugin sidecars are unconditional: an executable image and the shared
+ * libraries beside it are opened by the OS loader, which knows nothing of asar,
+ * so a sidecar packed into the archive could never be spawned. The pattern is
+ * listed even for projects with no sidecar - electron-builder ignores a glob
+ * that matches nothing, and a conditional here would be one more thing to keep
+ * in step with the compiler.
  */
 function buildAsarUnpackPatterns(sealed: boolean): string[] {
-    const patterns = ["native.js", "icons/**"];
+    const patterns = ["native.js", "icons/**", "sidecars/**"];
     if (sealed) {
         patterns.push(RUNTIME_BUNDLE_FILENAME, RUNTIME_SUPPORT_FILENAME);
     }

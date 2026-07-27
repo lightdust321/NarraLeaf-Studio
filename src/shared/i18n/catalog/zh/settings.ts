@@ -31,6 +31,10 @@ export const settings = {
             label: "同步",
             description: "本地备份频率与同步辅助项",
         },
+        plugins: {
+            label: "插件",
+            description: "插件商店与注册表",
+        },
         advanced: {
             label: "高级",
             description: "遥测、开发者辅助与实验性开关",
@@ -77,13 +81,41 @@ export const settings = {
             label: "故事编辑器字体",
             description: "场景编辑器中故事文本所用的字体",
         },
+        editorSurfaceOpacity: {
+            label: "编辑面不透明度",
+            description: "故事正文、检查器字段与 Dev Mode 调试面板背后阅读面的不透明度",
+        },
         maxActiveEditors: {
             label: "最大活动编辑器数",
             description: "同时保持加载的编辑器标签数，切换标签时保留其滚动位置与焦点（{min}–{max}），超出的标签会在重新打开时重新加载",
         },
+        blueprintDragConnectExecOutput: {
+            label: "从执行输出引脚拖拽创建节点",
+            description: "从执行（next）输出引脚拖到空白画布并松手时，弹出兼容节点菜单，并自动连接新建的节点",
+        },
+        blueprintDragConnectDataOutput: {
+            label: "从数据输出引脚拖拽创建节点",
+            description: "从数据输出引脚拖到空白画布并松手时，弹出能接收该数据类型的节点菜单，并自动连接新建的节点",
+        },
+        blueprintDragConnectInput: {
+            label: "从输入引脚拖拽创建节点",
+            description: "从输入引脚拖到空白画布并松手时，弹出兼容节点菜单，并将新建节点的输出连到该输入",
+        },
+        slashAtAlias: {
+            label: "用“@”打开动作创建",
+            description: "以防中文输入法的「/」与「、」冲突",
+        },
         electronMirror: {
             label: "Electron 下载镜像",
             description: "为其他平台构建游戏时下载 Electron 所用的镜像地址，留空则使用官方源",
+        },
+        pluginRegistryUrl: {
+            label: "注册表地址",
+            description: "插件商店的注册表索引地址，留空则使用 NarraLeaf 官方注册表",
+        },
+        uiTemplateRegistryUrl: {
+            label: "界面模板注册表地址",
+            description: "界面模板商店的注册表索引地址，留空则使用 NarraLeaf 官方注册表",
         },
         confirmBeforeClose: {
             label: "关闭工作区时弹出提示",

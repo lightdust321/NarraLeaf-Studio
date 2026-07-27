@@ -6,7 +6,7 @@ import type { BlueprintPersistenceProjectRef } from "@shared/types/ipcEvents";
 import { GlobalStateKeys, GlobalStateValue } from "@shared/types/state/globalState";
 import type { MissingRecentProject } from "@shared/types/state/appStateTypes";
 import { WindowAppType, WindowControlAbility, WindowProps, WindowCloseResults, WorkspaceViewRequest } from "@shared/types/window";
-import type { DevModeBlueprintDebugEventPayload, DevModeEntry, DevModeStatus, DevModeBundle, DevModeConsoleLogPayload } from "@shared/types/devMode";
+import type { DevModeBlueprintDebugEventPayload, DevModeEntry, DevModeStatus, DevModeBundle, DevModeConsoleLogPayload, DevModeStoryRowHighlight, DevModeStoryRowPayload } from "@shared/types/devMode";
 import type { GameRuntimeLaunchEntry, PreviewStatus } from "@shared/types/gameRuntime";
 import type { BuildPreflightFinding, GameBuildRequest, GameBuildStateSnapshot } from "@shared/types/gameBuild";
 import type { BlueprintDebugEvent } from "@shared/types/blueprint/debug";
@@ -145,6 +145,7 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
         stat: (path: string) => ipcClient.invoke(IPCEventType.fsStat, { path }),
         list: (path: string) => ipcClient.invoke(IPCEventType.fsList, { path }),
         details: (path: string) => ipcClient.invoke(IPCEventType.fsDetails, { path }),
+        directorySize: (path: string) => ipcClient.invoke(IPCEventType.fsDirectorySize, { path }),
         requestRead: (path: string, encoding: BufferEncoding) => ipcClient.invoke(IPCEventType.fsRequestRead, { path, encoding, raw: false }),
         requestReadRaw: (path: string) => ipcClient.invoke(IPCEventType.fsRequestRead, { path, raw: true }),
         requestWrite: (path: string, encoding: BufferEncoding) => ipcClient.invoke(IPCEventType.fsRequestWrite, { path, encoding, raw: false }),
@@ -174,6 +175,8 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
     
     // Workspace
     selectFolder: () => ipcClient.invoke(IPCEventType.workspaceSelectFolder, {}),
+    openPsd: () => ipcClient.invoke(IPCEventType.psdOpen, {}),
+    bakePsd: (request) => ipcClient.invoke(IPCEventType.psdBake, { request }),
     workspace: {
         getDefaultProjectDirectory: () => ipcClient.invoke(IPCEventType.projectWizardGetDefaultDirectory, {}),
         launch: (props: WindowProps[WindowAppType.Workspace], closeCurrentWindow?: boolean) =>
@@ -189,6 +192,8 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
             ipcClient.invoke(IPCEventType.workspaceExportConsoleLogs, { defaultFileName, content }),
         onConfirmClose: (handler: () => Promise<RequestStatus<{ confirmed: boolean }>>) =>
             ipcClient.onRequest(IPCEventType.workspaceConfirmClose, handler),
+        onFlushPendingSaves: (handler: () => Promise<RequestStatus<{ flushed: boolean }>>) =>
+            ipcClient.onRequest(IPCEventType.workspaceFlushPendingSaves, handler),
         onResolveAssetUrl: (handler: (payload: { assetId: string; assetType?: string }) => Promise<RequestStatus<{ url: string }>>) =>
             ipcClient.onRequest(IPCEventType.workspaceResolveAssetUrl, handler),
         onResolveImageAssetUrl: (handler: (payload: { assetId: string }) => Promise<RequestStatus<{ url: string }>>) =>
@@ -262,6 +267,10 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
             ipcClient.onMessage(IPCEventType.workspaceBlueprintDebugEvent, handler),
         forwardBlueprintDebugEvent: (payload: DevModeBlueprintDebugEventPayload) =>
             ipcClient.send(IPCEventType.devModeForwardBlueprintDebugEvent, payload),
+        forwardStoryRow: (payload: DevModeStoryRowPayload) =>
+            ipcClient.send(IPCEventType.devModeForwardStoryRow, payload),
+        onStoryRowHighlight: (handler: (payload: DevModeStoryRowHighlight) => void) =>
+            ipcClient.onMessage(IPCEventType.workspaceStoryRowHighlight, handler),
         resolveAssetUrl: (assetId: string, assetType?: string) =>
             ipcClient.invoke(IPCEventType.devModeResolveAssetUrl, { assetId, assetType }) as Promise<RequestStatus<{ url: string }>>,
         resolveImageAssetUrl: (assetId: string) =>
@@ -379,6 +388,17 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
             ipcClient.invoke(IPCEventType.pluginLocaleList, {}),
         onLocalesChanged: (handler: (change: { version: number }) => void) =>
             ipcClient.onMessage(IPCEventType.pluginLocalesChanged, handler),
+        registryFetch: () =>
+            ipcClient.invoke(IPCEventType.pluginRegistryFetch, {}),
+        installFromRegistry: (pluginId: string) =>
+            ipcClient.invoke(IPCEventType.pluginInstallFromRegistry, { pluginId }),
+    },
+
+    uiTemplates: {
+        registryFetch: () =>
+            ipcClient.invoke(IPCEventType.uiTemplateRegistryFetch, {}),
+        fetchBundle: (templateId: string) =>
+            ipcClient.invoke(IPCEventType.uiTemplateFetchBundle, { templateId }),
     },
 
     privileged: privilegedBootstrapBridge,

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { StoryBlock } from "@shared/types/story";
 import { parseCommandLine } from "../../storyCommandParser";
 import { resolveCommandLine, type StoryCommandContext } from "../../storyCommandResolution";
-import { getCommandSpec } from "../registry";
+import { getCommandSpec, listCommandSpecs } from "../registry";
 import { declarationFromArgs } from "./variables";
 
 /**
@@ -18,14 +18,15 @@ const CONTEXT: StoryCommandContext = {
     characters: [{ id: "c1", name: "Alice" }],
     tempSpeakers: ["Zoe"],
     scenes: [{ id: "s1", name: "Chapter 2" }],
+    labels: ["intro", "after refusal"],
     variables: [
         { name: "gold", ref: { scope: "scene", variableId: "var_gold" }, valueType: "number", defaultValue: 10 },
         { name: "met", ref: { scope: "saved", variableId: "var_met" }, valueType: "boolean" },
         // A blueprint-style name with spaces: only addressable on the command line through `'…'`.
         { name: "boss hp", ref: { scope: "saved", variableId: "var_boss" }, valueType: "number", defaultValue: 3 },
     ],
-    formsByCharacterId: { c1: ["smile", "angry"] },
-    stageObjects: { image: ["hero"], text: ["title"], layer: ["overlay"], video: ["clip"], audio: ["music"] },
+    appearanceByCharacterId: { c1: [{ id: "t1", name: "smile" }, { id: "t2", name: "angry" }] },
+    stageObjects: { image: ["hero"], text: ["title"], layer: ["overlay"], video: ["clip"], audio: ["music"], vfx: ["petals"] },
 };
 
 let nextId = 0;
@@ -92,7 +93,7 @@ describe("generic verbs (bible B3)", () => {
                 action: "character",
                 operation: "enter",
                 characterId: "c1",
-                formName: "smile",
+                pose: "t1",
                 transform: { preset: "left", durationMs: 300 },
                 transition: { kind: "fadeIn" },
             },
@@ -149,6 +150,20 @@ describe("dialogue", () => {
             payload: { characterId: undefined, speakerName: "Zoe" },
         });
     });
+
+    it("/rename writes the new speaker label and nothing else", () => {
+        // Greedy, because the reveal a rename exists for is often a phrase ("the man in grey"), and
+        // no portrait state comes along: a rename row carries no transform and no transition.
+        expect(build("/rename Alice the man in grey")).toMatchObject({
+            kind: "action",
+            payload: { action: "character", operation: "setName", characterId: "c1", displayName: "the man in grey" },
+        });
+        expect(build("/rename Alice ？？？")).toMatchObject({ payload: { displayName: "？？？" } });
+        expect(build("/setname Alice X")).toMatchObject({ payload: { operation: "setName", displayName: "X" } });
+        // Both halves are core (B9): a rename with no name to show would commit nothing meaningful.
+        expect(getCommandSpec("rename")?.params.character.core).toBe(true);
+        expect(getCommandSpec("rename")?.params.name.core).toBe(true);
+    });
 });
 
 describe("media objects", () => {
@@ -202,6 +217,26 @@ describe("sound (bible B4: target defaults to bgm)", () => {
         expect(build("/mute")).toMatchObject({ payload: { operation: "muteSound", muted: true, objectName: "bgm" } });
         expect(build("/unmute")).toMatchObject({ payload: { operation: "muteSound", muted: false, objectName: "bgm" } });
         expect(build("/rate 1.5")).toMatchObject({ payload: { operation: "setRate", rate: 1.5, objectName: "bgm" } });
+    });
+
+    it("/stop /pause /resume dispatch on what the target turned out to be", () => {
+        // The B4 default and the B3 dispatch have to coexist: nothing after the token still means the
+        // music channel, and only a NAMED target that resolves to a video reaches the video payload.
+        expect(build("/pause")).toMatchObject({ payload: { action: "audio", operation: "pauseSound", objectName: "bgm" } });
+        expect(build("/pause music")).toMatchObject({ payload: { action: "audio", operation: "pauseSound", objectName: "music" } });
+        expect(build("/pause clip")).toMatchObject({ payload: { action: "video", operation: "pause", objectName: "clip" } });
+        expect(build("/resume clip")).toMatchObject({ payload: { action: "video", operation: "resume", objectName: "clip" } });
+        expect(build("/stop clip")).toMatchObject({ payload: { action: "video", operation: "stop", objectName: "clip" } });
+    });
+
+    it("/seek names its clip and stores seconds as milliseconds", () => {
+        expect(build("/seek clip 3")).toMatchObject({
+            kind: "action",
+            payload: { action: "video", operation: "seek", objectName: "clip", timeMs: 3000 },
+        });
+        // Not omissible, unlike the sound family: an implied BGM has no seek to perform.
+        expect(getCommandSpec("seek")?.params.target.core).toBe(true);
+        expect(getCommandSpec("seek")?.params.target.skippable).toBeUndefined();
     });
 });
 
@@ -266,6 +301,31 @@ describe("variables", () => {
         expect(issuesOf("/local gold")).toEqual(["duplicateVariable"]);
     });
 
+    it("the renamed declarations keep their old tokens working, and rename nothing in a document", () => {
+        // §3.6 renamed the tokens, not the payloads: a document stores blocks, never a command id, so
+        // an existing scene cannot notice. Proven rather than reasoned - build the same declaration
+        // through the new token and the old one and compare everything but the freshly minted ids.
+        const declaration = (source: string) => {
+            const block = build(source);
+            if (block.kind !== "declaration") {
+                throw new Error(`expected a declaration from ${source}`);
+            }
+            return { ...block.payload, storageKey: "<id>" };
+        };
+        expect(declaration("/save gold 10 type=number")).toEqual(declaration("/var gold 10 type=number"));
+        expect(declaration("/global nickname type=string")).toEqual(declaration("/persis nickname type=string"));
+        expect(declaration("/save gold 10 type=number").scope).toBe("saved");
+        expect(declaration("/global nickname type=string").scope).toBe("persistent");
+        // No payload carries the token that produced it - the structural reason the rename is free.
+        for (const source of ["/save gold", "/var gold", "/global nickname", "/persis nickname"]) {
+            expect(Object.keys(build(source).payload).sort())
+                .toEqual(["defaultValue", "description", "name", "scope", "storageKey", "valueType"]);
+        }
+        // `/swap` lost its two type-shaped aliases (§3.6) without losing a spelling of itself.
+        expect(getCommandSpec("swap")?.aliases).toEqual(["src"]);
+        expect(build("/src hero night")).toMatchObject({ payload: { operation: "setSource", assetId: "i2" } });
+    });
+
     it("a declaration builds a ROW whose id is the variable and whose key is its own id (v6)", () => {
         const block = build("/local hp 100");
         expect(block.kind).toBe("declaration");
@@ -290,11 +350,87 @@ describe("logic and effects", () => {
         expect(issuesOf("/if gold + 1")).toEqual(["expressionNotBoolean"]);
     });
 
+    it("/label marks a place and /goto only accepts one that exists", () => {
+        expect(build("/label after refusal")).toMatchObject({
+            kind: "control",
+            payload: { control: "label", name: "after refusal" },
+        });
+        expect(build("/goto intro")).toMatchObject({ kind: "control", payload: { control: "goto", targetLabel: "intro" } });
+        // Case-insensitive to type, but stored as declared - the compiler matches the same way.
+        expect(build("/goto INTRO")).toMatchObject({ payload: { targetLabel: "intro" } });
+        // The whole point of the label slot: a name that is not a label in this scene cannot commit,
+        // so the author never gets a document whose engine build fails.
+        expect(issuesOf("/goto nowhere")).toEqual(["unknownLabel"]);
+    });
+
     it("/blink and /vignette read their knobs in seconds", () => {
         expect(build("/blink d=0.2 hold=0.1 color=#ffffff")).toMatchObject({
             payload: { action: "screenEffect", effect: "blink", durationMs: 200, holdMs: 100, color: "#ffffff" },
         });
         expect(build("/vignette opacity=0.5")).toMatchObject({ payload: { effect: "vignette", opacity: 0.5 } });
+    });
+
+    it("/camera reads its operation as the first positional and the knob as the second", () => {
+        expect(build("/camera zoom 1.5 d=0.8")).toMatchObject({
+            kind: "action",
+            payload: { action: "camera", operation: "zoom", zoom: 1.5, durationMs: 800 },
+        });
+        expect(build("/camera pan left d=0.6")).toMatchObject({
+            payload: { action: "camera", operation: "pan", position: { xalign: 0.25, yalign: 0.5 }, durationMs: 600 },
+        });
+        expect(build("/camera darken 0.6")).toMatchObject({ payload: { operation: "darken", darkness: 0.6 } });
+        expect(build("/camera rotate -15")).toMatchObject({ payload: { operation: "rotate", rotation: -15 } });
+        expect(build("/camera reset d=0.6")).toMatchObject({ payload: { operation: "reset", durationMs: 600 } });
+        // `/cam` is the same command, and an alias resolves to the canonical operation (bible B6).
+        expect(build("/cam dim 0.4")).toMatchObject({ payload: { action: "camera", operation: "darken", darkness: 0.4 } });
+    });
+
+    it("/camera leaves a knob it was not given at its neutral value", () => {
+        // A knob named without a value still has to build a coherent block - `zoom 1` IS "no zoom",
+        // so the row says what it will do rather than carrying an undefined the compiler guesses at.
+        expect(build("/camera zoom")).toMatchObject({ payload: { operation: "zoom", zoom: 1 } });
+        expect(build("/camera pan")).toMatchObject({ payload: { operation: "pan", position: { xalign: 0.5 } } });
+        // The operation is the required core (B9): a bare `/camera` has nothing to commit.
+        expect(getCommandSpec("camera")?.params.op.core).toBe(true);
+    });
+
+    it("/vfx places a looping overlay and names it off the clip", () => {
+        expect(build("/vfx intro")).toMatchObject({
+            kind: "action",
+            payload: { action: "vfx", operation: "create", objectName: "intro", assetId: "v1", loop: true },
+        });
+        expect(build("/vfx intro name=rain opacity=0.6 d=1.2")).toMatchObject({
+            payload: { objectName: "rain", opacity: 0.6, durationMs: 1200 },
+        });
+        // Blend mode decides whether the material reads at all, so the create row opens the inspector.
+        expect(getCommandSpec("vfx")?.inspectorAfterCommit).toBe(true);
+    });
+
+    it("the generic verbs reach a vfx with its own payload", () => {
+        // Four capabilities, one new token: everything after placing the overlay is an existing verb.
+        expect(build("/show petals d=0.8")).toMatchObject({
+            payload: { action: "vfx", operation: "show", objectName: "petals", durationMs: 800 },
+        });
+        expect(build("/hide petals")).toMatchObject({ payload: { action: "vfx", operation: "hide", objectName: "petals" } });
+        expect(build("/pause petals")).toMatchObject({ payload: { action: "vfx", operation: "pause" } });
+        expect(build("/resume petals")).toMatchObject({ payload: { action: "vfx", operation: "resume" } });
+        expect(build("/rate petals 0.5")).toMatchObject({ payload: { action: "vfx", operation: "setRate", rate: 0.5 } });
+        // A verb the element does not have does not list it: a Vfx has no stop, so `/stop petals` is
+        // not a vfx line - and with nothing on stage answering, it falls to the audio fallback kind.
+        expect(build("/stop petals")).toMatchObject({ payload: { action: "audio", operation: "stopSound", objectName: "petals" } });
+    });
+
+    it("keeps a vfx out of every displayable slot - it is not a Displayable", () => {
+        // §7.2's hard rule. Enforced twice over: `accepts` never lists vfx, so the line cannot even
+        // resolve, and `StoryDisplayableTargetKind` excludes it, so no payload could hold it either.
+        for (const id of ["transform", "fx"]) {
+            const target = getCommandSpec(id)?.params.target.type;
+            const accepts = (Array.isArray(target) ? target : [target]).flatMap(type =>
+                type && type.kind === "target" ? [...type.accepts] : []);
+            expect(accepts).not.toContain("vfx");
+        }
+        expect(issuesOf("/transform petals")).toEqual(["unknownTarget"]);
+        expect(issuesOf("/fx petals")).toEqual(["unknownTarget"]);
     });
 
     it("/fx and /transform bind their displayable target and defer the rest to the inspector", () => {
@@ -303,5 +439,39 @@ describe("logic and effects", () => {
         expect(build("/transform Alice d=0.4")).toMatchObject({
             payload: { action: "displayable", operation: "transform", target: { kind: "character", name: "Alice" }, durationMs: 400 },
         });
+    });
+});
+
+/**
+ * The manual prints these lines as "here is how you write it". A documented line that no longer
+ * parses is worse than no documentation, and grammar drifts — a param turning core, an enum losing a
+ * word — would otherwise leave the examples wrong with nothing to notice it. Running them through the
+ * same parse → resolve → build the editor uses makes that impossible: an example either works or the
+ * suite is red.
+ */
+describe("manual examples", () => {
+    const specs = listCommandSpecs();
+
+    it("gives every command at least one worked line", () => {
+        const missing = specs.filter(spec => !spec.examples || spec.examples.length === 0).map(spec => spec.token);
+        expect(missing).toEqual([]);
+    });
+
+    it("names the command it documents", () => {
+        for (const spec of specs) {
+            for (const example of spec.examples ?? []) {
+                const tokens = [spec.token, ...(spec.aliases ?? [])];
+                expect(tokens.some(token => example === `/${token}` || example.startsWith(`/${token} `)), example).toBe(true);
+            }
+        }
+    });
+
+    it("parses, resolves and builds every one of them", () => {
+        for (const spec of specs) {
+            for (const example of spec.examples ?? []) {
+                // `build` asserts zero parse and zero resolution issues on the way through.
+                expect(build(example), example).toBeTruthy();
+            }
+        }
     });
 });

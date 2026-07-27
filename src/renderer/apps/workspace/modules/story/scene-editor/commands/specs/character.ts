@@ -2,8 +2,10 @@ import type { StoryBlock } from "@shared/types/story";
 import { createBlockForCommand, type ActionCommandId } from "../../storyActionCommands";
 import type { StoryCommandResolutionIssue, StoryCommandTargetValue, StoryCommandValue } from "../../storyCommandValues";
 import {
+    asDurationMs,
     asEnum,
     asTarget,
+    asText,
     defineStoryCommand,
     placementParam,
     secondsParam,
@@ -13,7 +15,7 @@ import {
     type StoryCommandParamsShape,
     type StoryCommandValidateContext,
 } from "../spec";
-import { withPlacementTransform, withRevealTransform, withTransitionRef } from "../payloadHelpers";
+import { vfxOperationBlock, withPlacementTransform, withRevealTransform, withTransitionRef } from "../payloadHelpers";
 import { mergedTransitionOptions, supportedTransitionWords, transformPresetFor, transitionKindFor } from "../transitions";
 
 /**
@@ -24,7 +26,7 @@ import { mergedTransitionOptions, supportedTransitionWords, transformPresetFor, 
  * an "object type × verb" matrix of tokens.
  */
 
-const SHOW_HIDE_ACCEPTS = ["character", "image", "text", "video", "layer"] as const;
+const SHOW_HIDE_ACCEPTS = ["character", "image", "text", "video", "layer", "vfx"] as const;
 
 /**
  * Reject a transition word the resolved target's context cannot express - `/show Alice t=zoom` parses
@@ -51,10 +53,28 @@ function validateTransitionForTarget(
         return [];
     }
     const context = direction === "show" ? "reveal" : "conceal";
-    if (target.objectKind !== "video" && transformPresetFor(context, word) === undefined) {
+    // Video and vfx are not Displayables, so the reveal/conceal preset table does not describe them
+    // at all - there is no legal word to name, and reporting against a table they do not use would be
+    // reporting the wrong thing.
+    if (target.objectKind !== "video" && target.objectKind !== "vfx" && transformPresetFor(context, word) === undefined) {
         return [{ code: "unsupportedOption", span, value: word, allowed: supportedTransitionWords(context) }];
     }
     return [];
+}
+
+/**
+ * Store a resolved appearance ref on a character payload.
+ *
+ * `axisId` is what distinguishes the two kinds: a layered character's ref is a tag on some axis and
+ * lands in `tags` (merged, never replacing — an expression row names only the axes it changes), a
+ * preset character's is a pose id and lands in `pose`.
+ */
+function applyAppearanceRef(payload: Record<string, unknown>, refId: string, axisId: string | undefined): void {
+    if (axisId) {
+        payload.tags = { ...(payload.tags as Record<string, string> | undefined), [axisId]: refId };
+    } else {
+        payload.pose = refId;
+    }
 }
 
 /** A form filled against a non-character target names nothing - say so on the form's own span. */
@@ -67,12 +87,19 @@ function validateFormTarget(
     if (!span || args.form === undefined || target === undefined || target.type === "character") {
         return [];
     }
-    return [{ code: "unknownForm", span, value: args.form.kind === "characterForm" ? args.form.formName : "", characterName: target.name }];
+    return [{ code: "unknownForm", span, value: args.form.kind === "characterForm" ? args.form.label : "", characterName: target.name }];
 }
 
-/** The show/hide block for a stage-object target. Layers ride the displayable payload - they have no show/hide command family of their own. */
-function stageObjectBlockId(target: Extract<StoryCommandTargetValue, { type: "stageObject" }>, direction: "show" | "hide"): ActionCommandId {
-    switch (target.objectKind) {
+/**
+ * The show/hide block for a stage-object target. Layers ride the displayable payload - they have no
+ * show/hide command family of their own. `vfx` never reaches here: it has its own payload and is
+ * dispatched before this, which is why its kind is excluded rather than given a dead arm.
+ */
+function stageObjectBlockId(
+    objectKind: Exclude<Extract<StoryCommandTargetValue, { type: "stageObject" }>["objectKind"], "vfx">,
+    direction: "show" | "hide",
+): ActionCommandId {
+    switch (objectKind) {
         case "image":
             return direction === "show" ? "imageShow" : "imageHide";
         case "text":
@@ -108,8 +135,8 @@ function buildShowHide<P extends StoryCommandParamsShape>(
         if (target) {
             payload.characterId = target.characterId;
         }
-        if (args.form?.kind === "characterForm") {
-            payload.formName = args.form.formName;
+        if (args.form?.kind === "characterForm" && args.form.refId) {
+            applyAppearanceRef(payload, args.form.refId, args.form.axisId);
         }
         const transform = direction === "show"
             ? withPlacementTransform(payload.transform, args.at, args.d)
@@ -118,7 +145,14 @@ function buildShowHide<P extends StoryCommandParamsShape>(
         return { ...block, payload: { ...payload, ...(transform ? { transform } : {}), ...(transition ? { transition } : {}) } };
     }
 
-    const block = createBlockForCommand(stageObjectBlockId(target, direction), ctx.generateId);
+    // An ambience overlay fades rather than shows: its own payload, and `d=` is the fade the action
+    // waits out (NLR `Vfx.show({duration})`), not a transform preset it has no pipeline for.
+    if (target.objectKind === "vfx") {
+        const durationMs = asDurationMs(args.d);
+        return vfxOperationBlock(direction, target.name, ctx.generateId, durationMs === undefined ? undefined : { durationMs });
+    }
+
+    const block = createBlockForCommand(stageObjectBlockId(target.objectKind, direction), ctx.generateId);
     if (block.kind !== "action") {
         return block;
     }
@@ -144,6 +178,9 @@ export const show = defineStoryCommand({
     token: "show",
     aliases: ["enter"],
     category: "character",
+    examples: ["/show Alice", "/show Alice smile at=left", "/show hero t=fade d=0.3"],
+    // Inline quick-edit (WI-2): the enter transition duration (the transition kind stays inspector-only).
+    quickParams: ["d"],
     params: {
         target: targetParam(SHOW_HIDE_ACCEPTS, { core: true }),
         form: { hint: "form", type: { kind: "characterForm", dependsOn: "target" }, positional: true },
@@ -163,6 +200,9 @@ export const hide = defineStoryCommand({
     token: "hide",
     aliases: ["exit"],
     category: "character",
+    examples: ["/hide Alice", "/hide hero t=fade d=0.3"],
+    // Inline quick-edit (WI-2): the exit transition duration (the transition kind stays inspector-only).
+    quickParams: ["d"],
     params: {
         target: targetParam(SHOW_HIDE_ACCEPTS, { core: true }),
         t: { aliases: ["transition"], hint: "transition", type: { kind: "enum", options: mergedTransitionOptions("character", "conceal") } },
@@ -176,6 +216,7 @@ export const move = defineStoryCommand({
     id: "move",
     token: "move",
     category: "character",
+    examples: ["/move Alice at=center", "/move Alice at=left d=0.4"],
     params: {
         character: { hint: "character", type: { kind: "character" }, positional: true, core: true },
         at: { ...placementParam(), core: true },
@@ -200,6 +241,7 @@ export const face = defineStoryCommand({
     token: "face",
     aliases: ["expr", "expression"],
     category: "character",
+    examples: ["/face Alice smile"],
     params: {
         character: { hint: "character", type: { kind: "character" }, positional: true, core: true },
         form: { hint: "form", type: { kind: "characterForm", dependsOn: "character" }, positional: true, core: true },
@@ -213,10 +255,47 @@ export const face = defineStoryCommand({
         if (args.character?.kind === "character") {
             payload.characterId = args.character.characterId;
         }
-        if (args.form?.kind === "characterForm") {
-            payload.formName = args.form.formName;
+        if (args.form?.kind === "characterForm" && args.form.refId) {
+            applyAppearanceRef(payload, args.form.refId, args.form.axisId);
         }
         return { ...block, payload };
+    },
+});
+
+/**
+ * `/rename` - the speaker label, not the portrait.
+ *
+ * It exists for one narrative move: the "？？？" speaker who becomes a name. That is why the new name
+ * is a greedy positional rather than a `name=` modifier - it is the point of the line, and a label may
+ * well contain spaces ("the man in grey").
+ */
+export const rename = defineStoryCommand({
+    id: "rename",
+    token: "rename",
+    aliases: ["setname"],
+    category: "character",
+    examples: ["/rename Alice The Stranger"],
+    params: {
+        character: { hint: "character", type: { kind: "character" }, positional: true, core: true },
+        name: { hint: "displayName", type: { kind: "text" }, positional: true, greedy: true, core: true },
+    },
+    // Built here rather than through `createBlockForCommand`: the block carries no transform, no
+    // transition and no stage name, so there is nothing for the shared constructor to seed. This
+    // follows `/camera` (A2), which did the same for the same reason - `ActionCommandId` is the
+    // retired catalogue's residue and does not need to grow for every new command.
+    build(args, ctx): StoryBlock {
+        return {
+            id: ctx.generateId(),
+            parentId: null,
+            childrenIds: [],
+            kind: "action",
+            payload: {
+                action: "character",
+                operation: "setName",
+                ...(args.character?.kind === "character" ? { characterId: args.character.characterId } : {}),
+                displayName: asText(args.name) ?? "",
+            },
+        };
     },
 });
 
@@ -224,6 +303,7 @@ export const say = defineStoryCommand({
     id: "say",
     token: "say",
     category: "character",
+    examples: ["/say Alice Hello there.", "/say Zoe Who are you?"],
     params: {
         character: { hint: "speaker", type: { kind: "character", allowTemp: true }, positional: true, core: true },
         // Optional on purpose: `/say Alice` commits and drops the caret into the row's text - the
@@ -253,4 +333,4 @@ export const say = defineStoryCommand({
     },
 });
 
-export const CHARACTER_COMMANDS = [show, hide, move, face, say];
+export const CHARACTER_COMMANDS = [show, hide, move, face, rename, say];

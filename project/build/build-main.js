@@ -42,7 +42,43 @@ const { rootDir, isDev } = require('./utils');
         // reads template/resource files relative to itself at runtime. 7zip-bin
         // (already in electron-builder's closure) resolves its bundled 7za.exe
         // relative to its own __dirname, so it must not be inlined either.
-        external: ['electron', 'electron-builder', '7zip-bin'],
+        // @narraleaf/encryption is a native addon: it loads a platform-specific
+        // binary by path, so it must resolve from node_modules, not be bundled
+        // (same reason the artifact compile worker keeps it external).
+        external: ['electron', 'electron-builder', '7zip-bin', '@narraleaf/encryption'],
+        sourcemap: isDev(),
+        minify: !isDev(),
+        target: ['node18'],
+        tsconfig: path.join(rootDir, 'src', 'main', 'tsconfig.json'),
+    });
+
+    console.log('[build-main] Bundling PSD import worker…');
+    await esbuild.build({
+        entryPoints: [path.join(rootDir, 'src', 'main', 'buildWorker', 'psdWorker.ts')],
+        outfile: path.join(outDir, 'psdWorker.js'),
+        platform: 'node',
+        format: 'cjs',
+        bundle: true,
+        // ag-psd is pure JS and bundles fine; electron stays external as everywhere else.
+        external: ['electron'],
+        sourcemap: isDev(),
+        minify: !isDev(),
+        target: ['node18'],
+        tsconfig: path.join(rootDir, 'src', 'main', 'tsconfig.json'),
+    });
+
+    console.log('[build-main] Bundling artifact compile worker…');
+    await esbuild.build({
+        entryPoints: [path.join(rootDir, 'src', 'main', 'buildWorker', 'compileWorker.ts')],
+        outfile: path.join(outDir, 'compileWorker.js'),
+        platform: 'node',
+        format: 'cjs',
+        bundle: true,
+        // Same externals as the main bundle: @narraleaf/encryption is a native
+        // addon whose computed-require sidecars resolve by path at runtime, and
+        // koffi / @lore-vcs/sdk load their own binaries by path — bundling any of
+        // them breaks resolution.
+        external: ['electron', '@narraleaf/encryption', '@lore-vcs/sdk', 'koffi'],
         sourcemap: isDev(),
         minify: !isDev(),
         target: ['node18'],

@@ -24,6 +24,8 @@ export const blueprint = {
         listLabel: "Node types",
         empty: "No nodes found.",
         targetTooltip: "Target: {label} ({type})",
+        fromPin: "Create from pin",
+        connectEmpty: "No nodes can connect to this pin.",
     },
     diagnostics: {
         empty: "No diagnostics.",
@@ -622,6 +624,7 @@ export const blueprint = {
         getSliderNormalizedValue: "Get Slider Normalized Value",
         getSliderRange: "Get Slider Range",
         getSliderValue: "Get Slider Value",
+        getSpeakerAvatar: "Get Speaker Avatar",
         getText: "Get Text",
         getTextAlign: "Get Text Align",
         getTextColor: "Get Text Color",

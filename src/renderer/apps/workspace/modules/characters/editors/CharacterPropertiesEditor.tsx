@@ -8,9 +8,13 @@ import { ServiceAssetsService } from "@/lib/workspace/services/core/ServiceAsset
 import { Services } from "@/lib/workspace/services/services";
 import { useWorkspace } from "@/apps/workspace/context";
 import { ImageCropper } from "@/apps/workspace/modules/assets/components/ImageCropper";
-import { X, Plus } from "lucide-react";
+import { X, Plus, ImagePlus } from "lucide-react";
 import { Select } from "@/lib/components/elements";
+import { ColorPickerTrigger } from "@/apps/workspace/modules/properties/framework/fields/ColorPickerField";
 import { useTranslation } from "@/lib/i18n";
+
+/** Fallback swatch when a character has no accent colour yet — the story editor's default nametag ink. */
+const DEFAULT_CHARACTER_COLOR = "#40a8c4";
 
 const secondaryGhostButtonClass = "px-3 py-1.5 rounded-md border border-primary/30 bg-primary/5 text-sm text-primary hover:bg-primary/15 hover:border-primary/50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed";
 const secondaryGhostIconButtonClass = "inline-flex items-center justify-center p-1.5 rounded-md border border-primary/30 bg-primary/5 text-primary hover:bg-primary/15 hover:border-primary/50 transition-colors disabled:opacity-50 disabled:cursor-not-allowed";
@@ -89,7 +93,8 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
     const [name, setName] = useState(snapshot.name);
     const [description, setDescription] = useState(snapshot.description);
     const [tags, setTags] = useState<string[]>(snapshot.tags || []);
-    const [defaultForm, setDefaultForm] = useState<string | null>(snapshot.defaultForm ?? null);
+    const [defaultPose, setDefaultPose] = useState<string | null>(profile.appearance.getDefaultPoseId());
+    const [color, setColor] = useState<string | undefined>(snapshot.color);
     const [thumbnailId, setThumbnailId] = useState<string | null>(snapshot.thumbnail);
     const [newTag, setNewTag] = useState("");
     const [selectorOpen, setSelectorOpen] = useState(false);
@@ -116,7 +121,7 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
     }, [context, isInitialized]);
 
     const [formsVersion, setFormsVersion] = useState(0);
-    const forms = useMemo(() => [...profile.appearance.getForms()], [profile, formsVersion]);
+    const poses = useMemo(() => profile.appearance.getPoses(), [profile, formsVersion]);
     useEffect(() => {
         const appearance = profile.appearance;
         if (!appearance) return;
@@ -126,10 +131,10 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
     }, [profile]);
     const defaultFormOptions = useMemo(
         () => [
-            { value: "", label: t("characters.properties.followFirstForm") },
-            ...forms.map(form => ({ value: form.name, label: form.name })),
+            { value: "", label: t("characters.properties.followFirstPose") },
+            ...poses.map(pose => ({ value: pose.id, label: pose.name })),
         ],
-        [forms, formsVersion, t]
+        [poses, formsVersion, t]
     );
 
     const normalizeTag = useCallback((tag: string) => tag.trim().toLowerCase(), []);
@@ -171,8 +176,8 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
 
     const handleDefaultFormChange = (value: string | number) => {
         const next = value === "" ? null : String(value);
-        setDefaultForm(next);
-        profile.setDefaultForm(next);
+        setDefaultPose(next);
+        profile.appearance.setDefaultPoseId(next);
     };
 
     const handleSelectThumbnail = async (assets: Asset[]) => {
@@ -317,7 +322,8 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
         setName(next.name);
         setDescription(next.description);
         setTags(next.tags || []);
-        setDefaultForm(next.defaultForm ?? null);
+        setDefaultPose(character.profile.appearance.getDefaultPoseId());
+        setColor(next.color);
         setThumbnailId(next.thumbnail);
         setFormsVersion(v => v + 1);
     }, [character]);
@@ -329,7 +335,8 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
             setName(next.name);
             setDescription(next.description);
             setTags(next.tags || []);
-            setDefaultForm(next.defaultForm ?? null);
+            setDefaultPose(character.profile.appearance.getDefaultPoseId());
+            setColor(next.color);
             setThumbnailId(next.thumbnail);
             setFormsVersion(v => v + 1);
         };
@@ -448,10 +455,17 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
                         ) : thumbnailId ? (
                             <div className="absolute inset-0 flex items-center justify-center text-fg-muted"></div>
                         ) : (
-                            <div className="absolute inset-0 flex flex-col items-center justify-center space-y-1">
-                                <div>{t("characters.properties.noThumbnail")}</div>
-                                <div className="text-2xs text-fg-subtle">{t("characters.properties.selectHint")}</div>
-                            </div>
+                            /* The empty frame IS the way in — it opens the same picker the Select
+                               button does — rather than two lines explaining that there is no
+                               thumbnail and which button to press. */
+                            <button
+                                type="button"
+                                onClick={() => setSelectorOpen(true)}
+                                aria-label={t("characters.properties.selectThumbnailTitle")}
+                                className="absolute inset-0 flex items-center justify-center text-fg-subtle transition-colors hover:bg-fill-subtle hover:text-fg-muted"
+                            >
+                                <ImagePlus className="h-6 w-6" />
+                            </button>
                         )}
                     </div>
                     {thumbnailError && <div className="text-xs text-danger">{thumbnailError}</div>}
@@ -469,6 +483,28 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
                     onBlur={handleNameBlur}
                     placeholder={t("characters.properties.namePlaceholder")}
                 />
+            </div>
+
+            <div>
+                <label className="block text-xs font-medium text-fg-muted mb-1">
+                    {t("characters.properties.color")}
+                </label>
+                <div className="flex items-center gap-2">
+                    <ColorPickerTrigger
+                        value={{ hex: color ?? DEFAULT_CHARACTER_COLOR }}
+                        displayMode="icon-hex"
+                        allowOpacity={false}
+                        onChange={next => { setColor(next.hex); profile.setColor(next.hex); }}
+                    />
+                    {color ? (
+                        <button
+                            className="text-xs text-danger hover:text-danger/80"
+                            onClick={() => { setColor(undefined); profile.setColor(undefined); }}
+                        >
+                            {t("common.clear")}
+                        </button>
+                    ) : null}
+                </div>
             </div>
 
             <div>
@@ -499,18 +535,22 @@ export function CharacterPropertiesEditor({ character }: CharacterPropertiesEdit
                 />
             </div>
 
-            <div>
-                <label className="block text-xs font-medium text-fg-muted mb-1">
-                    {t("characters.properties.defaultForm")}
-                </label>
-                <Select
-                    fullWidth
-                    options={defaultFormOptions}
-                    value={defaultForm ?? ""}
-                    onChange={handleDefaultFormChange}
-                    placeholder={t("characters.properties.selectDefaultForm")}
-                />
-            </div>
+            {/* A layered character has no poses - what it starts in is one default tag per axis, and
+                those belong next to the axes in the editor rather than in a second place here. */}
+            {profile.appearance.getKind() === "preset" && (
+                <div>
+                    <label className="block text-xs font-medium text-fg-muted mb-1">
+                        {t("characters.properties.defaultPose")}
+                    </label>
+                    <Select
+                        fullWidth
+                        options={defaultFormOptions}
+                        value={defaultPose ?? ""}
+                        onChange={handleDefaultFormChange}
+                        placeholder={t("characters.properties.selectDefaultPose")}
+                    />
+                </div>
+            )}
 
             <AssetSelector
                 visible={selectorOpen}
@@ -553,24 +593,27 @@ function TagEditor({ tags, hasTags, newTag, onChangeNewTag, onAdd, onRemove }: T
     const { t } = useTranslation();
     return (
         <div className="space-y-2">
-            <div className="flex flex-wrap gap-1">
-                {hasTags ? tags.map(tag => (
-                    <span
-                        key={tag}
-                        className="inline-flex items-center gap-1 px-2 py-1 bg-primary/20 text-primary text-xs rounded"
-                    >
-                        {tag}
-                        <button
-                            onClick={() => onRemove(tag)}
-                            className="hover:text-primary"
-                            title={t("characters.properties.removeTag")}
-                            aria-label={t("characters.properties.removeTagAria", { tag })}
+            {/* No tags: no chip row. The "Add tag…" field below is the whole affordance. */}
+            {hasTags && (
+                <div className="flex flex-wrap gap-1">
+                    {tags.map(tag => (
+                        <span
+                            key={tag}
+                            className="inline-flex items-center gap-1 px-2 py-1 bg-primary/20 text-primary text-xs rounded-md"
                         >
-                            <X className="w-3 h-3" />
-                        </button>
-                    </span>
-                )) : <span className="text-xs text-fg-subtle">{t("characters.properties.noTags")}</span>}
-            </div>
+                            {tag}
+                            <button
+                                onClick={() => onRemove(tag)}
+                                className="hover:text-primary"
+                                title={t("characters.properties.removeTag")}
+                                aria-label={t("characters.properties.removeTagAria", { tag })}
+                            >
+                                <X className="w-3 h-3" />
+                            </button>
+                        </span>
+                    ))}
+                </div>
+            )}
             <div className="flex gap-1">
                 <input
                     type="text"

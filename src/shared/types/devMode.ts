@@ -1,5 +1,6 @@
 import type { BlueprintDebugEvent } from "./blueprint/debug";
 import type { BlueprintDocument, SharedBlueprintAsset } from "./blueprint/document";
+import type { PersistentVariableRuntimeTable } from "./variables/registry";
 import type { GameLocalizationBundle } from "./localization";
 import type { GameVoiceBundle } from "./voice";
 import type { UIDocument } from "./ui-editor/document";
@@ -55,31 +56,84 @@ export type DevModeBlueprintDebugEventPayload = {
     event: BlueprintDebugEvent;
 };
 
+/** Play-head row forwarded from a Dev Mode window to its project's workspace (WI-2 editor sync). */
+export type DevModeStoryRowPayload = {
+    projectPath: string;
+    storyId: string;
+    sceneId: string;
+    blockId: string;
+};
+
+/** The workspace-side story-row highlight, forwarded from Dev Mode (no projectPath on delivery). */
+export type DevModeStoryRowHighlight = {
+    storyId: string;
+    sceneId: string;
+    blockId: string;
+};
+
 export type DevModeCharacterSummary = {
     id: string;
     /** Author-facing display name. Empty when the character is unnamed - never falls back to `id`, which is a UUID. */
     name: string;
-    defaultForm?: string | null;
-    forms?: DevModeCharacterFormSummary[];
+    appearance: CharacterAppearanceSummary;
+    /** Dialog avatar used when no differential resolves one (speaking off-stage, or nothing baked). */
+    defaultAvatarAssetId?: string | null;
 };
 
-export type DevModeCharacterFormSummary = {
-    name: string;
-    groups: DevModeCharacterVariantGroupSummary[];
-    variantAssets: Record<string, { assetId: string; name?: string }>;
+/**
+ * One differential's dialog avatar as the compiler sees it. `baked` present means a derived PNG
+ * exists under `resources/characters/avatars/` for this key; `overrideAssetId` is the author's own
+ * artwork and wins over it.
+ */
+export type CharacterAvatarSummaryEntry = {
+    baked?: boolean;
+    overrideAssetId?: string | null;
 };
 
-export type DevModeCharacterVariantGroupSummary = {
-    name: string;
-    defaultVariant: string | null;
-    variants: { name: string }[];
-};
+/**
+ * A character's appearance as everything outside the character service sees it: the compiler, the
+ * story editor's badges, the dev-mode bundle. Ids are what rows store and what the engine receives
+ * as tags; `name` is only ever displayed.
+ */
+export type CharacterAppearanceSummary =
+    | {
+          kind: "preset";
+          poses: { id: string; name: string; assetId: string | null }[];
+          defaultPoseId: string | null;
+          /** Dialog avatars keyed by pose id. */
+          avatars?: Record<string, CharacterAvatarSummaryEntry>;
+      }
+    | {
+          kind: "layered";
+          canvas: { width: number; height: number } | null;
+          axes: { id: string; name: string; tags: { id: string; name: string }[]; defaultTagId: string | null }[];
+          /** Axes the avatar varies with; absent means every axis. */
+          avatarAxisIds?: string[];
+          /** Dialog avatars keyed by the tag combination (see `characterAvatarKey`). */
+          avatars?: Record<string, CharacterAvatarSummaryEntry>;
+          /** Bottom to top, matching the stacking order the engine draws. */
+          layers: {
+              id: string;
+              name: string;
+              axisId: string | null;
+              assetId?: string | null;
+              options?: Record<string, string | null>;
+              hidden?: boolean;
+          }[];
+      };
 
 export type DevModeStoryLibrary = {
     index: StoryLibraryIndex;
     documents: Record<StoryId, StoryDocument>;
     characters: DevModeCharacterSummary[];
     animations: Record<StoryAnimationAssetId, StoryAnimationAsset>;
+    /**
+     * `assetId → author-facing asset name`, for the media types a story row can name (image / audio /
+     * video). Names only — the bytes travel through the compiler, and this table exists so the Dev
+     * Mode debug panel can read a row the way the editor does: `Set background outside_s.jpg` rather
+     * than `Set background 4b645b59-1723-4ac9-98ab-e6859b837bef` (U4 WI-1).
+     */
+    assetNames: Record<string, string>;
 };
 
 export type DevModeStartStoryRequest = {
@@ -103,6 +157,13 @@ export type DevModeBundle = {
         localBlueprints: BlueprintDocument;
         /** Shared blueprint assets loaded from project asset metadata + content files. */
         sharedBlueprints: SharedBlueprintAsset[];
+        /**
+         * Project-level persistent variables (M-VAR registry), baked from `editor/variables.json`.
+         * The runtime reads persistent definitions from here, not from `localBlueprints` - the field
+         * left the blueprint document when the registry landed. Keyed by variable id (= the node
+         * `persistentVariableId`).
+         */
+        persistentVariables: PersistentVariableRuntimeTable;
     };
     story?: StoryDocument;
     storyLibrary?: DevModeStoryLibrary;

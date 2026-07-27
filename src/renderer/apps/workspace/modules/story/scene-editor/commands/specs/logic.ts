@@ -1,12 +1,14 @@
+import type { StoryBlock } from "@shared/types/story";
 import { createBlockForCommand } from "../../storyActionCommands";
-import { asEnum, asNumber, defineStoryCommand } from "../spec";
+import { asEnum, asNumber, asText, defineStoryCommand } from "../spec";
 
 /** Control flow: `/if`, `/menu`, `/repeat`, the run-mode containers, and `/code`. */
 
 export const ifCommand = defineStoryCommand({
     id: "if",
     token: "if",
-    category: "control",
+    category: "flow",
+    examples: ["/if gold > 10", "/if met"],
     params: {
         test: { hint: "condition", type: { kind: "expression", expects: "boolean" }, positional: true, greedy: true, core: true },
     },
@@ -21,7 +23,8 @@ export const menu = defineStoryCommand({
     id: "menu",
     token: "menu",
     aliases: ["choice"],
-    category: "control",
+    category: "flow",
+    examples: ["/menu Which way?"],
     params: {
         text: { hint: "content", type: { kind: "text" }, positional: true, greedy: true },
     },
@@ -43,7 +46,8 @@ export const repeat = defineStoryCommand({
     id: "repeat",
     token: "repeat",
     aliases: ["loop"],
-    category: "control",
+    category: "flow",
+    examples: ["/repeat 3"],
     params: {
         times: { hint: "times", type: { kind: "number", min: 1, integer: true }, positional: true, core: true },
     },
@@ -60,7 +64,8 @@ export const repeat = defineStoryCommand({
 export const parallel = defineStoryCommand({
     id: "parallel",
     token: "parallel",
-    category: "control",
+    category: "flow",
+    examples: ["/parallel"],
     params: {},
     build: (_args, ctx) => createBlockForCommand("parallel", ctx.generateId),
 });
@@ -68,7 +73,8 @@ export const parallel = defineStoryCommand({
 export const race = defineStoryCommand({
     id: "race",
     token: "race",
-    category: "control",
+    category: "flow",
+    examples: ["/race"],
     params: {},
     build: (_args, ctx) => createBlockForCommand("race", ctx.generateId),
 });
@@ -77,16 +83,69 @@ export const sequence = defineStoryCommand({
     id: "sequence",
     token: "sequence",
     aliases: ["seq"],
-    category: "control",
+    category: "flow",
+    examples: ["/sequence"],
     params: {},
     build: (_args, ctx) => createBlockForCommand("sequence", ctx.generateId),
+});
+
+/**
+ * `/label` and `/goto` - the in-scene play head (§5.11, §7.5).
+ *
+ * Two tokens rather than one generic jump, by §3.5's ruling: `/jump` changes SCENE, which unloads and
+ * re-initializes one, while `/goto` moves the play head and unloads nothing. The runtime difference is
+ * too large to hide behind a target type, so each command's detail line names the other by hand.
+ *
+ * `/goto`'s target is a `label` slot, which offers the labels of this scene and refuses a name that is
+ * not one of them - the same scan the compiler validates against, so a completed line always builds.
+ */
+export const label = defineStoryCommand({
+    id: "label",
+    token: "label",
+    aliases: ["mark"],
+    category: "flow",
+    examples: ["/label after refusal"],
+    params: {
+        // Greedy: a label is a note to the author ("after the first refusal"), not an identifier.
+        name: { hint: "labelName", type: { kind: "text" }, positional: true, greedy: true, core: true },
+    },
+    build(args, ctx): StoryBlock {
+        return {
+            id: ctx.generateId(),
+            parentId: null,
+            childrenIds: [],
+            kind: "control",
+            payload: { control: "label", name: asText(args.name) ?? "" },
+        };
+    },
+});
+
+export const goto = defineStoryCommand({
+    id: "goto",
+    token: "goto",
+    aliases: ["jumpto"],
+    category: "flow",
+    examples: ["/goto intro"],
+    params: {
+        target: { hint: "labelName", type: { kind: "label" }, positional: true, core: true },
+    },
+    build(args, ctx): StoryBlock {
+        return {
+            id: ctx.generateId(),
+            parentId: null,
+            childrenIds: [],
+            kind: "control",
+            payload: { control: "goto", targetLabel: args.target?.kind === "label" ? args.target.name : "" },
+        };
+    },
 });
 
 export const code = defineStoryCommand({
     id: "code",
     token: "code",
     aliases: ["script"],
-    category: "data",
+    category: "utils",
+    examples: ["/code", "/code typescript"],
     params: {
         language: {
             hint: "valueType",
@@ -116,10 +175,11 @@ export const blueprint = defineStoryCommand({
     id: "blueprint",
     token: "blueprint",
     aliases: ["executescript", "bp"],
-    category: "data",
+    category: "utils",
+    examples: ["/blueprint"],
     params: {},
     build: (_args, ctx) => createBlockForCommand("executeScript", ctx.generateId),
     inspectorAfterCommit: true,
 });
 
-export const LOGIC_COMMANDS = [ifCommand, menu, repeat, parallel, race, sequence, code, blueprint];
+export const LOGIC_COMMANDS = [ifCommand, menu, repeat, parallel, race, sequence, label, goto, code, blueprint];

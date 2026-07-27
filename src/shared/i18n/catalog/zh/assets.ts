@@ -23,8 +23,15 @@ export const assets = {
             other: "删除 {count} 项？",
         },
         confirmMessage: "所选分组内的全部内容也会一并删除，且无法撤销。",
+        action: "删除",
+        failedTitle: "删除失败",
     },
-    emptyType: "还没有 {label}",
+    replace: {
+        confirmTitle: "替换 {name} 的文件内容？",
+        confirmAction: "替换",
+        failedTitle: "替换素材内容失败",
+        remoteUnsupported: "远程素材没有可替换的本地文件。",
+    },
     types: {
         image: "图片",
         audio: "音频",
@@ -38,26 +45,54 @@ export const assets = {
         one: "{count} 项",
         other: "{count} 项",
     },
+    overview: {
+        loading: "正在读取资源库…",
+        failed: "无法读取资源库。",
+        retry: "重试",
+        section: {
+            library: "资源库",
+            packaging: "打包",
+            byType: "按类型",
+            largest: "体积最大",
+            unreferenced: "未被引用",
+        },
+        stat: {
+            total: "总计",
+            referenced: "已引用",
+            unreferenced: "未被引用",
+            actual: "实际",
+            ifTrimmed: "若裁剪",
+            difference: "差额",
+        },
+        files: {
+            other: "{count} 个文件",
+        },
+        uses: {
+            other: "{count} 处引用",
+        },
+        detail: {
+            storage: "存储",
+            path: "路径",
+        },
+    },
     view: {
         list: "列表视图",
         icons: "图标视图",
+        overview: "总览",
     },
     filter: {
         label: "筛选",
+        category: "类别",
+        usage: "引用",
+        size: "体积",
+        tags: "标签",
+        format: "格式",
     },
     actions: {
         copyTooltip: "复制选中的素材或分组",
         cutTooltip: "剪切选中的素材或分组",
         pasteTooltip: "粘贴素材或分组",
         deleteTooltip: "删除选中的素材或分组",
-    },
-    search: {
-        noResults: "未找到匹配的素材",
-        matchTag: "标签：{tag}",
-        resultCount: {
-            one: "{count} 条结果",
-            other: "{count} 条结果",
-        },
     },
     list: {
         emptyFiltered: "没有符合当前筛选的素材",
@@ -80,7 +115,13 @@ export const assets = {
         moveFailedTitle: "移动已导入素材失败",
         fileAccessFailed: "文件访问授权失败",
         filePathParsingFailed: "文件路径解析失败",
+        noMatchingFiles: "拖入的文件夹中没有可导入的文件",
         moreFailures: "…还有 {count} 个",
+        failedCount: {
+            one: "{count} 个文件失败",
+            other: "{count} 个文件失败",
+        },
+        retry: "重试",
         remoteTitle: "导入远程素材",
         remoteDescription: "粘贴远程素材的直接链接",
         remoteInvalidUrl: "请输入有效的 URL",
@@ -90,6 +131,7 @@ export const assets = {
         newGroup: "新建分组",
         newSubGroup: "新建子分组",
         importAssets: "导入素材…",
+        replaceContent: "替换文件…",
         copyCount: {
             one: "复制 {count} 项",
             other: "复制 {count} 项",

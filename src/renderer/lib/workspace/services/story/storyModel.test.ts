@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { StoryBlock, StoryExpr } from "@shared/types/story";
-import { isStoryExpressionEvaluable, STORY_DOCUMENT_SCHEMA_VERSION } from "@shared/types/story";
+import type { StoryBlock, StoryDocument, StoryExpr, StoryVariableRef } from "@shared/types/story";
+import { isStoryExpressionEvaluable, storyVariableRefKey, STORY_DOCUMENT_SCHEMA_VERSION } from "@shared/types/story";
 import {
     collectInvalidBlocks,
     collectTempSpeakers,
@@ -9,6 +9,8 @@ import {
     createEmptyStoryLibraryIndex,
     deleteBlockFromScene,
     insertBlockInScene,
+    isBlockDisabled,
+    migrateStoryDocumentToLatest,
     moveBlockInScene,
     normalizeStoryAnimationAsset,
     normalizeStoryAnimationIndex,
@@ -606,6 +608,21 @@ describe("collectInvalidBlocks", () => {
         const document = documentWith([invalidBlock("bad1", "/bgg"), invalidBlock("bad2", "#")]);
         expect(collectInvalidBlocks(document).map(ref => ref.blockId)).toEqual(["bad1", "bad2"]);
     });
+
+    it("does not gate the build on a disabled invalid row (schema v7)", () => {
+        const document = documentWith([{ ...invalidBlock("bad", "/bgg"), disabled: true }]);
+        expect(collectInvalidBlocks(document)).toEqual([]);
+    });
+
+    it("does not gate the build on an invalid row nested under a disabled container", () => {
+        const document = documentWith([
+            { id: "grp", kind: "control", parentId: null, childrenIds: ["bad"], disabled: true, payload: { control: "sequence", mode: "do" } },
+            { ...invalidBlock("bad", "/bgg"), parentId: "grp" },
+        ]);
+        const scene = Object.values(document.scenes)[0];
+        expect(isBlockDisabled(scene, scene.blocks.bad)).toBe(true);
+        expect(collectInvalidBlocks(document)).toEqual([]);
+    });
 });
 
 describe("temp speakers", () => {
@@ -712,9 +729,93 @@ describe("story document migration ladder", () => {
     // The regression that shipped: bumping the constant without adding a step left v3 documents
     // falling through migrateStoryDocumentToLatest untouched, so every existing project threw
     // "migration is not implemented" and its story panel would not open.
-    it.each([[1], [2], [3], [4]])("brings a v%i document to the current schema", version => {
+    it.each([[1], [2], [3], [4], [5], [6], [7], [8]])("brings a v%i document to the current schema", version => {
         expect(normalizeStoryDocument(docAtVersion(version), "2026-07-16T00:00:00.000Z").schemaVersion)
             .toBe(STORY_DOCUMENT_SCHEMA_VERSION);
+    });
+
+    it("v8→v9 renames the persistent StoryVariableRef arm storageKey→variableId with zero semantic change", () => {
+        const document = docAtVersion(8);
+        const sceneId = Object.keys(document.scenes)[0];
+        const scene = document.scenes[sceneId];
+        const v8 = {
+            ...document,
+            scenes: {
+                [sceneId]: {
+                    ...scene,
+                    rootBlockIds: ["persis-decl", "set-gold"],
+                    blocks: {
+                        // A `/persis` declaration row keeps its storageKey - it is not a ref.
+                        "persis-decl": {
+                            id: "persis-decl", parentId: null, childrenIds: [], kind: "declaration",
+                            payload: { scope: "persistent", name: "Gold", valueType: "number", storageKey: "persis-decl" },
+                        },
+                        // A setVariable targeting a persistent variable - its ref carries storageKey (v8).
+                        "set-gold": {
+                            id: "set-gold", parentId: null, childrenIds: [], kind: "action",
+                            payload: { action: "setVariable", target: { scope: "persistent", storageKey: "persis-decl" }, value: 5 },
+                        },
+                    },
+                },
+            },
+        } as unknown as StoryDocument;
+
+        const migrated = migrateStoryDocumentToLatest(v8);
+        expect(migrated.schemaVersion).toBe(STORY_DOCUMENT_SCHEMA_VERSION);
+        const setBlock = migrated.scenes[sceneId].blocks["set-gold"] as { payload: { target: StoryVariableRef } };
+        // The ref arm is renamed, same value - old references resolve unchanged.
+        expect(setBlock.payload.target).toEqual({ scope: "persistent", variableId: "persis-decl" });
+        expect(storyVariableRefKey(setBlock.payload.target)).toBe("persistent:persis-decl");
+        // The declaration payload is untouched (it is a variable, not a ref).
+        const decl = migrated.scenes[sceneId].blocks["persis-decl"] as { payload: { storageKey: string; name: string } };
+        expect(decl.payload).toMatchObject({ storageKey: "persis-decl", name: "Gold" });
+    });
+
+    it("migrates v6 forward additively — a bump only, every block untouched (no invented `disabled`)", () => {
+        const document = docAtVersion(6);
+        const sceneId = Object.keys(document.scenes)[0];
+        const scene = document.scenes[sceneId];
+        const v6 = {
+            ...document,
+            scenes: {
+                [sceneId]: {
+                    ...scene,
+                    rootBlockIds: ["n1"],
+                    blocks: { n1: { id: "n1", parentId: null, childrenIds: [], kind: "note", payload: { text: { textId: "t", role: "note", value: "hi" } } } },
+                },
+            },
+        } as StoryDocument;
+        const migrated = migrateStoryDocumentToLatest(v6);
+        expect(migrated.schemaVersion).toBe(STORY_DOCUMENT_SCHEMA_VERSION);
+        expect(migrated.scenes[sceneId].blocks.n1).not.toHaveProperty("disabled");
+    });
+
+    it("migrates v7 to v8 additively — a bump only, no invented `event` runs", () => {
+        const document = docAtVersion(7);
+        const sceneId = Object.keys(document.scenes)[0];
+        const scene = document.scenes[sceneId];
+        const v7 = {
+            ...document,
+            scenes: {
+                [sceneId]: {
+                    ...scene,
+                    rootBlockIds: ["d1"],
+                    blocks: {
+                        d1: {
+                            id: "d1", parentId: null, childrenIds: [], kind: "nodeAction",
+                            payload: {
+                                action: "dialogue", characterId: "c1",
+                                text: { textId: "t", role: "dialogue", value: "hi", rich: [{ text: "hi" }] },
+                            },
+                        },
+                    },
+                },
+            },
+        } as unknown as StoryDocument;
+        const migrated = migrateStoryDocumentToLatest(v7);
+        expect(migrated.schemaVersion).toBe(STORY_DOCUMENT_SCHEMA_VERSION);
+        const rich = (migrated.scenes[sceneId].blocks.d1 as { payload: { text: { rich: unknown[] } } }).payload.text.rich;
+        expect(rich).toEqual([{ text: "hi" }]);
     });
 
     /** A v4 document holding one `conditionBranch` whose expression condition is the legacy raw string. */

@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent } from "react";
-import type { StoryInterpolationRef, StoryRichRun } from "@shared/types/story";
+import type { StoryInlineEvent, StoryInterpolationRef, StoryRichRun } from "@shared/types/story";
 import type { StoryCaretTarget } from "./storySceneEditorTypes";
 import { parseColorValue } from "@/apps/workspace/modules/properties/framework/utils/colorUtils";
 import { useTranslation } from "@/lib/i18n";
@@ -38,6 +38,12 @@ export type InterpolationClickInfo = {
     anchor: { top: number; left: number; bottom: number };
 };
 
+export type EventClickInfo = {
+    unit: number;
+    value: StoryInlineEvent;
+    anchor: { top: number; left: number; bottom: number };
+};
+
 export type RichTextInputHandle = {
     focus: () => void;
     toggleMark: (mark: "bold" | "italic") => void;
@@ -48,6 +54,10 @@ export type RichTextInputHandle = {
     insertInterpolation: (interp: StoryInterpolationRef) => void;
     updateInterpolationAt: (unit: number, interp: StoryInterpolationRef) => void;
     removeInterpolationAt: (unit: number) => void;
+    /** Insert an event chip; returns the click-info to open its editor right away, or null if it did not land. */
+    insertEvent: (event: StoryInlineEvent) => EventClickInfo | null;
+    updateEventAt: (unit: number, event: StoryInlineEvent) => void;
+    removeEventAt: (unit: number) => void;
     /**
      * Current rich runs read straight from the live editor DOM (bypasses any not-yet-flushed draft).
      * Returns `null` when the editor is not mounted so callers fall back to their own state instead of
@@ -99,6 +109,7 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
     onGoalColumnInvalidated?: () => void;
     onPauseClick?: (info: PauseClickInfo) => void;
     onInterpolationClick?: (info: InterpolationClickInfo) => void;
+    onEventClick?: (info: EventClickInfo) => void;
     resolveInterpolationLabel?: ResolveInterpolationLabel;
     onActiveMarksChange?: (marks: ActiveMarks) => void;
 }>(function RichTextInput(props, ref) {
@@ -125,6 +136,8 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
             pauseSeconds: seconds => t("story.richText.pauseSeconds", { seconds }),
             insertedValue: name => t("story.richText.insertedValue", { name }),
             valueFallback: t("story.richText.valueFallback"),
+            expressionEvent: t("story.richText.expressionEvent"),
+            soundEvent: t("story.richText.soundEvent"),
         },
     };
     const renderOptionsRef = useRef(renderOptions);
@@ -476,15 +489,15 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
         emitChange();
     }, [emitChange, recordStructural]);
 
-    const insertRun = useCallback((run: StoryRichRun) => {
+    const insertRun = useCallback((run: StoryRichRun): number | null => {
         const el = editorRef.current;
         if (!el) {
-            return;
+            return null;
         }
         el.focus();
         const range = getSelectionUnitRange(el) ?? savedRange.current;
         if (!range) {
-            return;
+            return null;
         }
         recordStructural();
         const runs = spliceRuns(domToRuns(el), range.start, range.end, [run]);
@@ -492,10 +505,33 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
         setSelectionUnitRange(el, range.start + 1, range.start + 1);
         savedRange.current = { start: range.start + 1, end: range.start + 1 };
         emitChange();
+        // The unit the run was spliced in at - callers auto-opening its editor need it.
+        return range.start;
     }, [emitChange, recordStructural]);
 
-    const insertPause = useCallback((pause: number | true) => insertRun({ pause }), [insertRun]);
-    const insertInterpolation = useCallback((interp: StoryInterpolationRef) => insertRun({ interpolation: interp }), [insertRun]);
+    const insertPause = useCallback((pause: number | true) => { insertRun({ pause }); }, [insertRun]);
+    const insertInterpolation = useCallback((interp: StoryInterpolationRef) => { insertRun({ interpolation: interp }); }, [insertRun]);
+    /**
+     * Insert an event chip and return the info needed to open its editor immediately (unit + the fresh
+     * chip's screen anchor), so the toolbar's insert-then-edit flow is one motion. Returns null when
+     * the insert did not land (no editor / no caret) or the rendered chip cannot be located.
+     */
+    const insertEvent = useCallback((event: StoryInlineEvent): EventClickInfo | null => {
+        const unit = insertRun({ event });
+        const el = editorRef.current;
+        if (unit === null || !el) {
+            return null;
+        }
+        // The just-rendered chip is the [data-event] at this unit offset; measure it for the anchor
+        // the popover positions against, mirroring the click path.
+        const chip = Array.from(el.querySelectorAll<HTMLElement>("[data-event]"))
+            .find(candidate => unitOffsetOfElement(el, candidate) === unit);
+        if (!chip) {
+            return null;
+        }
+        const rect = chip.getBoundingClientRect();
+        return { unit, value: event, anchor: { top: rect.top, left: rect.left, bottom: rect.bottom } };
+    }, [insertRun]);
 
     useImperativeHandle(ref, () => ({
         focus: () => {
@@ -520,8 +556,11 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
         insertInterpolation,
         updateInterpolationAt: (unit, interp) => spliceUnits(unit, 1, [{ interpolation: interp }], true),
         removeInterpolationAt: (unit) => spliceUnits(unit, 1, [], false),
+        insertEvent,
+        updateEventAt: (unit, event) => spliceUnits(unit, 1, [{ event }], true),
+        removeEventAt: (unit) => spliceUnits(unit, 1, [], false),
         getRuns: () => (editorRef.current ? domToRuns(editorRef.current) : null),
-    }), [applyMark, insertPause, insertInterpolation, spliceUnits]);
+    }), [applyMark, insertPause, insertInterpolation, insertEvent, spliceUnits]);
 
     return (
         <div
@@ -557,6 +596,23 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
                         const rect = interpChip.getBoundingClientRect();
                         props.onInterpolationClick({
                             unit: unitOffsetOfElement(el, interpChip),
+                            value,
+                            anchor: { top: rect.top, left: rect.left, bottom: rect.bottom },
+                        });
+                    }
+                }
+                const eventChip = (event.target as HTMLElement).closest?.("[data-event]") as HTMLElement | null;
+                if (el && eventChip && el.contains(eventChip) && props.onEventClick) {
+                    let value: StoryInlineEvent | null = null;
+                    try {
+                        value = JSON.parse(eventChip.dataset.event ?? "") as StoryInlineEvent;
+                    } catch {
+                        value = null;
+                    }
+                    if (value) {
+                        const rect = eventChip.getBoundingClientRect();
+                        props.onEventClick({
+                            unit: unitOffsetOfElement(el, eventChip),
                             value,
                             anchor: { top: rect.top, left: rect.left, bottom: rect.bottom },
                         });

@@ -1,14 +1,15 @@
-import { FileDetails, FileStat } from "@shared/utils/fs";
+import { FileDetails, FileStat, FileEntry, DirectorySizeResult } from "@shared/utils/fs";
 import { AppInfo } from "./app";
 import { RendererInterfaceKey } from "./constants";
 import { BlueprintPersistenceProjectRef, RequestStatus } from "./ipcEvents";
+import type { PsdBakeRequest, PsdBakedLayer, PsdDocument } from "./psdImport";
 import { EditMenuRole, MenuActionId, NativeMenuModel } from "./menu";
 import { FsRequestResult, PlatformInfo } from "./os";
 import { WindowAppType, WindowProps, WindowVisibilityStatus, WindowControlAbility, WindowCloseResults, WorkspaceViewRequest } from "./window";
 import { GlobalStateValue } from "./state/globalState";
 import { GlobalStateKeys } from "./state/globalState";
 import type { MissingRecentProject } from "./state/appStateTypes";
-import { DevModeBlueprintDebugEventPayload, DevModeBundle, DevModeConsoleLogPayload, DevModeEntry, DevModeStatus } from "./devMode";
+import { DevModeBlueprintDebugEventPayload, DevModeBundle, DevModeConsoleLogPayload, DevModeEntry, DevModeStatus, DevModeStoryRowHighlight, DevModeStoryRowPayload } from "./devMode";
 import type { GameRuntimeLaunchEntry, PreviewStatus } from "./gameRuntime";
 import type { BuildPreflightFinding, GameBuildRequest, GameBuildStateSnapshot } from "./gameBuild";
 import type { BlueprintDebugEvent } from "./blueprint/debug";
@@ -27,6 +28,8 @@ import type {
     RuntimePluginDescriptor,
     WorkspacePluginDescriptor,
 } from "./plugins";
+import type { PluginRegistryFetchResult } from "./pluginRegistry";
+import type { UITemplateBundle, UITemplateFetchResult } from "./uiTemplateRegistry";
 import type {
     PrivilegedActor,
     PrivilegedBashExecuteResult,
@@ -41,7 +44,7 @@ export interface RendererPrivilegedInterface {
         /** Native save dialog; resolves to the chosen path, or null when cancelled. */
         selectSaveFile(actor: PrivilegedActor, defaultFileName: string, filters: string[]): Promise<RequestStatus<FsRequestResult<string | null>>>;
         stat(actor: PrivilegedActor, path: string): Promise<RequestStatus<FsRequestResult<FileStat>>>;
-        list(actor: PrivilegedActor, path: string): Promise<RequestStatus<FsRequestResult<FileStat[]>>>;
+        list(actor: PrivilegedActor, path: string): Promise<RequestStatus<FsRequestResult<FileEntry[]>>>;
         details(actor: PrivilegedActor, path: string): Promise<RequestStatus<FsRequestResult<FileDetails>>>;
         requestRead(actor: PrivilegedActor, path: string, encoding: BufferEncoding): Promise<RequestStatus<FsRequestResult<string>>>;
         requestReadRaw(actor: PrivilegedActor, path: string): Promise<RequestStatus<FsRequestResult<string>>>;
@@ -108,8 +111,14 @@ export interface RendererPreloadedInterface {
     // File System
     fs: {
         stat(path: string): Promise<RequestStatus<FsRequestResult<FileStat>>>;
-        list(path: string): Promise<RequestStatus<FsRequestResult<FileStat[]>>>;
+        list(path: string): Promise<RequestStatus<FsRequestResult<FileEntry[]>>>;
         details(path: string): Promise<RequestStatus<FsRequestResult<FileDetails>>>;
+        /**
+         * Total the bytes of a directory tree in one round trip. Studio-internal (not on the plugin
+         * privileged surface): the asset overview reads it instead of walking with per-file IPC, and
+         * it shares the build's own measurement - see {@link Fs.directorySize}.
+         */
+        directorySize(path: string): Promise<RequestStatus<FsRequestResult<DirectorySizeResult>>>;
         requestRead(path: string, encoding: BufferEncoding): Promise<RequestStatus<FsRequestResult<string>>>;
         requestReadRaw(path: string): Promise<RequestStatus<FsRequestResult<string>>>;
         requestWrite(path: string, encoding: BufferEncoding): Promise<RequestStatus<FsRequestResult<string>>>;
@@ -140,6 +149,10 @@ export interface RendererPreloadedInterface {
 
     // Workspace
     selectFolder(): Promise<RequestStatus<{ path: string | null }>>;
+    /** Pick a PSD through the native dialog and read its layer tree. */
+    openPsd(): Promise<RequestStatus<{ filePath: string | null; document: PsdDocument | null }>>;
+    /** Bake the chosen layers to full-canvas PNGs. */
+    bakePsd(request: PsdBakeRequest): Promise<RequestStatus<{ layers: PsdBakedLayer[] }>>;
     workspace: {
         launch(props: WindowProps[WindowAppType.Workspace], closeCurrentWindow?: boolean): Promise<RequestStatus<void>>;
         /**
@@ -170,6 +183,12 @@ export interface RendererPreloadedInterface {
             byteLength?: number;
         }>>;
         onConfirmClose(handler: () => Promise<RequestStatus<{ confirmed: boolean }>>): AppEventToken;
+        /**
+         * Write out every pending auto-save and report whether it all landed. Main blocks the close
+         * or the quit on the reply, so this must be registered on mount rather than with the
+         * workspace context - see the note on `onConfirmClose`.
+         */
+        onFlushPendingSaves(handler: () => Promise<RequestStatus<{ flushed: boolean }>>): AppEventToken;
         onResolveAssetUrl(handler: (payload: { assetId: string; assetType?: string }) => Promise<RequestStatus<{ url: string }>>): AppEventToken;
         onResolveImageAssetUrl(handler: (payload: { assetId: string }) => Promise<RequestStatus<{ url: string }>>): AppEventToken;
         onBlueprintNavigateFromPreview(handler: (payload: PreviewStudioBlueprintOpenPayload) => void): AppEventToken;
@@ -241,6 +260,8 @@ export interface RendererPreloadedInterface {
         onConsoleLog(handler: (payload: DevModeConsoleLogPayload) => void): AppEventToken;
         onBlueprintDebugEvent(handler: (event: BlueprintDebugEvent) => void): AppEventToken;
         forwardBlueprintDebugEvent(payload: DevModeBlueprintDebugEventPayload): void;
+        forwardStoryRow(payload: DevModeStoryRowPayload): void;
+        onStoryRowHighlight(handler: (payload: DevModeStoryRowHighlight) => void): AppEventToken;
         resolveAssetUrl(assetId: string, assetType?: string): Promise<RequestStatus<{ url: string }>>;
         resolveImageAssetUrl(assetId: string): Promise<RequestStatus<{ url: string }>>;
         openBlueprintInWorkspace(
@@ -329,6 +350,13 @@ export interface RendererPreloadedInterface {
         reportLoadError(pluginId: string, error: string | null): Promise<RequestStatus<PluginListItem>>;
         getLocaleContributions(): Promise<RequestStatus<{ contributions: LocaleContribution[] }>>;
         onLocalesChanged(handler: (change: { version: number }) => void): AppEventToken;
+        registryFetch(): Promise<RequestStatus<PluginRegistryFetchResult>>;
+        installFromRegistry(pluginId: string): Promise<RequestStatus<PluginInstallResult>>;
+    };
+
+    uiTemplates: {
+        registryFetch(): Promise<RequestStatus<UITemplateFetchResult>>;
+        fetchBundle(templateId: string): Promise<RequestStatus<UITemplateBundle>>;
     };
 
     privileged: RendererPrivilegedBootstrapInterface;

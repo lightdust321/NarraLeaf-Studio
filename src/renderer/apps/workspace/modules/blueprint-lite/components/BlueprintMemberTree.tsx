@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import type {
     Blueprint,
-    BlueprintPersistentVariable,
     BlueprintVariable,
     LiteralValue,
 } from "@shared/types/blueprint/document";
+import type { VariableRegistryEntry } from "@shared/types/variables/registry";
 import type { LocalBlueprintService } from "@/lib/workspace/services/ui-editor/LocalBlueprintService";
+import type { VariableRegistryService } from "@/lib/workspace/services/variables/VariableRegistryService";
 import type { BlueprintEditorGraphView } from "../state/useBlueprintEditorState";
 import type { BlueprintGraphEditorDiagnostic } from "@/lib/workspace/services/ui-editor/blueprint/graphValidation";
 import { ContextMenu, type ContextMenuDef, useContextMenu } from "@/lib/components/elements/ContextMenu";
@@ -153,12 +154,12 @@ function BlueprintVariableRow({
     }, [blueprintId, draftName, localBp, v.id, v.name]);
 
     return (
-        <div className="group rounded border border-edge bg-surface-sunken px-2 py-1.5 space-y-1.5">
+        <div className="group rounded-md border border-edge bg-surface-sunken px-2 py-1.5 space-y-1.5">
             <div className="flex items-center justify-between gap-1">
                 <div className="flex min-w-0 items-center gap-1.5">
                     <span className={`text-2xs ${accentClass}`}>{scopeLabel}</span>
                     {v.valueType ? (
-                        <span className="truncate rounded border border-edge bg-fill-subtle px-1 py-0.5 font-mono text-2xs text-fg-muted">
+                        <span className="truncate rounded-md border border-edge bg-fill-subtle px-1 py-0.5 font-mono text-2xs text-fg-muted">
                             {v.valueType}
                         </span>
                     ) : null}
@@ -167,7 +168,7 @@ function BlueprintVariableRow({
                     type="button"
                     title={t("blueprint.memberTree.deleteVariableLabel", { name: v.name })}
                     aria-label={t("blueprint.memberTree.deleteVariableLabel", { name: v.name })}
-                    className="-m-0.5 rounded p-1 text-danger/90 opacity-0 transition-opacity hover:bg-danger/15 hover:text-danger group-hover:opacity-100"
+                    className="-m-0.5 rounded-md p-1 text-danger/90 opacity-0 transition-opacity hover:bg-danger/15 hover:text-danger group-hover:opacity-100"
                     onClick={() => {
                         if (!uiService) {
                             return;
@@ -223,7 +224,7 @@ function BlueprintPersistentVariableRow({
     localBp,
     uiService,
 }: {
-    v: BlueprintPersistentVariable;
+    v: VariableRegistryEntry;
     historyBlueprintId: string;
     localBp: LocalBlueprintService;
     uiService: UIService | null;
@@ -247,7 +248,7 @@ function BlueprintPersistentVariableRow({
     }, [draftName, historyBlueprintId, localBp, v.id, v.name]);
 
     return (
-        <div className="group rounded border border-edge bg-surface-sunken px-2 py-1.5 space-y-1.5">
+        <div className="group rounded-md border border-edge bg-surface-sunken px-2 py-1.5 space-y-1.5">
             <div className="flex items-center justify-between gap-1">
                 <label htmlFor={`persistent-variable-name-${v.id}`} className="text-2xs font-medium text-fg-subtle">
                     {t("common.name")}
@@ -256,7 +257,7 @@ function BlueprintPersistentVariableRow({
                     type="button"
                     title={t("blueprint.memberTree.deletePersistentVariableLabel", { name: v.name })}
                     aria-label={t("blueprint.memberTree.deletePersistentVariableLabel", { name: v.name })}
-                    className="-m-0.5 rounded p-1 text-danger/90 opacity-0 transition-opacity hover:bg-danger/15 hover:text-danger group-hover:opacity-100"
+                    className="-m-0.5 rounded-md p-1 text-danger/90 opacity-0 transition-opacity hover:bg-danger/15 hover:text-danger group-hover:opacity-100"
                     onClick={() => {
                         if (!uiService) {
                             return;
@@ -315,9 +316,6 @@ function sortedVariables(blueprint: Blueprint): BlueprintVariable[] {
     return Object.values(blueprint.members?.variables ?? {}).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function sortedPersistentVariables(variables: Record<string, BlueprintPersistentVariable> | undefined): BlueprintPersistentVariable[] {
-    return Object.values(variables ?? {}).sort((a, b) => a.name.localeCompare(b.name));
-}
 
 function buildVariableGroups(
     input: {
@@ -397,6 +395,22 @@ export function BlueprintMemberTree({
         }
         return context.services.get<UIService>(Services.UI);
     }, [context, isInitialized]);
+
+    // Persistent variables live in the M-VAR registry (its own service/file), so a persistent edit
+    // does not bump `blueprintDocumentRevision`; subscribe to the registry to re-render on its changes.
+    const variableRegistry = useMemo(() => {
+        if (!isInitialized || !context) {
+            return null;
+        }
+        return context.services.get<VariableRegistryService>(Services.VariableRegistry);
+    }, [context, isInitialized]);
+    const [registryRevision, setRegistryRevision] = useState(0);
+    useEffect(() => {
+        if (!variableRegistry) {
+            return;
+        }
+        return variableRegistry.onRegistryChanged(() => setRegistryRevision(r => r + 1));
+    }, [variableRegistry]);
 
     const inputDialog = useMemo(() => {
         if (!uiService) {
@@ -583,7 +597,7 @@ export function BlueprintMemberTree({
     );
 
     const handleCreatePersistentVariable = useCallback(async () => {
-        const existingNames = sortedPersistentVariables(localBp.getBlueprintDocument().persistentVariables).map(v => v.name);
+        const existingNames = localBp.listPersistentVariables().map(v => v.name);
         const selection = await promptCreatePersistentVariable(existingNames);
         if (!selection) {
             return;
@@ -612,7 +626,6 @@ export function BlueprintMemberTree({
     const pageBlueprint = pageBlueprintId ? blueprintDocument.blueprints[pageBlueprintId] : undefined;
 
     const events = blueprint.program.graphs.events ?? {};
-    const persistentVariables = blueprintDocument.persistentVariables ?? {};
 
     const variableGroups = useMemo(
         () =>
@@ -637,8 +650,8 @@ export function BlueprintMemberTree({
         ],
     );
     const sortedPersistentList = useMemo(
-        () => sortedPersistentVariables(persistentVariables),
-        [persistentVariables, blueprintDocumentRevision],
+        () => localBp.listPersistentVariables(),
+        [localBp, registryRevision],
     );
 
     const layerActive = (id: string) => graphView?.kind === "event" && graphView.graphId === id;
@@ -722,7 +735,7 @@ export function BlueprintMemberTree({
                                 <li key={id}>
                                     <button
                                         type="button"
-                                        className={`w-full rounded px-2 py-1 text-left font-mono text-2xs ${
+                                        className={`w-full rounded-md px-2 py-1 text-left font-mono text-2xs ${
                                             layerActive(id)
                                                 ? "bg-primary/15 text-fg"
                                                 : "text-fg-muted hover:bg-fill-subtle"

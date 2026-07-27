@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Bold, Braces, ChevronDown, ChevronRight, Italic, Palette, Pause as PauseIcon, Type } from "lucide-react";
+import { Bold, Braces, ChevronDown, ChevronRight, Italic, Palette, Pause as PauseIcon, Smile, Type } from "lucide-react";
 import { ProjectPalette } from "@/apps/workspace/modules/properties/framework/fields/ProjectPalette";
 import { addRecentColor, useRecentColors } from "@/apps/workspace/modules/properties/framework/fields/recentColors";
 import { parseColorValue } from "@/apps/workspace/modules/properties/framework/utils/colorUtils";
@@ -13,8 +13,8 @@ import type { ActiveMarks, RichTextInputHandle } from "./RichTextInput";
 /** Fallback quick colors shown until the author has built up a recent-colors history. */
 const DEFAULT_SWATCHES = ["#ffffff", "#f87171", "#fb923c", "#facc15", "#4ade80", "#38bdf8", "#a78bfa"];
 const SWATCH_COUNT = 7;
-const BTN = "grid h-6 w-6 place-items-center rounded text-fg-muted hover:bg-fill hover:text-fg";
-const BTN_ACTIVE = "grid h-6 w-6 place-items-center rounded bg-primary/25 text-primary";
+const BTN = "grid h-6 w-6 place-items-center rounded-md text-fg-muted hover:bg-fill hover:text-fg";
+const BTN_ACTIVE = "grid h-6 w-6 place-items-center rounded-md bg-primary/25 text-primary";
 /** Rendered heights of the two strips, and the breathing room between strip and row. */
 const TOOLBAR_HEIGHT = 24;
 const TOOLBAR_HEIGHT_EXPANDED = 30;
@@ -58,6 +58,10 @@ export function RichTextToolbar(props: {
     active?: ActiveMarks;
     /** Whether any story variable is declared; the interpolation button hints when none exist. */
     hasVariables?: boolean;
+    /** True on a dialogue row with a speaking character — the only place an expression token applies. */
+    canInsertEvent?: boolean;
+    /** Insert a reveal-time expression event for the row's character. */
+    onInsertEvent?: () => void;
 }) {
     const { t } = useTranslation();
     const [expanded, setExpanded] = useRichToolbarExpanded();
@@ -233,6 +237,11 @@ export function RichTextToolbar(props: {
             >
                 <Braces className="h-3.5 w-3.5" />
             </button>
+            {props.canInsertEvent ? (
+                <button type="button" className={BTN} onClick={() => props.onInsertEvent?.()} title={t("story.richText.insertExpression")}>
+                    <Smile className="h-3.5 w-3.5" />
+                </button>
+            ) : null}
         </div>
     ) : (
         <button

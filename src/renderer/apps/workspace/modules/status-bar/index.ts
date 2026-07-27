@@ -1,18 +1,17 @@
 import { StatusBarAlignment } from "@/lib/workspace/services/ui/types";
 import type { StatusBarEntryModule } from "../types";
 import {
-    BuildEntry,
-    DevModeEntry,
     NotificationsEntry,
-    PreviewEntry,
+    RunStatusEntry,
     ShortcutsEntry,
     ThemeEntry,
-    UnsavedChangesEntry,
+    SaveStatusEntry,
     WordCountEntry,
     ZoomEntry,
 } from "./entries";
 
-export { StatusEntry } from "./StatusEntry";
+export { StatusEntry, StatusBarRunningContext } from "./StatusEntry";
+export { useActiveRunMode } from "./useActiveRunMode";
 
 /**
  * The built-in status bar entries, in **registration order**.
@@ -29,28 +28,19 @@ export { StatusEntry } from "./StatusEntry";
  */
 export const builtInStatusBarEntries: StatusBarEntryModule[] = [
     {
-        id: "narraleaf-studio:status-bar/dev-mode",
-        labelKey: "workspace.shell.statusBar.entries.devMode",
+        id: "narraleaf-studio:status-bar/run-status",
+        labelKey: "workspace.shell.statusBar.entries.runStatus",
         alignment: StatusBarAlignment.Left,
-        component: DevModeEntry,
+        component: RunStatusEntry,
     },
     {
-        id: "narraleaf-studio:status-bar/preview",
-        labelKey: "workspace.shell.statusBar.entries.preview",
-        alignment: StatusBarAlignment.Left,
-        component: PreviewEntry,
-    },
-    {
-        id: "narraleaf-studio:status-bar/build",
-        labelKey: "workspace.shell.statusBar.entries.build",
-        alignment: StatusBarAlignment.Left,
-        component: BuildEntry,
-    },
-    {
+        // Id kept from when this cell only watched the story service: it is persisted in the user's
+        // status-bar visibility preferences, and renaming it would silently un-hide the cell for
+        // anyone who had hidden it.
         id: "narraleaf-studio:status-bar/unsaved-changes",
         labelKey: "workspace.shell.statusBar.entries.unsavedChanges",
         alignment: StatusBarAlignment.Left,
-        component: UnsavedChangesEntry,
+        component: SaveStatusEntry,
     },
     {
         id: "narraleaf-studio:status-bar/word-count",

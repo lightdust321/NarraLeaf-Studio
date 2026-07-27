@@ -7,13 +7,17 @@ import chokidar, { type FSWatcher } from "chokidar";
 import { WebSocket } from "ws";
 import { App } from "@/app/app";
 import type { DevModeConsoleLogPayload } from "@shared/types/devMode";
+import {
+    currentGameBuildPlatform,
+    normalizeGameBuildArch,
+} from "@shared/types/gameBuild";
 import type { GameRuntimeLaunchEntry, PreviewStatus } from "@shared/types/gameRuntime";
+import { ATOMIC_WRITE_TEMP_PATTERN } from "@shared/utils/fs";
+import { buildDependencyPlatformKey } from "../build/preflight";
 import { readProjectConfigFromDir } from "../../utils/projectConfigFile";
 import { emitWorkspaceConsoleLog } from "../../utils/workspaceConsole";
-import {
-    compileGameRuntimeArtifact,
-    type GameRuntimeArtifactCompileResult,
-} from "./compiler/gameRuntimeArtifactCompiler";
+import { type GameRuntimeArtifactCompileResult } from "./compiler/gameRuntimeArtifactCompiler";
+import { compileGameRuntimeArtifactInWorker } from "./compiler/compileGameRuntimeArtifactInWorker";
 import { resolvePackEncryptionKey } from "../security/packKeyService";
 import { selectRuntimePluginsForPack, type RuntimePluginPackSelection } from "./selectRuntimePlugins";
 
@@ -40,6 +44,16 @@ export function formatPreviewProcessOutput(chunk: Buffer): string | null {
         return null;
     }
     return text.replace(/^\n+|\n+$/g, "");
+}
+
+/**
+ * The `<platform>-<arch>` key a preview's sidecars are taken from: this host's,
+ * because the preview runner is this host's own Electron. A production build
+ * picks the key from the target being packaged instead.
+ */
+export function hostSidecarPlatformKey(): string {
+    const platform = currentGameBuildPlatform();
+    return buildDependencyPlatformKey(platform, normalizeGameBuildArch(platform, process.arch));
 }
 
 export function resolvePreviewRunnerBinaryForApp(
@@ -135,7 +149,10 @@ export class PreviewManager {
             if (encryptionKey) {
                 this.emitVerbose(session, "asset protection enabled; encrypting pack");
             }
-            const artifact = await compileGameRuntimeArtifact({
+            // Compiled in a forked utility process, not on the main thread:
+            // sealing a protected pack drives the native codec through many
+            // seconds of synchronous CPU that would otherwise freeze Studio.
+            const artifact = await compileGameRuntimeArtifactInWorker(this.app, {
                 projectPath: normalizedProjectPath,
                 entry,
                 runtimeDistDir: this.getRuntimeDistDir(),
@@ -148,6 +165,15 @@ export class PreviewManager {
                 runtimePlugins: pluginSelection.selected,
                 mode: "preview",
                 encryptionKey,
+                // A preview runs on this machine, so it ships this machine's
+                // sidecars. Without this the preview would be the one shell that
+                // silently lacks them, and testing a sidecar would mean a full
+                // production build every time - which is exactly the loop a
+                // preview exists to avoid.
+                sidecarPlatformKey: hostSidecarPlatformKey(),
+                // `dep:` sidecar includes resolve through the build dependency
+                // cache, so the compile needs its root even in preview.
+                hostUserDataDir: this.app.getUserDataDir(),
             });
             session.artifact = artifact;
             this.emitVerbose(
@@ -325,7 +351,8 @@ export class PreviewManager {
                 assetsContentRoot,
                 assetsRoot,
             ],
-            { ignoreInitial: true },
+            // See DevModeManager: the atomic writer's scratch siblings are not project changes.
+            { ignoreInitial: true, ignored: ATOMIC_WRITE_TEMP_PATTERN },
         );
         session.watcher.on("add", file => this.scheduleRelaunch(session, "add", file));
         session.watcher.on("change", file => this.scheduleRelaunch(session, "change", file));

@@ -3,7 +3,7 @@ import { IPCHandler } from "./handlers/IPCHandler";
 import { AppGlobalStateGetAllHandler, AppGlobalStateGetHandler, AppGlobalStateSetHandler, AppAddRecentProjectHandler, AppRemoveRecentProjectHandler, AppCheckRecentProjectsHandler, AppInfoHandler, AppOpenExternalHandler, AppPickBackgroundImageHandler, AppPlatformInfoHandler, AppReadBackgroundImageHandler, AppTerminateHandler, AppWindowControlHandler, AppWindowCloseHandler, AppWindowCloseWithHandler, AppWindowEditCommandHandler, AppWindowGetControlHandler, AppWindowGetFullscreenHandler, AppWindowReadyHandler, AppWindowControlAbilityHandler, AppPropsHandler, AppSystemPathHandler } from "./handlers/appAction";
 import { AppCountWorkspaceWindowsHandler, AppRequestWorkspaceViewHandler, AppSettingsWindowLaunchHandler } from "./handlers/settingAction";
 import {
-    FsStatHandler, FsListHandler, FsDetailsHandler, FsRequestReadHandler, FsRequestWriteHandler,
+    FsStatHandler, FsListHandler, FsDetailsHandler, FsDirectorySizeHandler, FsRequestReadHandler, FsRequestWriteHandler,
     FsCreateDirHandler, FsEnsureRegularFileHandler, FsWriteFileNoFollowHandler, FsRecoverCorruptedJsonFileHandler, FsDeleteFileHandler, FsDeleteDirHandler, FsRenameHandler,
     FsCopyFileHandler, FsCopyDirHandler, FsMoveFileHandler, FsMoveDirHandler,
     FsFileExistsHandler, FsDirExistsHandler, FsIsFileHandler, FsIsDirHandler,
@@ -15,6 +15,7 @@ import {
 } from "./handlers/vcsAction";
 import { ProjectWizardLaunchHandler, ProjectWizardSelectDirectoryHandler, ProjectWizardGetDefaultDirectoryHandler } from "./handlers/projectWizardAction";
 import { WorkspaceExportProjectPackageHandler, WorkspaceImportProjectPackageHandler } from "./handlers/projectPackageAction";
+import { PsdBakeHandler, PsdOpenHandler } from "./handlers/psdImport";
 import { WorkspaceLaunchHandler, WorkspaceOpenRecentHandler, WorkspaceSelectFolderHandler, WorkspaceCloseHandler, WorkspaceExportConsoleLogsHandler, WorkspaceMenuSyncHandler, WorkspaceReportLoadResultHandler } from "./handlers/workspaceAction";
 import {
     DevModeFullscreenGetHandler,
@@ -27,6 +28,7 @@ import {
     DevModeResolveAssetUrlHandler,
     DevModeResolveImageAssetUrlHandler,
     DevModeForwardBlueprintDebugEventHandler,
+    DevModeForwardStoryRowHandler,
 } from "./handlers/devModeAction";
 import {
     DevModeSaveDeleteHandler,
@@ -50,9 +52,11 @@ import {
 import { PluginPermissionGrantHandler, PluginPermissionPromptLaunchHandler } from "./handlers/pluginPermissionAction";
 import {
     PluginApproveHandler,
+    PluginInstallFromRegistryHandler,
     PluginInstallLocalHandler,
     PluginListHandler,
     PluginLocaleListHandler,
+    PluginRegistryFetchHandler,
     PluginReportLoadErrorHandler,
     PluginRevokeHandler,
     PluginRuntimeListHandler,
@@ -60,6 +64,10 @@ import {
     PluginUninstallHandler,
     PluginWorkspaceListHandler,
 } from "./handlers/pluginManagerAction";
+import {
+    UITemplateFetchBundleHandler,
+    UITemplateRegistryFetchHandler,
+} from "./handlers/uiTemplateAction";
 import {
     BlueprintPersistenceGetAllHandler,
     BlueprintPersistenceGetValueHandler,
@@ -117,6 +125,8 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new WorkspaceLaunchHandler(),
         new WorkspaceOpenRecentHandler(),
         new WorkspaceSelectFolderHandler(),
+        new PsdOpenHandler(),
+        new PsdBakeHandler(),
         new WorkspaceCloseHandler(),
         new WorkspaceExportProjectPackageHandler(),
         new WorkspaceImportProjectPackageHandler(),
@@ -133,6 +143,7 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new DevModeFullscreenSetHandler(),
         new DevModeOpenBlueprintInWorkspaceHandler(),
         new DevModeForwardBlueprintDebugEventHandler(),
+        new DevModeForwardStoryRowHandler(),
         new DevModeResolveAssetUrlHandler(),
         new DevModeResolveImageAssetUrlHandler(),
         new DevModeSaveWriteHandler(),
@@ -172,6 +183,10 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new PluginRuntimeListHandler(),
         new PluginReportLoadErrorHandler(),
         new PluginLocaleListHandler(),
+        new PluginRegistryFetchHandler(),
+        new PluginInstallFromRegistryHandler(),
+        new UITemplateRegistryFetchHandler(),
+        new UITemplateFetchBundleHandler(),
 
         // Actor-aware privileged facade handlers
         new PrivilegedFsCallHandler(),
@@ -183,6 +198,7 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new FsStatHandler(),
         new FsListHandler(),
         new FsDetailsHandler(),
+        new FsDirectorySizeHandler(),
         new FsRequestReadHandler(),
         new FsRequestWriteHandler(),
         new FsEnsureRegularFileHandler(),

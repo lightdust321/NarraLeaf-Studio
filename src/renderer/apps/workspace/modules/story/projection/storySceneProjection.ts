@@ -180,6 +180,12 @@ function projectBlockLine(
             const label = block.payload.branch === "else" ? "else" : `${block.payload.branch} ${formatCondition(block.payload.condition, scene, document)}`;
             return { text: `${indent}/${label}`, editable: false, prefix: "" };
         }
+        if (block.payload.control === "label") {
+            return { text: `${indent}/label ${block.payload.name}`.trimEnd(), editable: false, prefix: "" };
+        }
+        if (block.payload.control === "goto") {
+            return { text: `${indent}/goto ${block.payload.targetLabel}`.trimEnd(), editable: false, prefix: "" };
+        }
         return { text: `${indent}/condition`, editable: false, prefix: "" };
     }
     if (block.kind === "jump") {
@@ -248,7 +254,10 @@ function formatAction(payload: StoryActionPayload, scene: StoryScene, document?:
         return `/background ${payload.assetId ?? payload.color ?? ""}`.trimEnd();
     }
     if (payload.action === "character") {
-        return `/character ${payload.operation}${payload.characterId ? ` ${payload.characterId}` : payload.objectName ? ` ${payload.objectName}` : ""}`;
+        const subject = payload.characterId ? ` ${payload.characterId}` : payload.objectName ? ` ${payload.objectName}` : "";
+        // The new label is the whole of a rename, so it rides the projected line like a text's content.
+        const suffix = payload.operation === "setName" && payload.displayName ? ` ${payload.displayName}` : "";
+        return `/character ${payload.operation}${subject}${suffix}`;
     }
     if (payload.action === "audio") {
         return `/audio ${payload.operation}${payload.objectName ? ` ${payload.objectName}` : payload.assetId ? ` ${payload.assetId}` : ""}`;
@@ -277,13 +286,38 @@ function formatAction(payload: StoryActionPayload, scene: StoryScene, document?:
     if (payload.action === "video") {
         return `/video ${payload.operation} ${payload.objectName}`.trimEnd();
     }
+    if (payload.action === "vfx") {
+        return `/vfx ${payload.operation} ${payload.objectName}`.trimEnd();
+    }
     if (payload.action === "nvl") {
         return "/nvl";
     }
     if (payload.action === "blueprint") {
         return "/blueprint";
     }
+    if (payload.action === "camera") {
+        const amount = payload.operation === "zoom" ? payload.zoom
+            : payload.operation === "rotate" ? payload.rotation
+                : payload.operation === "darken" ? payload.darkness
+                    : undefined;
+        return `/camera ${payload.operation}${amount === undefined ? "" : ` ${amount}`}`;
+    }
     return `/effect ${payload.effect}`;
+}
+
+/**
+ * One-line rendering of a branch condition, as the text projection shows it.
+ *
+ * Exported because the scene-flow map labels its branch edges with the same string: two surfaces
+ * describing the same `if` must not word it two ways, and the alternative (a second formatter next
+ * to the graph) drifts the moment a condition kind is added.
+ */
+export function formatStoryConditionSummary(
+    condition: StoryConditionRef | undefined,
+    scene: StoryScene,
+    document?: StoryDocument,
+): string {
+    return formatCondition(condition, scene, document);
 }
 
 function formatCondition(condition: StoryConditionRef | undefined, scene: StoryScene, document?: StoryDocument): string {

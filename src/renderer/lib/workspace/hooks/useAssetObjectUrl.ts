@@ -6,6 +6,10 @@ import { AssetsService } from "@/lib/workspace/services/core/AssetsService";
 import { AssetType, AssetData } from "@/lib/workspace/services/assets/assetTypes";
 import { getInterface } from "@/lib/app/bridge";
 import { resolveDevModeSavePreviewImageUrl } from "@/lib/ui-editor/runtime/devModeSavePreviewAssets";
+import {
+    isCharacterAvatarAssetId,
+    resolveCharacterAvatarAssetUrl,
+} from "@/lib/ui-editor/runtime/characterAvatarAssets";
 import { resolveGameRuntimeAssetUrl } from "@/lib/ui-editor/runtime/gameRuntimeBridge";
 
 interface AssetObjectUrlState {
@@ -33,6 +37,24 @@ export function useAssetObjectUrl(assetId?: string | null) {
         error: null,
     });
     const urlRef = useRef<string | null>(null);
+    /**
+     * Bumped when this asset's bytes are replaced. Everything downstream of this hook — story rows,
+     * character variants, widget fills — addresses the asset by id, and the id survives a
+     * replacement, so without a second key the effect below would never re-run and every one of them
+     * would keep the pre-replacement picture until the tab was remounted.
+     */
+    const [contentGeneration, setContentGeneration] = useState(0);
+
+    useEffect(() => {
+        if (!assetsService || !assetId) {
+            return;
+        }
+        return assetsService.getEvents().on("updated", asset => {
+            if (asset.id === assetId) {
+                setContentGeneration(generation => generation + 1);
+            }
+        });
+    }, [assetsService, assetId]);
 
     useEffect(() => {
         if (!assetId) {
@@ -60,6 +82,25 @@ export function useAssetObjectUrl(assetId?: string | null) {
                 metadata: null,
                 loading: false,
                 error: null,
+            });
+            return;
+        }
+
+        // A dialog avatar the mounted compile already resolved. This has to come before every
+        // other arm: it is the swap that must not flash, and in Dev Mode the ordinary arm costs
+        // two IPC hops. A synthetic (baked) avatar id stops here either way - it has no record in
+        // the asset library, so falling through would spend that round trip only to be told so.
+        const avatarUrl = resolveCharacterAvatarAssetUrl(assetId);
+        if (avatarUrl || isCharacterAvatarAssetId(assetId)) {
+            if (urlRef.current) {
+                URL.revokeObjectURL(urlRef.current);
+                urlRef.current = null;
+            }
+            setState({
+                url: avatarUrl,
+                metadata: null,
+                loading: false,
+                error: avatarUrl ? null : `Avatar is not available in this session: ${assetId}`,
             });
             return;
         }
@@ -194,7 +235,7 @@ export function useAssetObjectUrl(assetId?: string | null) {
         return () => {
             cancelled = true;
         };
-    }, [assetId, assetsService]);
+    }, [assetId, assetsService, contentGeneration]);
 
     useEffect(() => {
         return () => {

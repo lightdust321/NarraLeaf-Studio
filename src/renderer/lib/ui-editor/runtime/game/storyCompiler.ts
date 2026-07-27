@@ -1,40 +1,43 @@
 import {
+    BlurDissolve,
     Character,
     Condition,
     Control,
+    Darkness,
     DevTools,
     Dissolve,
     FadeIn,
     Image,
     Lambda,
     Layer,
-    MaskTransition,
+    Mask,
     Menu,
     Narrator,
     Pause,
     Persistent,
+    Push,
+    Reveal,
     Scene,
     Script,
     Sound,
     Story,
     Text,
+    TextEvent,
+    ThroughColor,
     Transform,
+    Vfx,
     Video,
     Word,
 } from "narraleaf-react";
+import type { MaskPattern } from "narraleaf-react";
 import { blink, vignette } from "narraleaf-react/built-in";
-import {
-    Blinds,
-    BlurDissolve,
-    Slide,
-    SoftIris,
-    SoftWipe,
-    ThroughColor,
-    type BlindsOrientation,
-    type ThroughColorPattern,
-    type WipeDirection,
-} from "./transitions/customImageTransitions";
 import type { DevModeCharacterSummary } from "@shared/types/devMode";
+import type { DialogAvatarResolverContext } from "narraleaf-react";
+import { resolvePoseAssetId, resolveTagSelection } from "@shared/utils/characterVariant";
+import {
+    characterAvatarKeyFromTags,
+    resolveCharacterAvatarAssetId,
+} from "@shared/utils/characterAvatar";
 import type {
     StoryActionPayload,
     StoryAnimationAsset,
@@ -45,15 +48,17 @@ import type {
     StoryAnimationTrackProperty,
     StoryBlock,
     StoryBlockId,
-    StoryCharacterVariantSelection,
+    StoryCharacterTagSelection,
     StoryConditionRef,
     StoryControlPayload,
     StoryDisplayableTargetRef,
     StoryDocument,
     StoryExpr,
     StoryExpression,
+    StoryInlineEvent,
     StoryInterpolationRef,
     StoryLayerRef,
+    StoryRichRun,
     StoryLiteralValue,
     StoryScene,
     StorySceneId,
@@ -68,8 +73,10 @@ import type {
 } from "@shared/types/story";
 import {
     collectStoryExpressionVariables,
+    duplicateSceneLabels,
     isStoryExpressionEvaluable,
     layerActionTargetRef,
+    sceneLabelNames,
     resolveDisplayableTargetRef,
     resolveStoryLayerRef,
     savedVariableDefs,
@@ -78,14 +85,21 @@ import {
     storyVariableRefKey,
 } from "@shared/types/story";
 import type { StoryExpressionReader } from "@shared/utils/storyExpressionEval";
-import { evaluateStoryExpression, isTruthy, toDisplayString } from "@shared/utils/storyExpressionEval";
+import { evaluateStoryExpression, isTruthy, strictEquals, toDisplayString } from "@shared/utils/storyExpressionEval";
 import type { BlueprintDocument } from "@shared/types/blueprint/document";
+import type { PersistentVariableRuntimeTable } from "@shared/types/variables/registry";
+import {
+    buildMergedPersistentView,
+    mergedPersistentStorageKeys,
+    type MergedPersistentView,
+} from "@shared/variables/mergedPersistentView";
 import type { GameLocalizationBundle } from "@shared/types/localization";
 import { resolveLocaleChain } from "@shared/types/localization";
 import type { GameVoiceBundle } from "@shared/types/voice";
 import { parseTranslatedText } from "@shared/utils/localizationText";
 import {
     boolProp,
+    characterStageName,
     getCharacterStageObjectName,
     getInlineTransformProps as getInlineTransformPropsShared,
     getPresetPosition,
@@ -137,6 +151,37 @@ function collectPersistentDefaults(document: StoryDocument): Record<string, Stor
         }
     }
     return defaults;
+}
+
+/**
+ * Every declared persistent variable's storage key - the set a persistent reference is validated
+ * against (bible §3.3). Persistent variables come from two authoring surfaces until the project-level
+ * registry lands: story `//persis` declaration rows and the blueprint document's own persistent
+ * variables. Both key host persistence by `storageKey`, so the reference (also keyed by storageKey)
+ * checks membership here; a miss is an undeclared variable and gets the same diagnostic as a missing
+ * scene/saved one.
+ */
+/**
+ * The merged persistent view for a compile: the registry (blueprint-declared, baked into the bundle)
+ * unioned with the story `/persis` declaration rows (WI-3). Reference validation reads its storage
+ * keys; a display name declared in both surfaces is reported as a collision diagnostic.
+ */
+function collectPersistentView(document: StoryDocument, persistentVariables?: PersistentVariableRuntimeTable): MergedPersistentView {
+    return buildMergedPersistentView(
+        Object.values(persistentVariables ?? {}),
+        Object.values(storyPersistentDefs(document)),
+    );
+}
+
+function pushPersistentNameCollisionDiagnostics(diagnostics: NlrStoryCompileDiagnostic[], view: MergedPersistentView): void {
+    for (const collision of view.nameCollisions) {
+        pushDiagnostic(
+            diagnostics,
+            "warning",
+            undefined,
+            `Persistent variable "${collision.name}" is declared in both the variable registry and a story row; references are ambiguous.`,
+        );
+    }
 }
 
 /**
@@ -267,7 +312,34 @@ export type CompiledNlrStory = {
     storyId: string;
     sceneId: string;
     actionIdBindings: NlrActionIdBinding[];
+    /**
+     * Storable namespace holding every "saved" (editor: Var) variable, resolved via
+     * {@link DevTools.getNamespaceName} so hosts read live values without depending on the engine's
+     * namespace-prefix convention. Empty when the compiled story has no saved namespace.
+     */
+    savedNamespaceName: string;
+    /**
+     * Per-scene Storable namespace holding that scene's "scene" (editor: Local) variables, keyed by
+     * Studio scene id. A scene-local namespace only exists while its scene is the active one at
+     * runtime (it is re-seeded on entry and removed on exit).
+     */
+    sceneLocalNamespaceNames: Record<string, string>;
     diagnostics: NlrStoryCompileDiagnostic[];
+    /**
+     * The live NLR `Character` per Studio characterId, as this compile built them. Instances are
+     * valid only within this compile — a recompile mints new ones — so a host must resolve through
+     * the current session's `compiled` and never capture them.
+     */
+    characters: Map<string, Character>;
+    /**
+     * Dialog-avatar URL → the asset id it came from.
+     *
+     * The engine resolves an avatar to a *URL* (that is what an `<img>` takes), but a blueprint pin
+     * carries an `ImageAsset`, which is an asset id. This is the inverse of the resolution the
+     * compiler just performed, and it is kept deliberately narrow: only avatar URLs are in it, so
+     * it can never turn an arbitrary stage image back into an id.
+     */
+    avatarAssetIdByUrl: Map<string, string>;
     /** Per-scene element registries, keyed by scene id (normalized object name → element). */
     sceneElements?: Record<string, CompiledSceneElements>;
     /** Continuous stage previews only: why the compiled playback tail ends. */
@@ -289,6 +361,8 @@ export type StagePreviewCompileInput = {
     animations?: Record<string, StoryAnimationAsset>;
     resolveAssetUrl?: CompileInput["resolveAssetUrl"];
     blueprintDocument?: BlueprintDocument;
+    /** M-VAR: persistent variable registry table, baked into the bundle; replaces the old blueprint-doc field. */
+    persistentVariables?: PersistentVariableRuntimeTable;
     persistence?: StoryPersistenceBridge;
     /**
      * Fires synchronously once the pre-posed stage state has been fully applied (elements
@@ -329,6 +403,12 @@ type SceneCompileContext = {
     previewEncounteredJump?: { blockId: StoryBlockId; targetSceneId: StorySceneId };
     characters: Map<string, Character>;
     characterSummaries: Map<string, DevModeCharacterSummary>;
+    /** Dialog-avatar lookups resolved to URLs, per character. Built on first portrait binding. */
+    characterAvatars?: Map<string, CompiledCharacterAvatars>;
+    /** Inverse of every avatar resolution this compile performed (url → asset id). */
+    avatarAssetIdByUrl: Map<string, string>;
+    /** Stage sprites already registered as portraits, so a second row does not register them twice. */
+    boundPortraits?: WeakSet<Image>;
     /** Single NLR Persistent (Storable-backed, per-save) holding all "saved" variables. */
     savedPersistent: Persistent<Record<string, StoryLiteralValue>>;
     /** Scene-scope declaration table of this scene (variableId → def), scanned once per compile. */
@@ -337,6 +417,10 @@ type SceneCompileContext = {
     savedVariables: Record<string, StorySavedVariableDefinition>;
     /** Story-declared persistent defaults (storageKey → default), the fallback for host reads. */
     persistentDefaults: Record<string, StoryLiteralValue>;
+    /** Every declared persistent storage key (story rows + registry), for reference validation. */
+    persistentKeys: Set<string>;
+    /** M-VAR registry table (id → def), baked into the bundle; used to compile blueprint persistent GET/SET. */
+    persistentVariables: PersistentVariableRuntimeTable;
     /** App-level persistent bridge (shared with UI blueprints); absent outside Dev Mode host. */
     persistence?: StoryPersistenceBridge;
     /** Blueprint document for compiling story-action blueprints referenced by this scene. */
@@ -351,6 +435,7 @@ type SceneCompileContext = {
     texts: Map<string, Text>;
     layers: Map<string, Layer>;
     videos: Map<string, Video>;
+    vfx: Map<string, Vfx>;
     sounds: Map<string, Sound>;
     animations: Map<string, StoryAnimationAsset>;
     resolveAssetUrl: Required<CompileInput>["resolveAssetUrl"];
@@ -368,6 +453,8 @@ type CompileInput = {
     resolveAssetUrl?: (assetId: string, assetType?: StoryAssetKind) => Promise<string | null | undefined> | string | null | undefined;
     /** Blueprint document; enables Story Action Blueprints and shared Persistent resolution. */
     blueprintDocument?: BlueprintDocument;
+    /** M-VAR: persistent variable registry table, baked into the bundle; replaces the old blueprint-doc field. */
+    persistentVariables?: PersistentVariableRuntimeTable;
     /** App-level persistent bridge (shared with UI blueprints); from the Dev Mode scope-store bridge. */
     persistence?: StoryPersistenceBridge;
     /** Game localization (bundle payload + current-locale getter); see {@link StoryLocalizationRuntime}. */
@@ -409,7 +496,11 @@ export function createEmptyCompiledNlrStory(): CompiledNlrStory {
         scenes: { [EMPTY_SCENE_ID]: nlrScene },
         storyId: EMPTY_STORY_ID,
         sceneId: EMPTY_SCENE_ID,
+        characters: new Map(),
+        avatarAssetIdByUrl: new Map(),
         actionIdBindings: [],
+        savedNamespaceName: "",
+        sceneLocalNamespaceNames: {},
         diagnostics: [],
     };
 }
@@ -425,6 +516,7 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
     const actionIdBindings: NlrActionIdBinding[] = [];
     const sceneElements: Record<string, CompiledSceneElements> = {};
     const characters = new Map<string, Character>();
+    const avatarAssetIdByUrl = new Map<string, string>();
     const characterSummaries = new Map((input.characters ?? []).map(character => [character.id, character]));
     const animations = new Map(Object.entries(input.animations ?? {}));
     const assetUrlCache = new Map<string, string | null>();
@@ -454,6 +546,10 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
     }
     const savedPersistent = nlrStory.createPersistent(SAVED_PERSISTENT_NAMESPACE, savedDefaults);
     const persistentDefaults = collectPersistentDefaults(input.document);
+    const persistentVariables = input.persistentVariables ?? {};
+    const persistentView = collectPersistentView(input.document, persistentVariables);
+    const persistentKeys = mergedPersistentStorageKeys(persistentView);
+    pushPersistentNameCollisionDiagnostics(diagnostics, persistentView);
     const localization = input.localization ? createSceneLocalizationResolver(input.localization) : undefined;
 
     for (const scene of Object.values(input.document.scenes)) {
@@ -471,10 +567,13 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
             allScenes,
             characters,
             characterSummaries,
+            avatarAssetIdByUrl,
             savedPersistent,
             sceneVariables: sceneVariableDefs(scene),
             savedVariables,
             persistentDefaults,
+            persistentKeys,
+            persistentVariables,
             persistence: input.persistence,
             blueprintDocument: input.blueprintDocument,
             localization,
@@ -484,6 +583,7 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
             texts: new Map(),
             layers: new Map(),
             videos: new Map(),
+            vfx: new Map(),
             sounds: new Map(),
             animations,
             resolveAssetUrl,
@@ -519,9 +619,12 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
             diagnostics,
             characters,
             characterSummaries,
+            avatarAssetIdByUrl,
             savedPersistent,
             savedVariables,
             persistentDefaults,
+            persistentKeys,
+            persistentVariables,
             animations,
             resolveAssetUrl,
             assetUrlCache,
@@ -532,6 +635,11 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         : allScenes[input.sceneId];
     nlrStory.entry(nlrEntryScene);
 
+    const sceneLocalNamespaceNames: Record<string, string> = {};
+    for (const [sceneId, nlrScene] of Object.entries(allScenes)) {
+        sceneLocalNamespaceNames[sceneId] = DevTools.getNamespaceName(nlrScene.local);
+    }
+
     return {
         story: nlrStory,
         scene: nlrEntryScene,
@@ -539,7 +647,11 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         storyId: input.document.id,
         sceneId: entryScene.id,
         actionIdBindings,
+        savedNamespaceName: DevTools.getNamespaceName(savedPersistent),
+        sceneLocalNamespaceNames,
         diagnostics,
+        characters,
+        avatarAssetIdByUrl,
         sceneElements,
     };
 }
@@ -560,9 +672,12 @@ async function buildLaunchEntryScene(params: {
     diagnostics: NlrStoryCompileDiagnostic[];
     characters: Map<string, Character>;
     characterSummaries: Map<string, DevModeCharacterSummary>;
+    avatarAssetIdByUrl: Map<string, string>;
     savedPersistent: Persistent<Record<string, StoryLiteralValue>>;
     savedVariables: Record<string, StorySavedVariableDefinition>;
     persistentDefaults: Record<string, StoryLiteralValue>;
+    persistentKeys: Set<string>;
+    persistentVariables: PersistentVariableRuntimeTable;
     animations: Map<string, StoryAnimationAsset>;
     resolveAssetUrl: Required<CompileInput>["resolveAssetUrl"];
     assetUrlCache: Map<string, string | null>;
@@ -603,10 +718,13 @@ async function buildLaunchEntryScene(params: {
         previewSingleScene: false,
         characters: params.characters,
         characterSummaries: params.characterSummaries,
+        avatarAssetIdByUrl: params.avatarAssetIdByUrl,
         savedPersistent: params.savedPersistent,
         sceneVariables: sceneVariableDefs(scene),
         savedVariables: params.savedVariables,
         persistentDefaults: params.persistentDefaults,
+        persistentKeys: params.persistentKeys,
+        persistentVariables: params.persistentVariables,
         persistence: input.persistence,
         blueprintDocument: input.blueprintDocument,
         localization: params.localization,
@@ -620,6 +738,7 @@ async function buildLaunchEntryScene(params: {
         texts: new Map(),
         layers: new Map(),
         videos: new Map(),
+        vfx: new Map(),
         sounds: new Map(),
         animations: params.animations,
         resolveAssetUrl,
@@ -649,6 +768,12 @@ async function buildLaunchEntryScene(params: {
                 src: src ?? undefined,
                 initialProps: snapshotPoseProps(record),
             });
+            // A pre-posed character is on stage before any row of its own runs, so its portrait has
+            // to be registered here too - otherwise a row-precise launch shows the speaker with no
+            // avatar until they next enter or change expression.
+            if (record.source?.type === "character") {
+                await bindCharacterPortrait(ctx, record.source.characterId, image);
+            }
             registrations.push({ element: image, layer });
         } else {
             const text = getText(ctx, record.objectName, {
@@ -676,6 +801,10 @@ async function buildLaunchEntryScene(params: {
     // One synchronous injection step: register the pre-posed elements and apply built-in-singleton props.
     const backgroundProps = snapshot.backgroundProps;
     const builtinLayerProps = snapshot.builtinLayerProps;
+    // The stage camera is a story-level singleton pre-posed exactly like the built-in layers: its pan/
+    // zoom/rotate settle instantly here so a launch that starts after a `/camera zoom` opens on the
+    // real shot, not a neutral one. Its darkness rides the residual-effects pass below.
+    const cameraProps = snapshot.camera?.props ?? {};
     statements.push(Script.execute(((scriptCtx: ScriptCtx) => {
         for (const registration of registrations) {
             DevTools.registerDisplayable(scriptCtx.gameState, registration.element as any, launchScene, registration.layer ?? null);
@@ -688,6 +817,9 @@ async function buildLaunchEntryScene(params: {
         }
         if (Object.keys(builtinLayerProps.displayableLayer).length > 0) {
             DevTools.setDisplayableTransformProps(scriptCtx.gameState, launchScene.displayableLayer as any, builtinLayerProps.displayableLayer);
+        }
+        if (Object.keys(cameraProps).length > 0) {
+            DevTools.setDisplayableTransformProps(scriptCtx.gameState, nlrStory.camera as any, cameraProps);
         }
     }) as any));
 
@@ -703,6 +835,10 @@ async function buildLaunchEntryScene(params: {
         }
     }
     statements.push(...await compileSnapshotEffects(ctx, launchScene.background, snapshot.backgroundEffects));
+    // Camera darkness settles through the same `darken(d, 0)` channel `/camera darken` uses.
+    if (snapshot.camera) {
+        statements.push(...await compileSnapshotEffects(ctx, nlrStory.camera, snapshot.camera.effects));
+    }
 
     // Play the real story forward from the target row, following jumps into the other scenes.
     const plan = collectStoryPlaybackPlan(scene, launch.targetBlockId, { followJumps: true });
@@ -774,6 +910,8 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         backgroundSrc ? { background: backgroundSrc } : undefined,
     );
 
+    const previewPersistentView = collectPersistentView(input.document, input.persistentVariables);
+    pushPersistentNameCollisionDiagnostics(diagnostics, previewPersistentView);
     const ctx: SceneCompileContext = {
         document: input.document,
         nlrStory,
@@ -783,10 +921,13 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         previewSingleScene: true,
         characters: new Map(),
         characterSummaries,
+        avatarAssetIdByUrl: new Map(),
         savedPersistent,
         sceneVariables: sceneVariableDefs(scene),
         savedVariables,
         persistentDefaults: collectPersistentDefaults(input.document),
+        persistentKeys: mergedPersistentStorageKeys(previewPersistentView),
+        persistentVariables: input.persistentVariables ?? {},
         persistence: input.persistence,
         blueprintDocument: input.blueprintDocument,
         sceneFnCatalog: collectSceneStoryActionFns({
@@ -798,6 +939,7 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         texts: new Map(),
         layers: new Map(),
         videos: new Map(),
+        vfx: new Map(),
         sounds: new Map(),
         animations,
         resolveAssetUrl,
@@ -827,6 +969,12 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
                 src: src ?? undefined,
                 initialProps: snapshotPoseProps(record),
             });
+            // A pre-posed character is on stage before any row of its own runs, so its portrait has
+            // to be registered here too - otherwise a row-precise launch shows the speaker with no
+            // avatar until they next enter or change expression.
+            if (record.source?.type === "character") {
+                await bindCharacterPortrait(ctx, record.source.characterId, image);
+            }
             registrations.push({ element: image, layer });
         } else {
             const text = getText(ctx, record.objectName, {
@@ -936,7 +1084,11 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         storyId: input.document.id,
         sceneId: scene.id,
         actionIdBindings,
+        savedNamespaceName: DevTools.getNamespaceName(savedPersistent),
+        sceneLocalNamespaceNames: { [scene.id]: DevTools.getNamespaceName(previewScene.local) },
         diagnostics,
+        characters: ctx.characters,
+        avatarAssetIdByUrl: ctx.avatarAssetIdByUrl,
         sceneElements: { [scene.id]: { images: ctx.images, texts: ctx.texts, layers: ctx.layers } },
         playbackStop,
     };
@@ -1001,7 +1153,7 @@ async function resolveSnapshotImageSource(ctx: SceneCompileContext, record: Stag
     if (source.type === "color") {
         return source.color;
     }
-    return resolveCharacterImageUrl(ctx, source.characterId, source.formName, source.variants, blockId);
+    return resolveCharacterImageUrl(ctx, source.characterId, source.pose, blockId);
 }
 
 /** Re-apply a snapshot record's residual effects as instant (duration 0) statements. */
@@ -1042,7 +1194,21 @@ async function createNlrScenes(input: {
 }): Promise<Record<string, Scene>> {
     const scenes: Record<string, Scene> = {};
     const voices = input.voiceIdMap && Object.keys(input.voiceIdMap).length > 0 ? input.voiceIdMap : undefined;
+    // Two scenes with the same runtime name share one `Scene.local` namespace, so their scene-local
+    // variables would silently read and write each other's values. The name keys the namespace
+    // (`DevTools.getNamespaceName`), so a collision is a real data hazard, not cosmetic (bible §3.3).
+    const namesSeen = new Set<string>();
     for (const scene of Object.values(input.document.scenes)) {
+        const runtimeName = scene.runtimeName || scene.name || scene.id;
+        if (namesSeen.has(runtimeName)) {
+            pushDiagnostic(
+                input.diagnostics,
+                "error",
+                undefined,
+                `Two scenes share the name "${runtimeName}"; their scene-local variables would collide. Rename one.`,
+            );
+        }
+        namesSeen.add(runtimeName);
         const background = await resolveSceneInitialBackground({
             scene,
             resolveAssetUrl: input.resolveAssetUrl,
@@ -1057,7 +1223,7 @@ async function createNlrScenes(input: {
             config.voices = voices;
         }
         scenes[scene.id] = new Scene(
-            scene.runtimeName || scene.name || scene.id,
+            runtimeName,
             Object.keys(config).length > 0 ? config : undefined,
         );
     }
@@ -1099,6 +1265,13 @@ async function compileBlock(ctx: SceneCompileContext, blockId: string): Promise<
         return [];
     }
 
+    // A disabled row (schema v7) is compiled out — with its whole subtree, since returning here never
+    // recurses into its children — and it is not an error (unlike `invalid`): the author chose to skip
+    // it, so at runtime it simply does not exist.
+    if (block.disabled) {
+        return [];
+    }
+
     if (block.kind === "nodeAction") {
         if (block.payload.action === "choice") {
             return compileChoice(ctx, block);
@@ -1126,6 +1299,9 @@ async function compileBlock(ctx: SceneCompileContext, blockId: string): Promise<
         if (block.payload.control === "conditionBranch") {
             diagnostic(ctx, "warning", block.id, "Condition branch is outside of a condition container.");
             return compileBlockList(ctx, block.childrenIds);
+        }
+        if (block.payload.control === "label" || block.payload.control === "goto") {
+            return compileLabelControl(ctx, block, block.payload);
         }
         return compileControlGroup(ctx, block);
     }
@@ -1214,16 +1390,17 @@ async function compilePreviewTargetOwnStatements(ctx: SceneCompileContext, block
 async function compileNodeAction(ctx: SceneCompileContext, block: Extract<StoryBlock, { kind: "nodeAction" }>): Promise<NlrStatement[]> {
     if (block.payload.action === "narration") {
         const segment = block.payload.text;
-        if (!segment.value.trim() && !segmentHasInterpolation(segment)) {
+        if (!segment.value.trim() && !segmentHasInterpolation(segment) && !segmentHasEvent(segment)) {
             return [];
         }
         const voiceConfig = voiceConfigForLine(ctx, segment.textId);
-        return [recordStatement(ctx, Narrator.say(buildLocalizedSentencePrompt(ctx, segment, block.id) as any, voiceConfig as any), block, segment.textId)];
+        const eventMap = await resolveSegmentEvents(ctx, segment, block.id);
+        return [recordStatement(ctx, Narrator.say(buildLocalizedSentencePrompt(ctx, segment, block.id, eventMap) as any, voiceConfig as any), block, segment.textId)];
     }
 
     if (block.payload.action === "dialogue") {
         const text = block.payload.text.value;
-        if (!text.trim() && !segmentHasInterpolation(block.payload.text)) {
+        if (!text.trim() && !segmentHasInterpolation(block.payload.text) && !segmentHasEvent(block.payload.text)) {
             return [];
         }
         const character = getCharacter(ctx, block.payload.characterId, block.payload.speakerName);
@@ -1245,15 +1422,16 @@ async function compileNodeAction(ctx: SceneCompileContext, block: Extract<StoryB
             config.pause = block.payload.pauseAfter;
         }
         const sayConfig = Object.keys(config).length > 0 ? (config as any) : undefined;
-        return [recordStatement(ctx, character.say(buildLocalizedSentencePrompt(ctx, block.payload.text, block.id) as any, sayConfig), block, block.payload.text.textId)];
+        const eventMap = await resolveSegmentEvents(ctx, block.payload.text, block.id);
+        return [recordStatement(ctx, character.say(buildLocalizedSentencePrompt(ctx, block.payload.text, block.id, eventMap) as any, sayConfig), block, block.payload.text.textId)];
     }
 
     return [];
 }
 
 /** Build an NLR sentence prompt from a text segment: a plain string, or Word/Pause tokens. */
-function buildSentencePrompt(segment: StoryTextSegment, ctx: SceneCompileContext, blockId: string): string | unknown[] {
-    return buildSentenceParts(segment, ctx, blockId).prompt;
+function buildSentencePrompt(segment: StoryTextSegment, ctx: SceneCompileContext, blockId: string, eventMap?: Map<StoryRichRun, TextEvent>): string | unknown[] {
+    return buildSentenceParts(segment, ctx, blockId, eventMap).prompt;
 }
 
 /**
@@ -1264,6 +1442,7 @@ function buildSentenceParts(
     segment: StoryTextSegment,
     ctx: SceneCompileContext,
     blockId: string,
+    eventMap?: Map<StoryRichRun, TextEvent>,
 ): { prompt: string | unknown[]; interpolationWords: unknown[] } {
     if (!segment.rich || segment.rich.length === 0) {
         return { prompt: segment.value, interpolationWords: [] };
@@ -1273,6 +1452,17 @@ function buildSentenceParts(
     for (const run of segment.rich) {
         if ("pause" in run) {
             prompt.push(run.pause === true ? new Pause() : Pause.wait(run.pause));
+            continue;
+        }
+        if ("event" in run) {
+            // Reveal-time event token (zero-width, like Pause). It was resolved asynchronously by the
+            // caller (asset URLs) into a TextEvent; an unresolvable event was already diagnosed and is
+            // simply omitted here. It contributes no `{n}` placeholder, so interpolation indices stay
+            // aligned.
+            const event = eventMap?.get(run);
+            if (event) {
+                prompt.push(event);
+            }
             continue;
         }
         if ("interpolation" in run) {
@@ -1301,13 +1491,18 @@ function buildSentenceParts(
  * source-language prompt when no translation applies. Untranslated segments keep
  * their plain compiled form - zero overhead.
  */
-function buildLocalizedSentencePrompt(ctx: SceneCompileContext, segment: StoryTextSegment, blockId: string): string | unknown[] {
-    const { prompt, interpolationWords } = buildSentenceParts(segment, ctx, blockId);
+function buildLocalizedSentencePrompt(ctx: SceneCompileContext, segment: StoryTextSegment, blockId: string, eventMap?: Map<StoryRichRun, TextEvent>): string | unknown[] {
+    const { prompt, interpolationWords } = buildSentenceParts(segment, ctx, blockId, eventMap);
     const localization = ctx.localization;
     if (!localization || !localization.hasTranslation(segment.textId)) {
         return prompt;
     }
     const textId = segment.textId;
+    // KNOWN LIMITATION (Pause family): a translated line is rebuilt from the translation string, which
+    // carries only text and `{n}` interpolation placeholders. Zero-width reveal-time tokens - inline
+    // `Pause`s and inline events (`TextEvent`) - have no placeholder in the translation, so they are
+    // dropped from the translated rendering and survive only in the source-language prompt above. Not
+    // fixed here: recovering them needs a token-preserving translation format. See the migration report.
     const resolveDynamic = () => {
         const target = localization.resolve(textId);
         if (target === null) {
@@ -1325,6 +1520,91 @@ function segmentHasInterpolation(segment: StoryTextSegment): boolean {
     return Boolean(segment.rich?.some(run => "interpolation" in run));
 }
 
+/** True when a segment carries an inline reveal-time event run (so an empty plain value is intentional). */
+function segmentHasEvent(segment: StoryTextSegment): boolean {
+    return Boolean(segment.rich?.some(run => "event" in run));
+}
+
+/**
+ * Pre-resolve every inline event run in a segment into an engine `TextEvent`. Asset URLs (the
+ * expression's character image and the optional SE) resolve asynchronously, so this runs before the
+ * synchronous {@link buildSentenceParts}. An event that cannot be resolved is diagnosed and omitted
+ * (its run maps to nothing), leaving the surrounding text intact.
+ */
+async function resolveSegmentEvents(
+    ctx: SceneCompileContext,
+    segment: StoryTextSegment,
+    blockId: string,
+): Promise<Map<StoryRichRun, TextEvent>> {
+    const map = new Map<StoryRichRun, TextEvent>();
+    if (!segment.rich) {
+        return map;
+    }
+    for (const run of segment.rich) {
+        if (!("event" in run)) {
+            continue;
+        }
+        const event = await compileEventRun(ctx, run.event, blockId);
+        if (event) {
+            map.set(run, event);
+        }
+    }
+    return map;
+}
+
+/** Compile one inline event descriptor into a `TextEvent`, or null when nothing usable resolves. */
+async function compileEventRun(
+    ctx: SceneCompileContext,
+    event: StoryInlineEvent,
+    blockId: string,
+): Promise<TextEvent | null> {
+    let sound: Sound | undefined;
+    if (event.sound?.assetId) {
+        const url = await resolveAsset(ctx, event.sound.assetId, "audio", blockId);
+        if (url) {
+            sound = Sound.sound(url);
+        } else {
+            diagnostic(ctx, "warning", blockId, "Inline event: sound asset not found; sound skipped.");
+        }
+    }
+
+    if (event.expression) {
+        const { characterId, pose, tags } = event.expression;
+        if (!characterId) {
+            diagnostic(ctx, "warning", blockId, "Inline event: expression has no character; expression skipped.");
+        } else {
+            // A layered character switches by tag, which `TextEventAppearance` accepts alongside a
+            // src — and the tags stay partial here for the same reason a `/face` row's do.
+            const layeredTags = ctx.characterSummaries.get(characterId)?.appearance.kind === "layered"
+                ? Object.values(tags ?? {})
+                : null;
+            const src: string | string[] | null = layeredTags?.length
+                ? layeredTags
+                : await resolveCharacterImageUrl(ctx, characterId, pose, blockId);
+            if (src) {
+                // Address the portrait through the shared stage-name rule, exactly as the character's
+                // `/show` does (see `characterStageName`). An expression run carries only a characterId,
+                // so a character shown under a custom stage `objectName` is not reachable from here - and
+                // must not silently swap a phantom off-stage image. Require the target to already be on
+                // stage (a prior `/show` registered it) and warn with the family message otherwise, so a
+                // missed swap is diagnosed rather than lost. Do NOT seed a src: the appearance only
+                // switches when the token is revealed, not at line start.
+                const name = characterStageName(characterId);
+                const image = ctx.images.get(normalizeObjectName(name));
+                if (image) {
+                    return TextEvent.expression(image, src, sound ? { sound } : undefined);
+                }
+                diagnostic(ctx, "warning", blockId, `Inline event: character "${characterId}" is not on stage (show it before this line; a character shown under a custom stage name cannot be targeted by an inline expression); expression skipped.`);
+            } else {
+                diagnostic(ctx, "warning", blockId, `Inline event: character image source not found for ${characterId}.`);
+            }
+        }
+    }
+
+    // No (usable) expression: fall back to a sound-only event when an SE resolved.
+    return sound ? TextEvent.sound(sound) : null;
+}
+
 /**
  * Assemble the shared compile input for a scene's Story Action Blueprints - used by both block-level
  * actions (compiled to a `Script`) and inline interpolations (evaluated synchronously). Callers must
@@ -1337,6 +1617,7 @@ function buildStoryActionScriptInput(
 ): CompileStoryActionScriptInput {
     return {
         blueprintDocument: ctx.blueprintDocument as BlueprintDocument,
+        persistentVariables: ctx.persistentVariables,
         blueprintId,
         nlrScene: ctx.nlrScene,
         sceneFnCatalog: ctx.sceneFnCatalog,
@@ -1422,12 +1703,16 @@ function buildInterpolationWord(
     }
     // Persistent (app-level): a dynamic word reading the shared host snapshot synchronously,
     // falling back to the story-declared default while the host has never stored a value.
+    if (!ctx.persistentKeys.has(target.variableId)) {
+        diagnostic(ctx, "warning", blockId, "Persistent variable not found; interpolation skipped.");
+        return null;
+    }
     const persistence = ctx.persistence;
     if (!persistence) {
         diagnostic(ctx, "warning", blockId, "Persistent variables require Dev Mode host persistence; interpolation skipped.");
         return null;
     }
-    const storageKey = target.storageKey;
+    const storageKey = target.variableId;
     const persistentDefaults = ctx.persistentDefaults;
     return applyInterpolationWordMarks(new Word(((() => {
         const stored = persistence.get(storageKey);
@@ -1524,6 +1809,10 @@ async function compileStoryAction(ctx: SceneCompileContext, block: Extract<Story
         return compileVideoAction(ctx, block, payload);
     }
 
+    if (payload.action === "vfx") {
+        return compileVfxAction(ctx, block, payload);
+    }
+
     if (payload.action === "screenEffect") {
         const options = {
             duration: payload.durationMs,
@@ -1540,7 +1829,58 @@ async function compileStoryAction(ctx: SceneCompileContext, block: Extract<Story
         return [recordStatement(ctx, chain, block)];
     }
 
+    if (payload.action === "camera") {
+        return compileCameraAction(ctx, block, payload);
+    }
+
     return [];
+}
+
+/** Lower bound on camera zoom: 0 or a negative scale is not a shot, it is a broken transform. */
+const MIN_CAMERA_ZOOM = 0.05;
+
+/** A finite number, or the neutral fallback - a NaN reaching a Transform prop silently kills the whole animation. */
+function finiteOr(value: number | undefined, fallback: number): number {
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * `story.camera` - the one stage camera, addressed straight off the compile context's story.
+ *
+ * Every numeric input is clamped here rather than trusted from the payload: the engine's `Darkness`
+ * does not clamp, so a `darkness` of 2 compiles to `brightness(-1)` and silently produces no visible
+ * change at all (the 0.16.1 defect that made this rule). The same reasoning covers zoom, where 0 or a
+ * negative value is not a shot the author meant.
+ */
+function compileCameraAction(
+    ctx: SceneCompileContext,
+    block: StoryBlock,
+    payload: Extract<StoryActionPayload, { action: "camera" }>,
+): NlrStatement[] {
+    const camera = ctx.nlrStory.camera;
+    const duration = Math.max(0, finiteOr(payload.durationMs, 0));
+    const easing = payload.easing as any;
+    switch (payload.operation) {
+        case "pan": {
+            const position = getPresetPosition("custom", {
+                xalign: payload.position?.xalign ?? 0.5,
+                yalign: payload.position?.yalign ?? 0.5,
+                ...(payload.position?.xoffset !== undefined ? { xoffset: payload.position.xoffset } : {}),
+                ...(payload.position?.yoffset !== undefined ? { yoffset: payload.position.yoffset } : {}),
+            });
+            return [recordStatement(ctx, camera.pan(position as any, duration, easing), block)];
+        }
+        case "zoom":
+            return [recordStatement(ctx, camera.zoom(Math.max(MIN_CAMERA_ZOOM, finiteOr(payload.zoom, 1)), duration, easing), block)];
+        case "rotate":
+            return [recordStatement(ctx, camera.rotate(finiteOr(payload.rotation, 0), duration, easing), block)];
+        case "darken":
+            return [recordStatement(ctx, camera.darken(Math.min(1, Math.max(0, finiteOr(payload.darkness, 0))), duration, easing), block)];
+        case "reset":
+            return [recordStatement(ctx, camera.reset(duration, easing), block)];
+        default:
+            return [];
+    }
 }
 
 async function compileCharacterStageAction(
@@ -1551,8 +1891,16 @@ async function compileCharacterStageAction(
     const name = getCharacterStageObjectName(payload);
     const statements: NlrStatement[] = [];
 
+    // The only operation that addresses the Character record rather than its portrait: it renames the
+    // speaker label from this row on ("？？？" → the real name), so it needs no image and no transform.
+    if (payload.operation === "setName") {
+        const character = getCharacter(ctx, payload.characterId);
+        return [recordStatement(ctx, character.setName(payload.displayName ?? ""), block)];
+    }
+
     if (payload.operation === "exit") {
         const image = getImage(ctx, name, { autoFit: true });
+        await bindCharacterPortrait(ctx, payload.characterId, image);
         const chain = compileDisplayableOperation(image, "hide", payload.transform ?? { preset: "fadeOut", durationMs: 250 }, ctx, block.id);
         if (chain) statements.push(recordStatement(ctx, chain, block));
         return statements;
@@ -1560,20 +1908,49 @@ async function compileCharacterStageAction(
 
     if (payload.operation === "move") {
         const image = getImage(ctx, name, { autoFit: true });
+        await bindCharacterPortrait(ctx, payload.characterId, image);
         const chain = compileDisplayableOperation(image, "transform", payload.transform, ctx, block.id);
         if (chain) statements.push(recordStatement(ctx, chain, block));
         return statements;
     }
 
+    // A layered character is one Image built from its whole stack; what a row changes is the tags,
+    // never the src. `enter` resolves the selection out to every axis because it has to pose the
+    // whole character; `expression` sends only the axes the row touched, so switching the mood
+    // leaves the outfit exactly as an earlier row put it.
+    const layeredSrc = payload.assetId ? null : await resolveCharacterLayeredSrc(ctx, payload.characterId, block.id);
+    if (layeredSrc) {
+        const appearance = ctx.characterSummaries.get(payload.characterId!)?.appearance;
+        const image = getImage(ctx, name, { autoFit: true, src: layeredSrc as never });
+        await bindCharacterPortrait(ctx, payload.characterId, image);
+        const selection = payload.operation === "enter"
+            ? resolveTagSelection(appearance, payload.tags)
+            : payload.tags ?? {};
+        const tags = Object.values(selection);
+        if (payload.operation === "enter") {
+            const chain = image.char(tags as never).show(createShowTransform(payload.transform, ctx, block.id) as any);
+            statements.push(recordStatement(ctx, chain, block));
+            return statements;
+        }
+        if (tags.length === 0) {
+            diagnostic(ctx, "warning", block.id, `Expression for ${payload.characterId || name} selects no tag; nothing changes.`);
+            return statements;
+        }
+        const chain = image.char(tags as never, createTransition(payload.transition, ctx, block.id) as any);
+        statements.push(recordStatement(ctx, chain, block));
+        return statements;
+    }
+
     const src = payload.assetId
         ? await resolveAsset(ctx, payload.assetId, "image", block.id)
-        : await resolveCharacterImageUrl(ctx, payload.characterId, payload.formName, payload.variants, block.id);
+        : await resolveCharacterImageUrl(ctx, payload.characterId, payload.pose, block.id);
     if (!src) {
         diagnostic(ctx, "warning", block.id, `Character image source not found for ${payload.characterId || name}.`);
         return statements;
     }
 
     const image = getImage(ctx, name, { autoFit: true, src });
+    await bindCharacterPortrait(ctx, payload.characterId, image);
     if (payload.operation === "enter") {
         // An entering character has no prior image to transition from, so `enter` never uses a
         // transition - its entrance is driven entirely by the show transform. (A transition only
@@ -1735,7 +2112,89 @@ async function compileVideoAction(
     if (payload.operation === "play") {
         return [recordStatement(ctx, video.play(), block)];
     }
+    if (payload.operation === "pause") {
+        return [recordStatement(ctx, video.pause(), block)];
+    }
+    if (payload.operation === "resume") {
+        return [recordStatement(ctx, video.resume(), block)];
+    }
+    if (payload.operation === "stop") {
+        return [recordStatement(ctx, video.stop(), block)];
+    }
+    if (payload.operation === "seek") {
+        // The engine seeks in SECONDS; the payload stores milliseconds like every other time in this
+        // document. A negative position is not a frame, so it floors at the start of the clip.
+        return [recordStatement(ctx, video.seek(Math.max(0, finiteOr(payload.timeMs, 0)) / 1000), block)];
+    }
     return [];
+}
+
+/**
+ * `vfx` - the full-screen ambience overlay. Shaped like `compileVideoAction`, not like the displayable
+ * ops, because a `Vfx` is an `Actionable`: it has `show`/`hide`/`pause`/`resume`/`setPlaybackRate` and
+ * nothing else. `create` both constructs it and registers the name the later rows address.
+ */
+async function compileVfxAction(
+    ctx: SceneCompileContext,
+    block: StoryBlock,
+    payload: Extract<StoryActionPayload, { action: "vfx" }>,
+): Promise<NlrStatement[]> {
+    const vfx = await getVfx(ctx, payload, block.id);
+    if (!vfx) {
+        return [];
+    }
+    // A create shows the overlay: the row an author writes to "put petals on screen" must put them on
+    // screen, exactly as `/image` and `/video` do.
+    const fade = { duration: Math.max(0, finiteOr(payload.durationMs, 0)), ease: payload.easing as any };
+    switch (payload.operation) {
+        case "create":
+        case "show":
+            return [recordStatement(ctx, vfx.show(fade as any), block)];
+        case "hide":
+            return [recordStatement(ctx, vfx.hide(fade as any), block)];
+        case "pause":
+            return [recordStatement(ctx, vfx.pause(), block)];
+        case "resume":
+            return [recordStatement(ctx, vfx.resume(), block)];
+        case "setRate":
+            // A rate of 0 freezes the loop, which is what `pause` is for; a negative one is not a speed.
+            return [recordStatement(ctx, vfx.setPlaybackRate(Math.max(0, finiteOr(payload.rate, 1))), block)];
+        default:
+            return [];
+    }
+}
+
+async function getVfx(
+    ctx: SceneCompileContext,
+    payload: Extract<StoryActionPayload, { action: "vfx" }>,
+    blockId: string,
+): Promise<Vfx | null> {
+    const name = normalizeObjectName(payload.objectName);
+    const existing = ctx.vfx.get(name);
+    if (existing) {
+        return existing;
+    }
+    if (!payload.assetId) {
+        diagnostic(ctx, "warning", blockId, `Ambience effect "${name}" has no clip.`);
+        return null;
+    }
+    const url = await resolveAsset(ctx, payload.assetId, "video", blockId);
+    if (!url) {
+        return null;
+    }
+    const vfx = new Vfx({
+        src: url,
+        ...(payload.blendMode ? { blendMode: payload.blendMode } : {}),
+        ...(payload.opacity !== undefined ? { opacity: Math.min(1, Math.max(0, finiteOr(payload.opacity, 1))) } : {}),
+        ...(payload.loop !== undefined ? { loop: payload.loop } : {}),
+        ...(payload.fit ? { fit: payload.fit } : {}),
+        ...(payload.zIndex !== undefined ? { zIndex: payload.zIndex } : {}),
+        // A rate on the CREATE row is the loop's resting speed - and the only one that survives a save,
+        // since the engine does not persist a runtime `setPlaybackRate`.
+        ...(payload.rate !== undefined ? { playbackRate: Math.max(0, finiteOr(payload.rate, 1)) } : {}),
+    });
+    ctx.vfx.set(name, vfx);
+    return vfx;
 }
 
 async function compileChoice(ctx: SceneCompileContext, block: Extract<StoryBlock, { kind: "nodeAction" }>): Promise<NlrStatement[]> {
@@ -1744,7 +2203,8 @@ async function compileChoice(ctx: SceneCompileContext, block: Extract<StoryBlock
     }
     const choiceBlocks = block.childrenIds
         .map(childId => ctx.scene.blocks[childId])
-        .filter((child): child is Extract<StoryBlock, { kind: "nodeAction" }> => child?.kind === "nodeAction" && child.payload.action === "choiceOption");
+        // A disabled option is compiled out like any other disabled row — the menu never offers it.
+        .filter((child): child is Extract<StoryBlock, { kind: "nodeAction" }> => child?.kind === "nodeAction" && child.payload.action === "choiceOption" && !child.disabled);
 
     if (choiceBlocks.length === 0) {
         diagnostic(ctx, "warning", block.id, "Choice has no options.");
@@ -1777,7 +2237,8 @@ async function compileChoice(ctx: SceneCompileContext, block: Extract<StoryBlock
 async function compileCondition(ctx: SceneCompileContext, block: Extract<StoryBlock, { kind: "control" }>): Promise<NlrStatement[]> {
     const branches = block.childrenIds
         .map(childId => ctx.scene.blocks[childId])
-        .filter((child): child is Extract<StoryBlock, { kind: "control" }> => child?.kind === "control" && child.payload.control === "conditionBranch");
+        // A disabled branch is compiled out — the condition behaves as if that branch were never written.
+        .filter((child): child is Extract<StoryBlock, { kind: "control" }> => child?.kind === "control" && child.payload.control === "conditionBranch" && !child.disabled);
 
     const firstBranch = branches.find(branch => branch.payload.control === "conditionBranch" && branch.payload.branch !== "else");
     if (!firstBranch || firstBranch.payload.control !== "conditionBranch") {
@@ -1805,6 +2266,51 @@ async function compileCondition(ctx: SceneCompileContext, block: Extract<StoryBl
     }
 
     return [recordStatement(ctx, chain, block)];
+}
+
+/**
+ * `label` and `goto` - the in-scene play head, and the two ways an author can break it.
+ *
+ * Both faults are diagnosed HERE rather than left to the engine, because both make the engine's own
+ * `Story.build` throw: the author would get a build failure with no row to blame. `error` (not
+ * `warning`) is deliberate - a production build refuses on error diagnostics, which is exactly the
+ * outcome wanted, only reported against the row that caused it.
+ *
+ * Labels are matched by NAME, scene-scoped, so the same name may recur in another scene; the checks
+ * read the one shared scan (`listSceneLabels`) the command line's completion reads, so a name the
+ * editor offered can never be a name the compile then rejects.
+ */
+function compileLabelControl(
+    ctx: SceneCompileContext,
+    block: Extract<StoryBlock, { kind: "control" }>,
+    payload: Extract<StoryControlPayload, { control: "label" | "goto" }>,
+): NlrStatement[] {
+    if (payload.control === "label") {
+        const name = payload.name.trim();
+        if (!name) {
+            diagnostic(ctx, "error", block.id, "Label has no name.");
+            return [];
+        }
+        // The first declaration is the one that stands, so only the later rows are faulted.
+        if (duplicateSceneLabels(ctx.scene).some(duplicate => duplicate.blockId === block.id)) {
+            diagnostic(ctx, "error", block.id, `Label "${name}" is declared more than once in this scene.`);
+            return [];
+        }
+        return [recordStatement(ctx, Control.label(name), block)];
+    }
+
+    const target = payload.targetLabel.trim();
+    if (!target) {
+        diagnostic(ctx, "error", block.id, "Go to has no target label.");
+        return [];
+    }
+    // Exactly, case included - the engine matches a jump against a plain `Map` of declared names, so
+    // a `/goto start` left behind by a label renamed `Start` IS a broken jump and has to be said so.
+    if (!sceneLabelNames(ctx.scene).includes(target)) {
+        diagnostic(ctx, "error", block.id, `Go to target label not found in this scene: ${target}`);
+        return [];
+    }
+    return [recordStatement(ctx, Control.jump(target), block)];
 }
 
 async function compileControlGroup(ctx: SceneCompileContext, block: Extract<StoryBlock, { kind: "control" }>): Promise<NlrStatement[]> {
@@ -1869,7 +2375,12 @@ function getCharacter(ctx: SceneCompileContext, characterId: string | undefined,
     return character;
 }
 
-function getImage(ctx: SceneCompileContext, objectName: string, options?: { layer?: Layer; autoFit?: boolean; src?: string; initialProps?: Record<string, unknown> }): Image {
+/**
+ * `src` is either a url/colour or a layered definition — the engine takes both, and a layered
+ * character's stack has to reach the constructor because an Image's src shape is fixed there. What
+ * a later row changes is the tags, never the src.
+ */
+function getImage(ctx: SceneCompileContext, objectName: string, options?: { layer?: Layer; autoFit?: boolean; src?: string | { layers: unknown[]; defaults: string[] }; initialProps?: Record<string, unknown> }): Image {
     const name = normalizeObjectName(objectName);
     const existing = ctx.images.get(name);
     if (existing) {
@@ -2019,7 +2530,7 @@ function getDisplayable(ctx: SceneCompileContext, name: string, kind?: string): 
 }
 
 const DISPLAYABLE_EFFECT_OPS = new Set([
-    "mask", "clearMask", "clip", "clearClip", "filter", "clearFilter", "darken", "circleReveal", "circleClose", "wipe",
+    "mask", "clearMask", "clip", "clearClip", "filter", "clearFilter", "backdrop", "blend", "darken", "circleReveal", "circleClose", "wipe",
 ]);
 
 function isDisplayableEffectOperation(operation: string): boolean {
@@ -2101,6 +2612,17 @@ async function compileDisplayableEffect(
         }
         case "clearFilter":
             return record(target.clearFilter(options));
+        case "backdrop": {
+            if (!payload.backdropFilter) {
+                diagnostic(ctx, "warning", block.id, "Backdrop effect has no CSS backdrop-filter.");
+                return [];
+            }
+            return record(target.backdrop(payload.backdropFilter, options));
+        }
+        case "blend":
+            // The full CSS type is what the engine takes; only the six curated modes ever reach here
+            // (the inspector offers no others), so "normal" is the safe reset when a payload has none.
+            return record(target.blend(payload.mixBlendMode ?? "normal", options));
         case "darken": {
             if (typeof target.darken !== "function") {
                 diagnostic(ctx, "warning", block.id, "Darken applies to image / character targets only.");
@@ -2257,84 +2779,79 @@ function createTransition(transition: StoryTransitionRef | undefined, ctx: Scene
     }
     const duration = Math.max(0, transition.durationMs ?? 300);
     const easing = transition.easing as any;
-    if (transition.kind === "dissolve") {
-        return new Dissolve(duration, easing);
+    const props = transition.props ?? {};
+
+    switch (transition.kind) {
+        case "dissolve":
+            return new Dissolve({ duration, easing });
+        case "fadeIn":
+            return new FadeIn({ duration, offset: [numberProp(props, "x", 0), numberProp(props, "y", 0)], easing });
+        case "slide":
+            // NLR keeps `TransformDefinitions.WipeDirection` off its public surface, so the literal
+            // union stands in for it - still a checked cast, unlike `as any`.
+            return new Push({ duration, direction: stringProp(props, "direction", "left") as "left" | "right" | "top" | "bottom", easing });
+        case "maskCircle":
+            // Hard-edged iris (feather 0) is the 0.16.0 equivalent of the removed `MaskTransition.circle`.
+            // The old partial from/to radii have no built-in equivalent; the `circle` word never set them.
+            return new Reveal({ duration, easing, pattern: Mask.iris({ center: stringProp(props, "center", "50% 50%"), feather: 0 }) });
+        case "maskWipe":
+            return new Reveal({ duration, easing, pattern: Mask.wipe({ direction: stringProp(props, "direction", "left") as any, feather: 0 }) });
+        case "softWipe":
+            return new Reveal({ duration, easing, pattern: Mask.wipe({ direction: stringProp(props, "direction", "left") as any, feather: numberProp(props, "feather", 12) }) });
+        case "blinds":
+            return new Reveal({ duration, easing, pattern: Mask.blinds({ orientation: stringProp(props, "orientation", "horizontal") as any, slats: numberProp(props, "slats", 8), feather: numberProp(props, "feather", 0) }) });
+        case "softIris":
+            return new Reveal({ duration, easing, pattern: Mask.iris({ center: stringProp(props, "center", "50% 50%"), feather: numberProp(props, "feather", 12), shape: stringProp(props, "shape", "circle") as any }) });
+        case "barnDoor":
+            return new Reveal({ duration, easing, pattern: Mask.barnDoor({ axis: stringProp(props, "axis", "horizontal") as any, feather: numberProp(props, "feather", 12) }) });
+        case "clock":
+            return new Reveal({ duration, easing, pattern: Mask.clock({ center: stringProp(props, "center", "50% 50%"), from: numberProp(props, "from", 0), feather: numberProp(props, "feather", 24), direction: stringProp(props, "direction", "clockwise") as any }) });
+        case "fan":
+            return new Reveal({ duration, easing, pattern: Mask.fan({ blades: numberProp(props, "blades", 4), center: stringProp(props, "center", "50% 50%"), from: numberProp(props, "from", 0), feather: numberProp(props, "feather", 10) }) });
+        case "dots":
+            return new Reveal({ duration, easing, pattern: Mask.dots({ rows: numberProp(props, "rows", 6), cols: numberProp(props, "cols", 10), feather: numberProp(props, "feather", 20), stagger: numberProp(props, "stagger", 0) }) });
+        case "blurDissolve":
+            return new BlurDissolve({ duration, blur: numberProp(props, "blur", 16), easing });
+        case "throughColor":
+            return new ThroughColor({
+                duration,
+                easing,
+                color: stringProp(props, "color", "#000"),
+                hold: numberProp(props, "hold", 30) / 100,
+                ...throughColorPattern(props),
+            });
+        case "darkness":
+            // The incoming image is swapped in at `from` darkness and lifted to `to` - so the default
+            // pair (1 → 0) reads as "the new frame emerges out of black". Clamped here because
+            // `Darkness` does not clamp the way `Image.darken` does: darkness `d` renders as
+            // `brightness(1 - d)`, so an out-of-range value emits invalid CSS that the browser drops
+            // whole - the transition would silently become a no-op rather than saturate.
+            return new Darkness({
+                duration,
+                easing,
+                from: Math.min(1, Math.max(0, numberProp(props, "from", 1))),
+                to: Math.min(1, Math.max(0, numberProp(props, "to", 0))),
+            });
+        default:
+            diagnostic(ctx, "warning", blockId, `Transition "${transition.kind}" is not supported by public NLR imports.`);
+            return undefined;
     }
-    if (transition.kind === "fadeIn") {
-        const props = transition.props ?? {};
-        return new FadeIn(duration, [numberProp(props, "x", 0), numberProp(props, "y", 0)], easing);
+}
+
+/** Map a stored `throughColor` pattern prop to the native `ThroughColor` `pattern`/`inverted` pair. */
+function throughColorPattern(props: Record<string, StoryLiteralValue>): { pattern?: MaskPattern; inverted?: boolean } {
+    switch (stringProp(props, "pattern", "plain")) {
+        case "linear":
+            return { pattern: Mask.wipe({ direction: stringProp(props, "direction", "left") as any, feather: numberProp(props, "feather", 12) }) };
+        case "blinds":
+            return { pattern: Mask.blinds({ orientation: stringProp(props, "orientation", "horizontal") as any, slats: numberProp(props, "slats", 8), feather: numberProp(props, "feather", 0) }) };
+        case "iris":
+            // The old iris pattern covered rim-in - the pattern's inverted orientation.
+            return { pattern: Mask.iris({ center: stringProp(props, "center", "50% 50%"), feather: numberProp(props, "feather", 12) }), inverted: true };
+        default:
+            // "plain" → no pattern: the colour simply fades in and out (flash with hold 0).
+            return {};
     }
-    if (transition.kind === "maskCircle") {
-        const props = transition.props ?? {};
-        return MaskTransition.circle({
-            duration,
-            easing,
-            center: stringProp(props, "center", "50% 50%"),
-            from: numberProp(props, "from", 0),
-            to: numberProp(props, "to", 150),
-        });
-    }
-    if (transition.kind === "maskWipe") {
-        const props = transition.props ?? {};
-        // NOTE: NLR's MaskTransition.wipe `reverse` does not flip the wipe
-        // direction - it wipes the *new* background out to nothing, which (since
-        // setBackground discards the old background) ends on a black frame. It is
-        // never a valid "reveal", so we always reveal (no reverse) here.
-        return MaskTransition.wipe({
-            duration,
-            easing,
-            direction: stringProp(props, "direction", "left") as any,
-        });
-    }
-    if (transition.kind === "softWipe") {
-        const props = transition.props ?? {};
-        return new SoftWipe(
-            duration,
-            stringProp(props, "direction", "left") as WipeDirection,
-            numberProp(props, "feather", 12),
-            easing,
-        );
-    }
-    if (transition.kind === "blinds") {
-        const props = transition.props ?? {};
-        return new Blinds(
-            duration,
-            stringProp(props, "orientation", "horizontal") as BlindsOrientation,
-            numberProp(props, "slats", 8),
-            easing,
-        );
-    }
-    if (transition.kind === "slide") {
-        const props = transition.props ?? {};
-        return new Slide(duration, stringProp(props, "direction", "left") as WipeDirection, easing);
-    }
-    if (transition.kind === "softIris") {
-        const props = transition.props ?? {};
-        return new SoftIris(duration, stringProp(props, "center", "50% 50%"), numberProp(props, "feather", 12), easing);
-    }
-    if (transition.kind === "blurDissolve") {
-        const props = transition.props ?? {};
-        return new BlurDissolve(duration, numberProp(props, "blur", 16), easing);
-    }
-    if (transition.kind === "throughColor") {
-        const props = transition.props ?? {};
-        return new ThroughColor(
-            duration,
-            stringProp(props, "pattern", "plain") as ThroughColorPattern,
-            stringProp(props, "color", "#000"),
-            numberProp(props, "hold", 30) / 100,
-            {
-                direction: stringProp(props, "direction", "left") as WipeDirection,
-                feather: numberProp(props, "feather", 12),
-                orientation: stringProp(props, "orientation", "horizontal") as BlindsOrientation,
-                slats: numberProp(props, "slats", 8),
-                center: stringProp(props, "center", "50% 50%"),
-            },
-            easing,
-        );
-    }
-    diagnostic(ctx, "warning", blockId, `Transition "${transition.kind}" is not supported by public NLR imports yet.`);
-    return undefined;
 }
 
 /**
@@ -2375,11 +2892,18 @@ function resolveVariableSlot(ctx: SceneCompileContext, ref: StoryVariableRef, bl
         }
         return { kind: "storable", namespace: DevTools.getNamespaceName(ctx.savedPersistent), key: def.storageKey };
     }
+    // Existence is checked before host availability: an undeclared persistent variable is a fault the
+    // author must fix regardless of whether Dev Mode host persistence is up (bible §3.3, same diagnostic
+    // as a missing scene/saved variable).
+    if (!ctx.persistentKeys.has(ref.variableId)) {
+        diagnostic(ctx, "warning", blockId, "Persistent variable not found; the assignment was skipped.");
+        return null;
+    }
     if (!ctx.persistence) {
         diagnostic(ctx, "warning", blockId, "Persistent variables require Dev Mode host persistence and were skipped.");
         return null;
     }
-    return { kind: "host", key: ref.storageKey };
+    return { kind: "host", key: ref.variableId };
 }
 
 /**
@@ -2443,13 +2967,18 @@ function setVariable(
         }
         return ctx.savedPersistent.set(def.storageKey, value as any);
     }
-    // Persistent (app-level, host-managed, shared with UI blueprints).
+    // Persistent (app-level, host-managed, shared with UI blueprints). Existence is checked first, so
+    // an undeclared persistent target faults regardless of host availability (bible §3.3).
+    if (!ctx.persistentKeys.has(target.variableId)) {
+        diagnostic(ctx, "warning", blockId, "Persistent variable not found; the assignment was skipped.");
+        return null;
+    }
     const persistence = ctx.persistence;
     if (!persistence) {
         diagnostic(ctx, "warning", blockId, "Persistent variables require Dev Mode host persistence and were skipped.");
         return null;
     }
-    const storageKey = target.storageKey;
+    const storageKey = target.variableId;
     return Script.execute(() => {
         void persistence.set(storageKey, value);
     });
@@ -2528,7 +3057,11 @@ function conditionToLambda(ctx: SceneCompileContext, condition: StoryConditionRe
     }
     const target = condition.target;
     if (target.scope === "persistent") {
-        return persistentCondition(ctx, target.storageKey, condition.operator, condition.value);
+        if (!ctx.persistentKeys.has(target.variableId)) {
+            diagnostic(ctx, "warning", blockId, "Persistent variable not found; condition evaluates false.");
+            return falseCondition;
+        }
+        return persistentCondition(ctx, target.variableId, condition.operator, condition.value);
     }
     let persistent: Persistent<any>;
     let storageKey: string;
@@ -2577,19 +3110,25 @@ function persistentCondition(
         return falseCondition;
     }
     const persistentDefaults = ctx.persistentDefaults;
+    // Structural equality (`strictEquals`), the same rule `/if` expressions use — so a json/array
+    // persistent variable compares by shape, not by reference identity, matching scene/saved conditions
+    // which go through NLR's `persistent.equals()` (bible §3.3). The undefined guard keeps the old
+    // "both absent" behaviour: a not-yet-stored, default-less variable equals only an undefined target.
+    const equals = (a: StoryLiteralValue | undefined, b: StoryLiteralValue | undefined): boolean =>
+        a === undefined || b === undefined ? a === b : strictEquals(a, b);
     return () => {
         const stored = persistence.get(storageKey);
         // Declared persistent rows test against their default until the host first stores a value.
-        const current = stored === undefined ? persistentDefaults[storageKey] : stored;
+        const current = (stored === undefined ? persistentDefaults[storageKey] : stored) as StoryLiteralValue | undefined;
         switch (operator) {
             case "isTrue":
                 return current === true;
             case "isFalse":
                 return current === false;
             case "equals":
-                return current === value;
+                return equals(current, value);
             case "notEquals":
-                return current !== value;
+                return !equals(current, value);
             case "exists":
                 return current !== null && current !== undefined;
             default:
@@ -2602,51 +3141,204 @@ function falseCondition(): boolean {
     return false;
 }
 
+/**
+ * The single image a `preset` character's pose selection resolves to.
+ *
+ * Null when the pose names nothing — deliberately, and unlike the model this replaced, which fell
+ * back to any image the character happened to own and so made a missing differential look like a
+ * working one. Callers turn null into a diagnostic.
+ *
+ * A layered character has no single image; see {@link resolveCharacterLayeredSrc}.
+ */
 async function resolveCharacterImageUrl(
     ctx: SceneCompileContext,
     characterId: string | undefined,
-    formName: string | undefined,
-    variants: StoryCharacterVariantSelection | undefined,
+    pose: string | undefined,
     blockId: string,
 ): Promise<string | null> {
     if (!characterId) {
         return null;
     }
-    const summary = ctx.characterSummaries.get(characterId);
-    const forms = summary?.forms ?? [];
-    const form = forms.find(candidate => candidate.name === formName)
-        ?? forms.find(candidate => candidate.name === summary?.defaultForm)
-        ?? forms[0];
-    if (!form) {
-        return null;
-    }
-    const variantNames = selectCharacterVariantNames(form, variants);
-    for (const variantName of variantNames) {
-        const assetId = form.variantAssets?.[variantName]?.assetId;
-        if (assetId) {
-            return resolveAsset(ctx, assetId, "image", blockId);
-        }
-    }
-    const firstAsset = Object.values(form.variantAssets ?? {}).find(asset => asset.assetId)?.assetId;
-    return firstAsset ? resolveAsset(ctx, firstAsset, "image", blockId) : null;
+    const appearance = ctx.characterSummaries.get(characterId)?.appearance;
+    const assetId = resolvePoseAssetId(appearance, pose);
+    return assetId ? resolveAsset(ctx, assetId, "image", blockId) : null;
 }
 
-function selectCharacterVariantNames(
-    form: NonNullable<DevModeCharacterSummary["forms"]>[number],
-    variants: StoryCharacterVariantSelection | undefined,
-): string[] {
-    if (Array.isArray(variants)) {
-        return variants;
+/**
+ * A layered character's stack as the engine's `src`, or null when the character is not layered (or
+ * has no layer that draws anything).
+ *
+ * Every layer bound to an axis becomes a variants map keyed by tag id. The engine identifies a tag
+ * group by its tag *set*, so all the layers on one axis collapse onto that axis's single group —
+ * which is exactly what makes one `char(["angry"])` move the brows and the mouth together, and why
+ * the appearance model keeps each bound layer's option map complete.
+ */
+async function resolveCharacterLayeredSrc(
+    ctx: SceneCompileContext,
+    characterId: string | undefined,
+    blockId: string,
+): Promise<{ layers: (string | null | Record<string, string | null>)[]; defaults: string[] } | null> {
+    const appearance = characterId ? ctx.characterSummaries.get(characterId)?.appearance : undefined;
+    if (appearance?.kind !== "layered") {
+        return null;
     }
-    const selected: string[] = [];
-    for (const group of form.groups ?? []) {
-        const explicit = variants?.[group.name];
-        const fallback = group.defaultVariant ?? group.variants?.[0]?.name;
-        if (explicit || fallback) {
-            selected.push(explicit || fallback);
+
+    const layers: (string | null | Record<string, string | null>)[] = [];
+    for (const layer of appearance.layers) {
+        if (layer.hidden) continue;
+        if (!layer.axisId) {
+            const url = layer.assetId ? await resolveAsset(ctx, layer.assetId, "image", blockId) : null;
+            if (url) {
+                layers.push(url);
+            }
+            continue;
+        }
+        const axis = appearance.axes.find(candidate => candidate.id === layer.axisId);
+        if (!axis || axis.tags.length === 0) continue;
+        const variants: Record<string, string | null> = {};
+        for (const tag of axis.tags) {
+            const assetId = layer.options?.[tag.id] ?? null;
+            variants[tag.id] = assetId ? await resolveAsset(ctx, assetId, "image", blockId) : null;
+        }
+        layers.push(variants);
+    }
+    if (layers.length === 0) {
+        return null;
+    }
+
+    // A default naming a group no layer emitted is a tag the engine has never heard of, and it
+    // rejects the whole image for it.
+    const emitted = new Set(
+        layers.flatMap(layer => (typeof layer === "object" && layer !== null ? Object.keys(layer) : [])),
+    );
+    const defaults = Object.values(resolveTagSelection(appearance, undefined)).filter(tagId => emitted.has(tagId));
+    return { layers, defaults };
+}
+
+/**
+ * Everything the dialog-avatar resolver can possibly answer with, resolved to URLs up front.
+ *
+ * The resolver runs inside the dialog's own render and cannot await anything, so nothing may be
+ * resolved lazily. Resolving it all here is also what makes the avatars preloadable — see
+ * {@link bindCharacterPortrait}.
+ */
+type CompiledCharacterAvatars = {
+    /** Avatar key → avatar image URL. */
+    byKey: Map<string, string>;
+    /** Pose sprite URL → pose id: how a preset character's current differential is read back. */
+    poseByUrl: Map<string, string>;
+    /** Shown when no differential resolves an avatar (off-stage, or nothing baked for this look). */
+    fallback: string | null;
+};
+
+async function compileCharacterAvatars(
+    ctx: SceneCompileContext,
+    summary: DevModeCharacterSummary,
+): Promise<CompiledCharacterAvatars> {
+    // Not a block id: avatar assets belong to the character, not to any one row. Diagnostics about
+    // them should point at the character, and `resolveSnapshotImageSource` already sets the
+    // precedent of passing a non-block label here.
+    const blockId = `avatar:${summary.id}`;
+    const byKey = new Map<string, string>();
+    const poseByUrl = new Map<string, string>();
+
+    // Only keys with an entry are worth resolving: a key with neither a bake nor an override
+    // resolves to the character default, which `fallback` already holds.
+    for (const key of Object.keys(summary.appearance.avatars ?? {})) {
+        const assetId = resolveCharacterAvatarAssetId(summary, key);
+        const url = assetId ? await resolveAsset(ctx, assetId, "image", blockId) : null;
+        if (url && assetId) {
+            byKey.set(key, url);
+            ctx.avatarAssetIdByUrl.set(url, assetId);
         }
     }
-    return selected;
+
+    if (summary.appearance.kind === "preset") {
+        for (const pose of summary.appearance.poses) {
+            const url = pose.assetId ? await resolveAsset(ctx, pose.assetId, "image", blockId) : null;
+            // Two poses sharing one sprite are indistinguishable at runtime - the engine reports a
+            // src, not a pose. First wins; their avatars would have to picture the same thing anyway.
+            if (url && !poseByUrl.has(url)) {
+                poseByUrl.set(url, pose.id);
+            }
+        }
+    }
+
+    const defaultAvatarAssetId = summary.defaultAvatarAssetId?.trim();
+    const fallback = defaultAvatarAssetId
+        ? await resolveAsset(ctx, defaultAvatarAssetId, "image", blockId)
+        : null;
+    if (fallback && defaultAvatarAssetId) {
+        ctx.avatarAssetIdByUrl.set(fallback, defaultAvatarAssetId);
+    }
+    return { byKey, poseByUrl, fallback };
+}
+
+/**
+ * Turn the engine's report of what the character is currently wearing into an avatar URL.
+ *
+ * The two kinds report differently, because they *are* different: a preset character has one src
+ * and the engine hands back that URL; a layered one has no single src (`Image.getSrcURL` returns
+ * null for it) and the engine hands back the active tags instead.
+ */
+function resolveCompiledAvatar(
+    summary: DevModeCharacterSummary,
+    avatars: CompiledCharacterAvatars,
+    context: Pick<DialogAvatarResolverContext, "currentSrc" | "tags">,
+): string | null {
+    const key = summary.appearance.kind === "layered"
+        ? characterAvatarKeyFromTags(summary.appearance, context.tags)
+        : context.currentSrc
+            ? avatars.poseByUrl.get(context.currentSrc) ?? null
+            : null;
+    return (key ? avatars.byKey.get(key) : undefined) ?? avatars.fallback;
+}
+
+/**
+ * Register a character's stage sprite as an NLR portrait and install its dialog-avatar resolver.
+ *
+ * This is the whole of "which differential is the speaker wearing right now". The engine finds the
+ * character's topmost *visible* portrait and hands the resolver that image's live state, so the
+ * answer survives undo, load and skip — which a Studio-side mirror of the story's rows would not,
+ * for exactly the reasons the Is Speaking plan documented about `onCharacterPrompt`.
+ *
+ * A character with no summary (an unnamed temp speaker) is skipped: it has no appearance to key an
+ * avatar on, and `getCharacter` hands those a name-keyed instance that outlives no differential.
+ */
+async function bindCharacterPortrait(
+    ctx: SceneCompileContext,
+    characterId: string | undefined,
+    image: Image,
+): Promise<void> {
+    const summary = characterId ? ctx.characterSummaries.get(characterId) : undefined;
+    if (!summary) {
+        return;
+    }
+    const bound = ctx.boundPortraits ?? (ctx.boundPortraits = new WeakSet());
+    if (bound.has(image)) {
+        return;
+    }
+    bound.add(image);
+
+    const cache = ctx.characterAvatars ?? (ctx.characterAvatars = new Map());
+    let avatars = cache.get(summary.id);
+    if (!avatars) {
+        avatars = await compileCharacterAvatars(ctx, summary);
+        cache.set(summary.id, avatars);
+    }
+    const resolved = avatars;
+
+    const character = getCharacter(ctx, summary.id);
+    character.addPortrait(image);
+    character.setAvatar(context => resolveCompiledAvatar(summary, resolved, context));
+
+    // Deliberately NOT registered with `ctx.nlrScene.preloadImage`. That warms `ImageCacheManager`,
+    // which stores a base64 re-encoding and decodes *that*, reachable only through
+    // `cacheManager.get(url)` — which the engine's `<Image>` uses but its `<Avatar>` does not, and
+    // a Studio Image widget certainly does not. Registering avatars there would buy a fetch, a
+    // base64 blowup, a decode and a retained full-resolution bitmap that every consumer then
+    // ignores. The warm that actually helps is keyed to the URL the widget renders and lives in
+    // `characterAvatarAssets.warmAvatarDecode`, run when the session mounts this compile's table.
 }
 
 async function resolveAsset(ctx: SceneCompileContext, assetId: string, assetType: StoryAssetKind, blockId: string): Promise<string | null> {

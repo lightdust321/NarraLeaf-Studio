@@ -24,8 +24,21 @@ export const assets = {
             other: "Delete {count} items?",
         },
         confirmMessage: "Everything inside a selected group is deleted too. This cannot be undone.",
+        /** The delete button in the reference warning — danger-coloured, never the keyboard default. */
+        action: "Delete",
+        /** A delete the service refused after the author had already confirmed it. */
+        failedTitle: "Failed to delete",
     },
-    emptyType: "No {label} yet",
+    /**
+     * Swapping the file behind an asset record. The record keeps its id, so every reference follows;
+     * nothing here should suggest the author has to relink anything.
+     */
+    replace: {
+        confirmTitle: "Replace the contents of {name}?",
+        confirmAction: "Replace",
+        failedTitle: "Failed to replace asset contents",
+        remoteUnsupported: "Remote assets have no local file to replace.",
+    },
     /** Asset category labels, keyed by the `AssetType` enum value. */
     types: {
         image: "Images",
@@ -40,26 +53,66 @@ export const assets = {
         one: "{count} item",
         other: "{count} items",
     },
+    /**
+     * The read-only asset overview page. "Actual" and "If trimmed" are load-bearing: a build still
+     * packages the whole assets directory, and nothing on this page changes that - so no string
+     * here may read as though reference-based trimming were in effect, or as though the second
+     * number were a forecast of what the next build will produce.
+     */
+    overview: {
+        loading: "Reading the asset library…",
+        failed: "Could not read the asset library.",
+        retry: "Try again",
+        section: {
+            library: "Library",
+            packaging: "Packaging",
+            byType: "By type",
+            largest: "Largest",
+            unreferenced: "Unreferenced",
+        },
+        stat: {
+            total: "Total",
+            referenced: "Referenced",
+            unreferenced: "Unreferenced",
+            actual: "Actual",
+            ifTrimmed: "If trimmed",
+            difference: "Difference",
+        },
+        files: {
+            one: "{count} file",
+            other: "{count} files",
+        },
+        uses: {
+            one: "{count} use",
+            other: "{count} uses",
+        },
+        detail: {
+            // The heading over the two addresses this editor invented for its own storage. It is a
+            // noun, not a sentence: the rows under it are a hash and a path, and nothing captions them.
+            storage: "Storage",
+            path: "Path",
+        },
+    },
     view: {
         list: "List view",
         icons: "Icon view",
+        overview: "Overview",
     },
     filter: {
         label: "Filters",
+        // Headings for the filter groups. "Category" is the asset kind (image, audio); "Format" is
+        // the file extension — two different questions that both used to read as "type".
+        category: "Category",
+        usage: "Usage",
+        size: "Size",
+        tags: "Tags",
+        format: "Format",
     },
     actions: {
         copyTooltip: "Copy selected assets or groups",
         cutTooltip: "Cut selected assets or groups",
         pasteTooltip: "Paste assets or groups",
         deleteTooltip: "Delete selected assets or groups",
-    },
-    search: {
-        noResults: "No matching assets found",
-        matchTag: "Tag: {tag}",
-        resultCount: {
-            one: "{count} result",
-            other: "{count} results",
-        },
     },
     list: {
         emptyFiltered: "No assets matched the current filters.",
@@ -82,7 +135,14 @@ export const assets = {
         moveFailedTitle: "Failed to move imported asset",
         fileAccessFailed: "File access grant failed.",
         filePathParsingFailed: "File path parsing failed.",
+        noMatchingFiles: "No matching files were found in the dropped folder.",
         moreFailures: "…and {count} more.",
+        /** The import strip's failure list — files the run could not read, kept for a retry. */
+        failedCount: {
+            one: "{count} file failed",
+            other: "{count} files failed",
+        },
+        retry: "Retry",
         remoteTitle: "Import Remote Asset",
         remoteDescription: "Paste a direct link to the remote asset",
         remoteInvalidUrl: "Please enter a valid URL",
@@ -92,6 +152,7 @@ export const assets = {
         newGroup: "New Group",
         newSubGroup: "New Sub-Group",
         importAssets: "Import Assets…",
+        replaceContent: "Replace File…",
         copyCount: {
             one: "Copy {count} item",
             other: "Copy {count} items",

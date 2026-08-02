@@ -1,6 +1,12 @@
 import type { TranslationKey } from "@shared/i18n";
+import type { DocumentCorruptError } from "@shared/documents/types";
 import { FsRejectErrorCode } from "@shared/types/os";
 import { translate } from "@/lib/i18n";
+import {
+    observeProjectWriteFreeze,
+    observeRefusedWrites,
+    type RefusedWrite,
+} from "@/lib/app/writeFreeze";
 import { Service } from "../Service";
 import { Services, type WorkspaceContext } from "../services";
 import { ConsoleService } from "../core/ConsoleService";
@@ -73,8 +79,13 @@ export class SaveStatusService extends Service<SaveStatusService> {
     private readonly failures = new Map<string, SaveFailure>();
     /** path → notification id, so one failing file raises one toast rather than one per retry. */
     private readonly toasts = new Map<string, string>();
+    /** path → notification id for documents that could not be *read*. See {@link reportUnreadableDocument}. */
+    private readonly corruptToasts = new Map<string, string>();
     private readonly listeners = new Set<() => void>();
     private unobserveWrites: (() => void) | null = null;
+    private unobserveFreeze: (() => void) | null = null;
+    /** The sticky notice for the current frozen stretch, if one has been raised. */
+    private frozenToast: string | null = null;
 
     protected async init(ctx: WorkspaceContext, depend: (services: Service[]) => Promise<void>): Promise<void> {
         const filesystemService = ctx.services.get<FileSystemService>(Services.FileSystem);
@@ -84,15 +95,37 @@ export class SaveStatusService extends Service<SaveStatusService> {
         // otherwise keep reporting into a workspace that is gone.
         this.unobserveWrites?.();
         this.unobserveWrites = filesystemService.observeWrites(outcome => this.handleWriteOutcome(outcome));
+
+        // Subscribed straight to the latch rather than through WorkspaceFreezeService, which depends
+        // on this service to flush before it freezes: routing the report back through it would close
+        // that loop and the service graph rejects a cycle outright.
+        this.unobserveFreeze?.();
+        const unobserveRefusals = observeRefusedWrites(refusal => this.handleRefusedWrite(refusal));
+        const unobserveState = observeProjectWriteFreeze(freeze => {
+            if (!freeze) {
+                this.clearFrozenNotice();
+            }
+        });
+        this.unobserveFreeze = () => {
+            unobserveRefusals();
+            unobserveState();
+        };
+
         this.failures.clear();
         this.toasts.clear();
+        this.corruptToasts.clear();
+        this.frozenToast = null;
     }
 
     public override dispose(): void {
         this.unobserveWrites?.();
         this.unobserveWrites = null;
+        this.unobserveFreeze?.();
+        this.unobserveFreeze = null;
         this.failures.clear();
         this.toasts.clear();
+        this.corruptToasts.clear();
+        this.frozenToast = null;
         this.notifyChanged();
     }
 
@@ -167,6 +200,32 @@ export class SaveStatusService extends Service<SaveStatusService> {
     }
 
     /**
+     * Make every registered saver forget what it owes, and drop the "could not read this document"
+     * notices. Called by `WorkspaceReloadService` before it re-reads the working tree.
+     *
+     * Both halves are statements about bytes that are about to be read again:
+     *
+     *  - A pending write is owed on memory the reload is about to replace. `flushAll` here would be
+     *    the defect this whole mechanism exists to fix, one function earlier - see
+     *    {@link DebouncedSaver.abandon}.
+     *  - An "unreadable" toast names a file we are about to re-read. If it is still corrupt the load
+     *    path raises it again within the same call, so nothing is hidden; if it is not, the author
+     *    stops being warned about a file that is now fine.
+     *
+     * The write-failure table is deliberately left alone: those are paths the disk itself rejected,
+     * which a reload says nothing about, and only a later successful write to the same path is
+     * evidence they recovered.
+     */
+    public async prepareForReload(): Promise<void> {
+        await Promise.allSettled([...this.savers.values()].map(entry => entry.saver.abandon()));
+        for (const [path, id] of [...this.corruptToasts]) {
+            this.corruptToasts.delete(path);
+            this.getNotifications()?.close(id);
+        }
+        this.notifyChanged();
+    }
+
+    /**
      * Retry now instead of waiting out the backoff. Safe to call when nothing is owed.
      *
      * Clears the failure table first, then writes. Anything still broken is re-reported by the
@@ -179,6 +238,102 @@ export class SaveStatusService extends Service<SaveStatusService> {
             this.clearFailure(path, { announce: false });
         }
         await this.flushAll();
+    }
+
+    /**
+     * Report a document that could be read off the disk but not understood.
+     *
+     * This is the read-side counterpart of a failed write, and it goes out on the same two channels
+     * for the same reason: before they existed, a document service that could not parse its file
+     * reached a `console.warn` in a devtools window nobody had open, and the author's first sign of
+     * trouble was an empty panel.
+     *
+     * Deliberately NOT recorded in {@link failures}. That table is the set of writes still owed, it
+     * drives the status bar and {@link retryNow} clears it - none of which is true here. A file we
+     * cannot parse will not become parseable because we tried again, and the one thing that must
+     * not happen is the service treating it as "clean" and writing a default over it.
+     */
+    public reportUnreadableDocument(error: DocumentCorruptError, quarantinePath: string | null): void {
+        this.logStorage("error", translate("workspace.shell.save.consoleUnreadable", {
+            kind: error.kind,
+            path: error.path,
+            reason: error.reason,
+        }));
+        if (quarantinePath) {
+            this.logStorage("error", translate("workspace.shell.save.consoleQuarantined", { path: quarantinePath }));
+        }
+
+        // One toast per document: loading is retried on every project switch and on every panel that
+        // opens the same locale, and a toast per attempt would bury the workspace in duplicates.
+        if (this.corruptToasts.has(error.path)) {
+            return;
+        }
+        const notifications = this.getNotifications();
+        if (!notifications) {
+            return;
+        }
+        const id = notifications.showSticky({
+            type: NotificationType.Error,
+            message: translate("workspace.shell.save.unreadableTitle", { file: fileNameOf(error.path) }),
+            detail: quarantinePath
+                ? translate("workspace.shell.save.unreadableDetailQuarantined", {
+                    reason: error.reason,
+                    path: quarantinePath,
+                })
+                : translate("workspace.shell.save.unreadableDetail", { reason: error.reason }),
+        });
+        this.corruptToasts.set(error.path, id);
+    }
+
+    /**
+     * Report a write the freeze latch refused.
+     *
+     * Deliberately NOT recorded in {@link failures}, for the same reason an unreadable document is
+     * not: that table is the set of writes still owed, it turns the status bar red and
+     * {@link retryNow} replays it. A refused write is owed to nobody - it was aimed at a project the
+     * author is only looking at - and replaying it later is the exact accident this gate exists to
+     * prevent.
+     *
+     * One notice for the whole frozen stretch rather than one per path: a single refused save can be
+     * several refusals (the parent directory, then the file), and an import of fifty assets would
+     * otherwise bury the workspace. The console keeps the per-path record - it is editor state, so
+     * it goes on working while frozen.
+     */
+    private handleRefusedWrite(refusal: RefusedWrite): void {
+        this.logStorage("error", translate("workspace.shell.save.consoleFrozen", {
+            path: refusal.path,
+            reason: refusal.reason.kind,
+        }));
+
+        if (this.frozenToast) {
+            return;
+        }
+        const notifications = this.getNotifications();
+        if (!notifications) {
+            return;
+        }
+        this.frozenToast = notifications.showSticky({
+            type: NotificationType.Warning,
+            message: translate("workspace.shell.save.frozenTitle"),
+            detail: refusal.reason.kind === "revision"
+                ? translate("workspace.shell.save.frozenDetailRevision", {
+                    version: refusal.reason.label ?? refusal.reason.revision,
+                })
+                // A merge gets its own sentence rather than the manual one, because the remedy is
+                // opposite: there is nothing to "unfreeze" - the way out is finishing the merge,
+                // and an author told to unfreeze would look for a control that is not there.
+                : refusal.reason.kind === "merge"
+                    ? translate("workspace.shell.save.frozenDetailMerge")
+                    : translate("workspace.shell.save.frozenDetailManual"),
+        });
+    }
+
+    private clearFrozenNotice(): void {
+        const toastId = this.frozenToast;
+        this.frozenToast = null;
+        if (toastId) {
+            this.getNotifications()?.close(toastId);
+        }
     }
 
     private handleWriteOutcome(outcome: FsWriteOutcome): void {
@@ -290,4 +445,23 @@ export async function registerAutoSaver(
     const saveStatus = ctx.services.get<SaveStatusService>(Services.SaveStatus);
     await depend([saveStatus]);
     saveStatus.register(id, labelKey, saver);
+}
+
+/**
+ * The one line a document service adds to the `corrupt` arm of a load result.
+ *
+ * Swallows its own failures on purpose: this runs on a load path that has already gone wrong, and
+ * the news is the unreadable document, not that the console service was torn down while we were
+ * telling somebody about it.
+ */
+export function reportUnreadableDocument(
+    ctx: WorkspaceContext,
+    result: { error: DocumentCorruptError; quarantinePath: string | null },
+): void {
+    try {
+        ctx.services.get<SaveStatusService>(Services.SaveStatus)
+            .reportUnreadableDocument(result.error, result.quarantinePath);
+    } catch (error) {
+        console.warn("[SaveStatus] could not report an unreadable document", error);
+    }
 }

@@ -70,8 +70,14 @@ function describeType(type: StoryCommandParamType, t: ManualTranslate): string {
             return t(type.allowTemp ? "story.manual.type.characterOrName" : "story.manual.type.character");
         case "characterForm":
             return t("story.manual.type.characterForm");
+        case "puppetName":
+            return t(`story.manual.type.puppet.${type.channel}` as TranslationKey);
+        case "puppetParam":
+            return t("story.manual.type.puppet.param");
         case "scene":
             return t("story.manual.type.scene");
+        case "audioTrack":
+            return t("story.manual.type.audioTrack");
         case "label":
             return t("story.manual.type.label");
         case "variable":
@@ -104,7 +110,7 @@ function describeType(type: StoryCommandParamType, t: ManualTranslate): string {
 function describeNumber(type: Extract<StoryCommandParamType, { kind: "number" }>, t: ManualTranslate): string {
     const base = t(type.integer ? "story.manual.type.integer" : "story.manual.type.number");
     if (type.min !== undefined && type.max !== undefined) {
-        return `${base} ${type.min}–${type.max}`;
+        return `${base} ${type.min}-${type.max}`;
     }
     if (type.min !== undefined) {
         return `${base} ≥ ${type.min}`;

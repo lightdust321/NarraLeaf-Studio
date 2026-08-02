@@ -8,12 +8,12 @@ export const launcher = {
     },
     projects: {
         title: "Projects",
-        newProject: "New Project",
+        // "Add", not "New": the wizard behind this button also unpacks a package and clones from
+        // a server, and neither of those creates anything.
+        addProject: "Add Project",
         openProject: "Open Project",
-        import: "Import",
         recentTitle: "Recent Projects",
         openFolder: "Open Folder",
-        importProject: "Import Project",
         openNamed: "Open {name}",
         search: {
             placeholder: "Search projects",
@@ -24,9 +24,8 @@ export const launcher = {
         moreActions: "More actions",
         moreActionsNamed: "More actions for {name}",
         removeNamedFromRecent: "Remove {name} from recent projects",
-        errorCreate: "Failed to create project.",
+        errorCreate: "Failed to add project.",
         errorOpenFolder: "Failed to open folder.",
-        errorImport: "Failed to import project.",
         // Startup sweep over the recent list - see useMissingRecentProjects.
         missing: {
             reasonFolderMissing: "This project folder was deleted or moved",
@@ -113,7 +112,7 @@ export const launcher = {
         },
     },
     learning: {
-        hint: "Tutorials, examples, and documentation for building with NarraLeaf. Links open in your browser.",
+        hint: "Tutorials, examples and documentation. Links open in your browser.",
         openInBrowser: "Open {name} in your browser",
         categories: {
             tutorials: "Tutorials",

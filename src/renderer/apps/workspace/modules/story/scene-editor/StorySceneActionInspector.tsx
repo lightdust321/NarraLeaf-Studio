@@ -2,13 +2,13 @@ import type {
     StoryActionPayload,
     StoryBlock,
     StoryBlockId,
-    StoryCodePayload,
     StoryConditionRef,
     StoryControlPayload,
     StoryDeclarationPayload,
     StoryDocument,
     StoryDisplayableTargetKind,
     StoryLiteralValue,
+    StoryScene,
     StorySceneId,
     StoryTransitionRef,
     StoryTransformRef,
@@ -23,6 +23,8 @@ import {
     characterStageName,
     isStoryExpressionEvaluable,
     layerActionTargetRef,
+    listScenesInDocumentOrder,
+    normalizeStageObjectName,
     resolveDisplayableTargetRef,
     resolveStoryLayerRef,
     savedVariableDefs,
@@ -30,16 +32,22 @@ import {
     sceneVariableDefs,
 } from "@shared/types/story";
 import { formatStorySecondsValue, storySecondsToMs } from "@shared/utils/storyTime";
+import type { AudioTrackChannel, ProjectAudioTrack } from "@shared/types/audioTrack";
+import { resolveAudioTrack } from "@shared/types/audioTrack";
+import { audioBusStatusLine } from "@/lib/story/audioBusStatus";
+import { useProjectAudioTracks } from "@/lib/story/useProjectAudioTracks";
+import { BGM_OBJECT_NAME } from "./storyCommandValues";
 import { useTranslation } from "@/lib/i18n";
-import type { Translator } from "@shared/i18n";
+import type { Translator, TranslationKey } from "@shared/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Copy, ExternalLink, Image as ImageIcon, Mic, Music, Palette, Play, Square, Trash2, Video } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, ExternalLink, Image as ImageIcon, Mic, Music, Palette, Play, RefreshCw, Square, Trash2, Video } from "lucide-react";
 import { AssetSelector } from "@/apps/workspace/modules/assets/components/AssetSelector";
 import { useWorkspace } from "@/apps/workspace/context";
 import { EnhancedInput } from "@/lib/components/inputs/EnhancedInput";
 import { NumericDraftEnhancedInput } from "@/lib/components/inputs/NumericDraftEnhancedInput";
 import type { Character } from "@/lib/workspace/services/character/Character";
-import { Select, type SelectOption } from "@/lib/components/elements";
+import { isPuppetAppearanceKind } from "@shared/utils/characterAppearanceKinds";
+import { Select, Slider, type SelectOption } from "@/lib/components/elements";
 import { ColorPickerTrigger } from "@/apps/workspace/modules/properties/framework/fields/ColorPickerField";
 import { colorValueToCss, parseColorValue } from "@/apps/workspace/modules/properties/framework/utils/colorUtils";
 import type { ColorValue } from "@/apps/workspace/modules/properties/framework/types";
@@ -50,20 +58,38 @@ import { Services } from "@/lib/workspace/services/services";
 import { LocalBlueprintService } from "@/lib/workspace/services/ui-editor/LocalBlueprintService";
 import { useOpenBlueprintTarget } from "@/apps/workspace/modules/blueprint-lite/hooks/useOpenBlueprintTarget";
 import { StoryActionBlueprintPreviewCard } from "./StoryActionBlueprintPreviewCard";
-import { ConditionEditor } from "./ConditionEditor";
+import { ConditionEditor, EMPTY_EXPRESSION_CONDITION } from "./ConditionEditor";
 import { useAssetObjectUrl } from "@/lib/workspace/hooks/useAssetObjectUrl";
 import { describeBlockSubject, getBlockBadgeInfo } from "./storySceneBlockUtils";
+import { useStoryMotionNames } from "./useStoryMotionNames";
 import { useStoryVoiceState } from "./useStoryVoiceState";
 import { CharacterAppearancePicker } from "./CharacterAppearancePicker";
 import { DisplayableTargetField } from "./DisplayableTargetField";
 import { StoryLayerField } from "./StoryLayerField";
 import { MotionField } from "../../story-motion";
+import { PuppetPreview } from "@/apps/workspace/modules/characters/editors/components/PuppetPreview";
+import { useFreezeGuard } from "@/apps/workspace/components/ui/freezeGuard";
+import {
+    puppetDescribeStatusKey,
+    puppetDescriptionRequestFor,
+    usePuppetDescription,
+} from "@/lib/workspace/hooks/usePuppetDescription";
+import { puppetChoiceOptions } from "@/lib/workspace/services/puppet/puppetDescriptionModel";
+import { CameraActionEditor } from "./CameraActionEditor";
+import {
+    Disclosure,
+    FIELD_LABEL_CLASS,
+    FieldGrid,
+    NumberField,
+    SecondsField,
+    SegToggle,
+    SelectField,
+    Section,
+    easingOptions,
+    type TFunc,
+} from "./inspectorFieldKit";
 
-const FIELD_LABEL_CLASS = "block text-xs font-medium text-fg-muted mb-1";
 const TEXTAREA_CLASS = "w-full resize-none rounded-md border border-edge bg-surface-raised px-3 py-2 text-sm text-fg-muted outline-none transition-colors focus:border-primary/50 disabled:cursor-not-allowed disabled:opacity-50";
-const SELECT_CLASS = "[&>button]:h-9 [&>button]:min-h-[34px] [&>button]:py-0";
-
-type TFunc = Translator["t"];
 
 const variableScopeOptions = (t: TFunc): SelectOption[] => [
     { value: "scene", label: t("storyInspector.variableScope.scene") },
@@ -218,21 +244,6 @@ const transformPresetOptions = (t: TFunc): SelectOption[] => [
     { value: "wipe", label: t("storyInspector.transformPreset.slideReveal") },
 ];
 
-const easingOptions = (t: TFunc): SelectOption[] => [
-    { value: "", label: t("storyInspector.easing.default") },
-    { value: "linear", label: t("storyInspector.easing.linear") },
-    { value: "easeIn", label: t("storyInspector.easing.easeIn") },
-    { value: "easeOut", label: t("storyInspector.easing.easeOut") },
-    { value: "easeInOut", label: t("storyInspector.easing.easeInOut") },
-    { value: "circIn", label: t("storyInspector.easing.circIn") },
-    { value: "circOut", label: t("storyInspector.easing.circOut") },
-    { value: "circInOut", label: t("storyInspector.easing.circInOut") },
-    { value: "backIn", label: t("storyInspector.easing.backIn") },
-    { value: "backOut", label: t("storyInspector.easing.backOut") },
-    { value: "backInOut", label: t("storyInspector.easing.backInOut") },
-    { value: "anticipate", label: t("storyInspector.easing.anticipate") },
-];
-
 const transitionOptions = (t: TFunc): SelectOption[] => [
     { value: "none", label: t("common.none") },
     { value: "dissolve", label: t("storyInspector.transition.dissolve") },
@@ -385,6 +396,7 @@ const audioOperationOptions = (t: TFunc): SelectOption[] => [
     { value: "setVolume", label: t("storyInspector.audioOperation.setVolume") },
     { value: "setRate", label: t("storyInspector.audioOperation.setRate") },
     { value: "muteSound", label: t("storyInspector.audioOperation.muteSound") },
+    { value: "seekSound", label: t("storyInspector.audioOperation.seekSound") },
 ];
 
 const screenEffectOptions = (t: TFunc): SelectOption[] => [
@@ -401,13 +413,6 @@ const branchOptions = (t: TFunc): SelectOption[] => [
     { value: "if", label: t("storyInspector.branch.if") },
     { value: "elseIf", label: t("storyInspector.branch.elseIf") },
     { value: "else", label: t("storyInspector.branch.else") },
-];
-
-// Language names are product / technology proper nouns and are not translated.
-const CODE_LANGUAGE_OPTIONS: SelectOption[] = [
-    { value: "narraleaf", label: "NarraLeaf" },
-    { value: "typescript", label: "TypeScript" },
-    { value: "javascript", label: "JavaScript" },
 ];
 
 export function ActionInspector(props: {
@@ -442,12 +447,44 @@ export function ActionInspector(props: {
         }
         return null;
     }, [assetsService]);
+    const resolveMotionName = useStoryMotionNames();
     const subject = describeBlockSubject(
         block,
         props.characters,
         resolveAssetName,
         props.document.scenes[props.sceneId],
         props.document.scenes,
+        resolveMotionName,
+    );
+    const freeze = useFreezeGuard();
+
+    /**
+     * The read-only clamp for a frozen workspace, and the reason it is one `<fieldset>` rather than
+     * a `freeze.writes()` on each control: this inspector is two and a half thousand lines of
+     * per-action editors - forty-odd `Select`s, the numeric grids, the expression and condition
+     * entries - written by whoever added each action kind, and it reaches the panel WITHOUT going
+     * through `FieldRenderer`, so it had inherited none of the framework's read-only work. Measured
+     * on a frozen project: every field accepted input and every change was discarded on thaw.
+     *
+     * `display: contents` keeps it out of the layout, and per HTML every form control beneath it is
+     * disabled without knowing this exists - including the ones in an action editor written after
+     * this line.
+     *
+     * The two things here that are NOT form controls are exactly the two that should keep working:
+     * `Disclosure` is a `<details>`/`<summary>`, so sections still open, and the blueprint entry
+     * card steps out on its own (see `StoryActionBlueprintPreviewCard`).
+     */
+    const fields = (
+        <InspectorFields
+            block={block}
+            document={props.document}
+            sceneId={props.sceneId}
+            characters={props.characters}
+            onUpdatePayload={props.onUpdatePayload}
+            onSetDialogueCharacter={props.onSetDialogueCharacter}
+            generateTextId={props.generateTextId}
+            onCreateLayer={props.onCreateLayer}
+        />
     );
 
     return (
@@ -474,16 +511,13 @@ export function ActionInspector(props: {
                     <div className="truncate text-xs text-fg-subtle">{subject}</div>
                 </div>
             </div>
-            <InspectorFields
-                block={block}
-                document={props.document}
-                sceneId={props.sceneId}
-                characters={props.characters}
-                onUpdatePayload={props.onUpdatePayload}
-                onSetDialogueCharacter={props.onSetDialogueCharacter}
-                generateTextId={props.generateTextId}
-                onCreateLayer={props.onCreateLayer}
-            />
+            {freeze.frozen ? (
+                <fieldset disabled aria-readonly style={{ display: "contents" }}>
+                    {fields}
+                </fieldset>
+            ) : (
+                fields
+            )}
         </div>
     );
 }
@@ -618,7 +652,7 @@ function InspectorFields(props: {
     }
     if (block.kind === "jump") {
         const payload = block.payload;
-        const sceneOptions = Object.values(props.document.scenes).map(scene => ({
+        const sceneOptions = listScenesInDocumentOrder(props.document).map(scene => ({
             value: scene.id,
             label: scene.name,
         }));
@@ -638,9 +672,6 @@ function InspectorFields(props: {
                 />
             </div>
         );
-    }
-    if (block.kind === "code") {
-        return <CodePayloadFields payload={block.payload} onChange={props.onUpdatePayload} />;
     }
     if (block.kind === "note") {
         return (
@@ -799,28 +830,12 @@ function ActionPayloadFields(props: {
     }
     if (payload.action === "audio") {
         return (
-            <div className="grid grid-cols-1 gap-3">
-                <div className="nl-field-grid">
-                    <SelectField
-                        label={t("storyInspector.field.operation")}
-                        options={audioOperationOptions(t)}
-                        value={payload.operation}
-                        onChange={operation => props.onChange({ ...payload, operation: operation as Extract<StoryActionPayload, { action: "audio" }>["operation"] })}
-                    />
-                    <TextField label={t("storyInspector.audio.soundName")} value={payload.objectName ?? ""} onChange={objectName => props.onChange({ ...payload, objectName })} />
-                    <AssetField
-                        label={payload.operation === "setBgm" ? t("storyInspector.audio.bgmAsset") : t("storyInspector.audio.soundAsset")}
-                        assetType={AssetType.Audio}
-                        assetId={payload.assetId}
-                        onChange={assetId => props.onChange({ ...payload, assetId })}
-                    />
-                    <SecondsField label={t("storyInspector.audio.fade")} value={payload.fadeMs} onChange={fadeMs => props.onChange({ ...payload, fadeMs })} />
-                    <NumberField label={t("storyInspector.audio.volume")} value={payload.volume} onChange={volume => props.onChange({ ...payload, volume })} />
-                    <NumberField label={t("storyInspector.audio.rate")} value={payload.rate} onChange={rate => props.onChange({ ...payload, rate })} />
-                    <CheckboxField label={t("storyInspector.audio.loop")} checked={Boolean(payload.loop)} onChange={loop => props.onChange({ ...payload, loop })} />
-                    <CheckboxField label={t("storyInspector.field.muted")} checked={Boolean(payload.muted)} onChange={muted => props.onChange({ ...payload, muted })} />
-                </div>
-            </div>
+            <AudioActionEditor
+                payload={payload}
+                scene={props.document.scenes[props.sceneId] ?? null}
+                blockId={props.block.id}
+                onChange={props.onChange}
+            />
         );
     }
     if (payload.action === "setVariable") {
@@ -1057,7 +1072,16 @@ function ActionPayloadFields(props: {
         );
     }
     if (payload.action === "camera") {
-        return <CameraActionEditor payload={payload} onChange={props.onChange} />;
+        return (
+            <CameraActionEditor
+                payload={payload}
+                storyId={props.document.id}
+                sceneId={props.sceneId}
+                blockId={props.block.id}
+                storyName={props.document.name}
+                onChange={props.onChange}
+            />
+        );
     }
     if (payload.action === "screenEffect") {
         return (
@@ -1082,6 +1106,226 @@ function ActionPayloadFields(props: {
         );
     }
     return null;
+}
+
+type AudioActionPayload = Extract<StoryActionPayload, { action: "audio" }>;
+
+/** The knobs an audio row can carry. Names, not components - the table below is data, not layout. */
+type AudioField = "track" | "name" | "asset" | "fade" | "volume" | "rate" | "loop" | "muted" | "seekTime";
+
+/**
+ * Which fields each audio operation actually consumes.
+ *
+ * **One table, because the alternative was nine fields on all nine operations.** Picking "Stop sound"
+ * used to show Seek Time, Volume, Rate, Loop and Muted - five controls the compiler never reads on
+ * that row, so editing them looked like an edit and changed nothing. A declarative table is what
+ * keeps this honest as the compiler moves: `compileAudioAction`'s switch and these rows are the same
+ * list written twice, and a divergence is visible here rather than buried in inline ternaries.
+ *
+ * `track` sits only on the two operations that CREATE a handle. A later `/vol piano` addresses a
+ * sound that already has a track, and the compiler reports a second, different one as a conflict
+ * rather than honouring it - so offering the select there would be a control that cannot work.
+ * `asset` follows the same rule for the same reason: the control family addresses by name.
+ */
+const AUDIO_OPERATION_FIELDS: Record<AudioActionPayload["operation"], readonly AudioField[]> = {
+    setBgm: ["track", "asset", "fade", "volume", "loop"],
+    playSound: ["track", "name", "asset", "fade", "volume", "rate", "loop"],
+    stopSound: ["name", "fade"],
+    pauseSound: ["name", "fade"],
+    resumeSound: ["name", "fade"],
+    setVolume: ["name", "volume", "fade"],
+    setRate: ["name", "rate"],
+    muteSound: ["name", "muted"],
+    seekSound: ["name", "seekTime"],
+};
+
+/** The bus an operation falls back to - the same split the compiler applies (`setBgm` is music). */
+function audioRowFallbackChannel(operation: AudioActionPayload["operation"]): AudioTrackChannel {
+    return operation === "setBgm" ? "bgm" : "sound";
+}
+
+/** The registry name a row addresses: `bgm` is reserved for the music channel (see BGM_OBJECT_NAME). */
+function audioRowSoundName(payload: AudioActionPayload): string {
+    return payload.operation === "setBgm"
+        ? BGM_OBJECT_NAME
+        : normalizeStageObjectName(payload.objectName || payload.assetId);
+}
+
+/** Every block of a scene in document order - the order the compiler walks, so first-match agrees. */
+function* sceneBlocksInOrder(scene: StoryScene, blockIds: readonly StoryBlockId[]): Generator<StoryBlock> {
+    for (const blockId of blockIds) {
+        const block = scene.blocks[blockId];
+        if (!block) {
+            continue;
+        }
+        yield block;
+        yield* sceneBlocksInOrder(scene, block.childrenIds);
+    }
+}
+
+/**
+ * The track this row's sound actually plays on - resolved by the compiler's own rule, so the bus
+ * shown is the bus the game routes to.
+ *
+ * The rule has two arms because the compiler has two. A `/bgm` row builds a NEW handle and replaces
+ * whatever was under the reserved name, so it answers from itself alone. Every other row addresses a
+ * handle *by name*, and that handle is created once by whichever row reaches it first - routed to
+ * that row's bus. So a later row inherits, and a later row that names a *different* track still
+ * inherits (the compiler reports that as a conflict rather than honouring it). Showing the requested
+ * track there would name a bus no playback ever uses.
+ *
+ * The scan is this scene only, first mention in document order - which is exactly the order the
+ * compiler walks. A handle created in another scene is out of reach of any static scan, and falls
+ * back to the operation's bus here for the same reason it does there.
+ */
+function resolveAudioRowTrack(
+    tracks: readonly ProjectAudioTrack[],
+    scene: StoryScene | null,
+    payload: AudioActionPayload,
+    blockId: StoryBlockId,
+): ProjectAudioTrack {
+    if (payload.operation === "setBgm") {
+        return resolveAudioTrack(tracks, payload.audioTrackId, "bgm");
+    }
+    if (scene) {
+        const name = audioRowSoundName(payload);
+        for (const block of sceneBlocksInOrder(scene, scene.rootBlockIds)) {
+            if (block.disabled || block.kind !== "action" || block.payload.action !== "audio") {
+                continue;
+            }
+            const creator = block.payload;
+            if (creator.operation !== "setBgm" && creator.operation !== "playSound") {
+                continue;
+            }
+            if (audioRowSoundName(creator) !== name) {
+                continue;
+            }
+            // This row IS the creator - fall through and answer from its own field, so an edit to the
+            // select updates the readout instead of reading back the value it just replaced.
+            return block.id === blockId
+                ? resolveAudioTrack(tracks, payload.audioTrackId, "sound")
+                : resolveAudioTrack(tracks, creator.audioTrackId, audioRowFallbackChannel(creator.operation));
+        }
+    }
+    return resolveAudioTrack(tracks, payload.audioTrackId, "sound");
+}
+
+/**
+ * The audio row's editor.
+ *
+ * Two things it carries rather than explains. The field grid shows only what the chosen operation
+ * consumes, from {@link AUDIO_OPERATION_FIELDS}. And the status line under it says where this row's
+ * sound goes - the bus chain, then the player slider that governs it - which is the one thing about
+ * the row that no field on screen can show. See {@link audioBusStatusLine}. Values only, one line,
+ * no labels.
+ */
+function AudioActionEditor(props: {
+    payload: AudioActionPayload;
+    scene: StoryScene | null;
+    blockId: StoryBlockId;
+    onChange: (payload: StoryBlock["payload"]) => void;
+}) {
+    const { t } = useTranslation();
+    const payload = props.payload;
+    const tracks = useProjectAudioTracks();
+    const fields = AUDIO_OPERATION_FIELDS[payload.operation] ?? [];
+    const has = (field: AudioField): boolean => fields.includes(field);
+
+    const track = resolveAudioRowTrack(tracks, props.scene, payload, props.blockId);
+    const trackOptions: SelectOption[] = [
+        {
+            value: "",
+            label: t("storyInspector.audio.trackDefault", {
+                name: resolveAudioTrack(tracks, undefined, audioRowFallbackChannel(payload.operation)).name,
+            }),
+        },
+        ...tracks.map(entry => ({ value: entry.id, label: entry.name })),
+    ];
+    const status = audioBusStatusLine(t, tracks, track.id, audioRowFallbackChannel(payload.operation));
+
+    return (
+        <div className="grid grid-cols-1 gap-3">
+            <div className="nl-field-grid">
+                <SelectField
+                    label={t("storyInspector.field.operation")}
+                    options={audioOperationOptions(t)}
+                    value={payload.operation}
+                    onChange={operation => props.onChange({ ...payload, operation: operation as AudioActionPayload["operation"] })}
+                />
+                {has("track") ? (
+                    <SelectField
+                        label={t("storyInspector.audio.track")}
+                        options={trackOptions}
+                        value={payload.audioTrackId ?? ""}
+                        onChange={value => props.onChange({ ...payload, audioTrackId: String(value) || undefined })}
+                    />
+                ) : null}
+                {has("name") ? (
+                    <TextField
+                        label={t("storyInspector.audio.soundName")}
+                        value={payload.objectName ?? ""}
+                        onChange={objectName => props.onChange({ ...payload, objectName })}
+                    />
+                ) : null}
+                {has("asset") ? (
+                    <AssetField
+                        label={payload.operation === "setBgm" ? t("storyInspector.audio.bgmAsset") : t("storyInspector.audio.soundAsset")}
+                        assetType={AssetType.Audio}
+                        assetId={payload.assetId}
+                        onChange={assetId => props.onChange({ ...payload, assetId })}
+                    />
+                ) : null}
+                {has("fade") ? (
+                    <SecondsField
+                        label={t("storyInspector.audio.fade")}
+                        value={payload.fadeMs}
+                        onChange={fadeMs => props.onChange({ ...payload, fadeMs: fadeMs === undefined ? undefined : Math.max(0, fadeMs) })}
+                    />
+                ) : null}
+                {has("seekTime") ? (
+                    <SecondsField
+                        label={t("storyInspector.audio.seekTime")}
+                        value={payload.timeMs}
+                        onChange={timeMs => props.onChange({ ...payload, timeMs: timeMs === undefined ? undefined : Math.max(0, timeMs) })}
+                    />
+                ) : null}
+                {has("volume") ? (
+                    <NumberField
+                        label={t("storyInspector.audio.volume")}
+                        value={payload.volume}
+                        // Clamped on commit: a gain node takes 0..1, and an authored 3 used to be
+                        // stored, shown back, and silently floored by the engine. Nothing in the mixer
+                        // amplifies either - a bus attenuates - so 1 is the loudest a clip can be.
+                        onChange={volume => props.onChange({ ...payload, volume: volume === undefined ? undefined : Math.min(1, Math.max(0, volume)) })}
+                    />
+                ) : null}
+                {has("rate") ? (
+                    <NumberField
+                        label={t("storyInspector.audio.rate")}
+                        value={payload.rate}
+                        onChange={rate => props.onChange({ ...payload, rate: rate === undefined ? undefined : Math.max(0, rate) })}
+                    />
+                ) : null}
+                {has("loop") ? (
+                    <CheckboxField
+                        label={t("storyInspector.audio.loop")}
+                        // The resolved answer, not the raw field: a row on a non-looping track whose
+                        // box read "on" because the field is empty would be lying about the game.
+                        checked={payload.loop ?? track.loop}
+                        onChange={loop => props.onChange({ ...payload, loop })}
+                    />
+                ) : null}
+                {has("muted") ? (
+                    <CheckboxField
+                        label={t("storyInspector.field.muted")}
+                        checked={Boolean(payload.muted)}
+                        onChange={muted => props.onChange({ ...payload, muted })}
+                    />
+                ) : null}
+            </div>
+            <div className="text-2xs tabular-nums text-fg-subtle">{status}</div>
+        </div>
+    );
 }
 
 type VfxActionPayload = Extract<StoryActionPayload, { action: "vfx" }>;
@@ -1208,98 +1452,266 @@ function VfxActionEditor(props: { payload: VfxActionPayload; onChange: (payload:
     );
 }
 
-type CameraActionPayload = Extract<StoryActionPayload, { action: "camera" }>;
+/** The three channels of `PuppetState` a character row can address, and which list fills each one. */
+type PuppetChannel = "motion" | "expression" | "skin";
 
-/** Mirrors the compiler's floor - the inspector must not be able to store a shot the compile then rewrites. */
-const MIN_CAMERA_ZOOM = 0.05;
-
-const cameraOperationOptions = (t: TFunc): SelectOption[] => [
-    { value: "zoom", label: t("storyInspector.cameraOperation.zoom") },
-    { value: "pan", label: t("storyInspector.cameraOperation.pan") },
-    { value: "rotate", label: t("storyInspector.cameraOperation.rotate") },
-    { value: "darken", label: t("storyInspector.cameraOperation.darken") },
-    { value: "reset", label: t("storyInspector.cameraOperation.reset") },
-];
+const PUPPET_CHANNEL_LABEL: Record<PuppetChannel, TranslationKey> = {
+    motion: "storyInspector.character.puppetMotion",
+    expression: "storyInspector.character.puppetExpression",
+    skin: "storyInspector.character.puppetSkin",
+};
 
 /**
- * The camera's knobs. Three things the *naming* has to carry, because a paragraph of explanation is
- * not the house style (M3 卡 §1):
- *  - the section title says the pose is story-wide, so an author does not expect a scene change to
- *    put the camera back;
- *  - `darken` is labelled as STAGE brightness, which is what tells it apart from `/vignette`'s
- *    in-scene mask layer;
- *  - `reset` sits in the same operation list, one pick away, rather than being a separate command an
- *    author has to know exists.
- *
- * Each operation shows only its own value: a `zoom` row carrying a stale `rotation` field would be
- * offering to edit a number the compile never reads.
+ * Blank means the engine's `null` on every channel, but `null` does not *look* the same on each: a
+ * cleared motion is the model at rest, a cleared expression is whatever the motion and skin make, a
+ * cleared skin is the model's own default. Naming the outcome is the difference between a field that
+ * reads as unfilled and one that reads as a choice.
  */
-function CameraActionEditor(props: { payload: CameraActionPayload; onChange: (payload: StoryBlock["payload"]) => void }) {
+const PUPPET_CHANNEL_NONE: Record<PuppetChannel, TranslationKey> = {
+    motion: "storyInspector.character.puppetNone",
+    expression: "storyInspector.character.puppetNone",
+    skin: "storyInspector.character.puppetSkinDefault",
+};
+
+/**
+ * The control for one puppet channel: the names the model reported, the model itself, and where the
+ * list came from.
+ *
+ * The reason this is not a plain text field. A puppet's motions, expressions and skins are named by
+ * the model, not enumerated in the project — so for a while the honest control looked like free text,
+ * and the author typed a name from memory that nothing could check. That stopped being true when the
+ * engine's `PuppetInstance.describe()` landed and `PuppetDescriptionService` began mounting the
+ * author's own runtime to ask: the names exist, in the editor, synchronously, and every other action
+ * in this inspector picks from a list.
+ *
+ * It still degrades to free text, per field and not per model — a skeleton with eleven animations and
+ * no expressions gets a list for its animations and a text box for its face — because a backend is
+ * free to implement no `describe()` at all and a project written on one machine opens on another that
+ * never installed the runtime. The status line is what tells those two apart; without it "no options"
+ * and "not asked" look identical.
+ */
+function PuppetChannelControl(props: {
+    character: Character;
+    channel: PuppetChannel;
+    value: string;
+    onChange: (value: string) => void;
+}) {
     const { t } = useTranslation();
-    const payload = props.payload;
+    const appearance = props.character.profile.appearance;
+    const puppet = appearance.getKind() === "puppet" ? appearance.getPuppet() : null;
+    // Memoised on the puppet's individual fields: the appearance object is mutable and keeps the same
+    // reference across an edit, so depending on it alone would never re-ask.
+    const request = useMemo(
+        () => puppetDescriptionRequestFor(appearance),
+        [appearance, puppet?.assetId, puppet?.backend, puppet?.entry, puppet?.options, puppet?.size],
+    );
+    const { result, loading, refresh } = usePuppetDescription(request);
+    const description = result?.status === "ok" ? result.description : null;
+    const available = props.channel === "motion"
+        ? description?.motions
+        : props.channel === "expression"
+            ? description?.expressions
+            : description?.skins;
+
+    const placeholder = t(PUPPET_CHANNEL_NONE[props.channel]);
+    // A name the model no longer lists is kept at the head of the options rather than dropped, so a
+    // re-exported model shows the author what went missing instead of silently rewriting the row.
+    const names = puppetChoiceOptions(available ?? [], props.value || null);
+    const options: SelectOption[] | undefined = names.length > 0
+        ? [{ value: "", label: placeholder }, ...names.map(name => ({ value: name, label: name }))]
+        : undefined;
+
+    /** The state the preview is put in: the character's resting pose with this row's channel applied. */
+    const previewState = useMemo(() => ({
+        ...appearance.getPuppetDefaultState(),
+        [props.channel]: props.value || null,
+    }), [appearance, props.channel, props.value]);
+
     return (
-        <Section title={t("storyInspector.section.camera")}>
-            <FieldGrid cols={2}>
-                <SelectField
-                    label={t("storyInspector.field.operation")}
-                    options={cameraOperationOptions(t)}
-                    value={payload.operation}
-                    onChange={operation => props.onChange({ ...payload, operation: operation as CameraActionPayload["operation"] })}
+        <div className="grid grid-cols-1 gap-2">
+            <div className="max-w-sm">
+                <TextField
+                    label={t(PUPPET_CHANNEL_LABEL[props.channel])}
+                    value={props.value}
+                    placeholder={placeholder}
+                    options={options}
+                    onChange={props.onChange}
                 />
-                {payload.operation === "zoom" ? (
-                    <NumberField
-                        label={t("storyInspector.camera.zoom")}
-                        value={payload.zoom}
-                        onChange={zoom => props.onChange({ ...payload, zoom: zoom === undefined ? undefined : Math.max(MIN_CAMERA_ZOOM, zoom) })}
-                    />
-                ) : null}
-                {payload.operation === "rotate" ? (
-                    <NumberField
-                        label={t("storyInspector.camera.rotation")}
-                        value={payload.rotation}
-                        onChange={rotation => props.onChange({ ...payload, rotation })}
-                    />
-                ) : null}
-                {payload.operation === "darken" ? (
-                    <NumberField
-                        label={t("storyInspector.camera.darkness")}
-                        value={payload.darkness}
-                        onChange={darkness => props.onChange({ ...payload, darkness: darkness === undefined ? undefined : Math.min(1, Math.max(0, darkness)) })}
-                    />
-                ) : null}
-                {payload.operation === "pan" ? (
-                    <>
-                        <NumberField
-                            label={t("storyInspector.camera.xalign")}
-                            value={payload.position?.xalign}
-                            onChange={xalign => props.onChange({ ...payload, position: { ...payload.position, xalign: clampAlign(xalign) } })}
-                        />
-                        <NumberField
-                            label={t("storyInspector.camera.yalign")}
-                            value={payload.position?.yalign}
-                            onChange={yalign => props.onChange({ ...payload, position: { ...payload.position, yalign: clampAlign(yalign) } })}
-                        />
-                    </>
-                ) : null}
-                <SecondsField
-                    label={t("storyInspector.field.duration")}
-                    value={payload.durationMs}
-                    onChange={durationMs => props.onChange({ ...payload, durationMs: durationMs === undefined ? undefined : Math.max(0, durationMs) })}
-                />
-                <SelectField
-                    label={t("storyInspector.field.easing")}
-                    options={easingOptions(t)}
-                    value={payload.easing ?? ""}
-                    onChange={easing => props.onChange({ ...payload, easing: String(easing) || undefined })}
-                />
-            </FieldGrid>
-        </Section>
+            </div>
+            <PuppetPreview request={request} state={previewState} />
+            {request ? (
+                <div className="flex items-center gap-2 text-2xs text-fg-subtle">
+                    <span className="min-w-0 flex-1 truncate">
+                        {loading
+                            ? t("characters.editor.puppet.describing")
+                            : t(puppetDescribeStatusKey(result?.status === "unavailable" ? result.reason : null))}
+                    </span>
+                    <button
+                        type="button"
+                        className="rounded-md p-1 text-fg-muted transition-colors hover:bg-fill hover:text-fg"
+                        aria-label={t("characters.editor.puppet.redescribe")}
+                        title={t("characters.editor.puppet.redescribe")}
+                        onClick={refresh}
+                    >
+                        <RefreshCw className={`h-3 w-3${loading ? " animate-spin" : ""}`} />
+                    </button>
+                </div>
+            ) : null}
+        </div>
     );
 }
 
-/** An align is a 0–1 fraction of the stage; outside that the camera is aimed off the world. */
-function clampAlign(value: number | undefined): number | undefined {
-    return value === undefined ? undefined : Math.min(1, Math.max(0, value));
+/**
+ * The numeric-parameter rows of a `setParams` block.
+ *
+ * A parameter is the one free channel a model describes with a *shape* — an id, a range and a default
+ * — which is why it earns controls rather than a text box: the id is picked from what the model
+ * reported, and the value rides a slider that cannot leave the range. Where the model said nothing,
+ * both degrade (a text id, an unbounded number) rather than disappearing.
+ *
+ * The row holds a **map**, not one pair, because one authorial gesture is several parameters — turning
+ * a head is three of them moving together. `Puppet.setParam` merges, so the compiler emitting one call
+ * per entry is exactly equivalent to the row's intent.
+ */
+function PuppetParamRows(props: {
+    character: Character;
+    params: Record<string, number>;
+    onChange: (params: Record<string, number>) => void;
+}) {
+    const { t } = useTranslation();
+    const appearance = props.character.profile.appearance;
+    const puppet = appearance.getKind() === "puppet" ? appearance.getPuppet() : null;
+    const request = useMemo(
+        () => puppetDescriptionRequestFor(appearance),
+        [appearance, puppet?.assetId, puppet?.backend, puppet?.entry, puppet?.options, puppet?.size],
+    );
+    const { result, loading, refresh } = usePuppetDescription(request);
+    const specs = result?.status === "ok" ? result.description.params : [];
+    const entries = Object.entries(props.params);
+
+    /** Rename a key while keeping its position, so the list does not reorder under the author's cursor. */
+    const renameKey = (from: string, to: string) => {
+        const next: Record<string, number> = {};
+        for (const [id, value] of entries) {
+            next[id === from ? to : id] = value;
+        }
+        delete next[""];
+        props.onChange(next);
+    };
+
+    /** The first id the model reported that this row does not already carry. */
+    const nextUnusedId = specs.find(spec => !(spec.id in props.params));
+
+    return (
+        <div className="grid grid-cols-1 gap-2">
+            {entries.length === 0 ? (
+                <div className="text-xs text-fg-subtle">{t("storyInspector.character.puppetNoParams")}</div>
+            ) : null}
+            {entries.map(([id, value]) => {
+                const spec = specs.find(entry => entry.id === id);
+                // Ids the model listed, plus this row's own even when the model no longer lists it, minus
+                // the ones already spoken for on other rows - picking a duplicate would silently merge two.
+                const options: SelectOption[] | undefined = specs.length > 0
+                    ? [
+                        ...(spec ? [] : [{ value: id, label: id }]),
+                        ...specs.filter(entry => entry.id === id || !(entry.id in props.params)).map(entry => ({ value: entry.id, label: entry.id })),
+                    ]
+                    : undefined;
+                return (
+                    // Two lines per parameter, not one. The inspector is a ~360px column, and an
+                    // id + slider + number + delete on one row overflowed it: the id select collapsed
+                    // to its chevron, the number field left the panel, and the whole pane grew a
+                    // horizontal scrollbar. `min-w-0` on each flex child is the other half of the fix -
+                    // a flex item's default `min-width:auto` refuses to shrink below its content.
+                    <div key={id} className="rounded-md border border-edge/60 p-1.5">
+                        <div className="flex items-end gap-1.5">
+                            <div className="min-w-0 flex-1">
+                                <TextField
+                                    label={t("storyInspector.character.puppetParamId")}
+                                    value={id}
+                                    options={options}
+                                    onChange={next => renameKey(id, next.trim())}
+                                />
+                            </div>
+                            <button
+                                type="button"
+                                className="mb-1 shrink-0 rounded-md p-1 text-fg-subtle transition-colors hover:bg-fill hover:text-fg"
+                                aria-label={t("storyInspector.character.puppetParamRemove")}
+                                title={t("storyInspector.character.puppetParamRemove")}
+                                onClick={() => {
+                                    const next = { ...props.params };
+                                    delete next[id];
+                                    props.onChange(next);
+                                }}
+                            >
+                                <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-2">
+                            {spec ? (
+                                <Slider
+                                    className="min-w-0 flex-1"
+                                    min={spec.min}
+                                    max={spec.max}
+                                    // A rig parameter is continuous and its range may be a fraction of
+                                    // one unit, so the step is derived from the range, not left at 1.
+                                    step={Math.max((spec.max - spec.min) / 200, 0.001)}
+                                    value={value}
+                                    onValueChange={next => props.onChange({ ...props.params, [id]: next })}
+                                />
+                            ) : null}
+                            <NumericDraftEnhancedInput
+                                committedDisplay={String(value)}
+                                onFiniteNumber={next => props.onChange({ ...props.params, [id]: next })}
+                                onEmpty={() => props.onChange({ ...props.params, [id]: 0 })}
+                                type="text"
+                                inputMode="decimal"
+                                popoverWhenNarrow={false}
+                                className={spec ? "w-14 shrink-0" : "min-w-0 flex-1"}
+                                inputClassName="h-7 w-full rounded-md border border-edge bg-surface-raised px-1.5 text-right text-xs text-fg outline-none focus:border-primary/50"
+                            />
+                            {spec ? (
+                                // The range the model gave. Without it the slider is a knob with no
+                                // scale - `-30…30` says what dragging it all the way will do.
+                                <span className="shrink-0 text-2xs tabular-nums text-fg-subtle">{spec.min}…{spec.max}</span>
+                            ) : null}
+                        </div>
+                    </div>
+                );
+            })}
+            <div className="flex items-center gap-2">
+                <button
+                    type="button"
+                    className="rounded-md border border-edge px-2 py-1 text-2xs text-fg-muted transition-colors hover:bg-fill hover:text-fg"
+                    onClick={() => props.onChange({
+                        ...props.params,
+                        // The model's own default for the parameter, which is the value that changes
+                        // nothing - so a freshly added row is visible without having moved the model yet.
+                        [nextUnusedId?.id ?? ""]: nextUnusedId?.default ?? 0,
+                    })}
+                    // Every id the model has is already on the row, and an un-described model has no id
+                    // to invent - in both cases there is nothing left to add.
+                    disabled={specs.length > 0 && !nextUnusedId}
+                >
+                    {t("storyInspector.character.puppetParamAdd")}
+                </button>
+                <span className="min-w-0 flex-1 truncate text-2xs text-fg-subtle">
+                    {loading
+                        ? t("characters.editor.puppet.describing")
+                        : t(puppetDescribeStatusKey(result?.status === "unavailable" ? result.reason : null))}
+                </span>
+                <button
+                    type="button"
+                    className="rounded-md p-1 text-fg-muted transition-colors hover:bg-fill hover:text-fg"
+                    aria-label={t("characters.editor.puppet.redescribe")}
+                    title={t("characters.editor.puppet.redescribe")}
+                    onClick={refresh}
+                >
+                    <RefreshCw className={`h-3 w-3${loading ? " animate-spin" : ""}`} />
+                </button>
+            </div>
+        </div>
+    );
 }
 
 type CharacterActionPayload = Extract<StoryActionPayload, { action: "character" }>;
@@ -1354,6 +1766,72 @@ function CharacterActionEditor(props: {
         || authoredObjectName === derivedObjectName
         || characterStageName(payload.characterId, payload.objectName) !== authoredObjectName;
 
+    // The free numeric channel. Its own arm rather than a third `PuppetChannelControl` because it is
+    // the one that is not a single name: a map of ids to numbers, each with the range the model gave.
+    if (payload.operation === "setParams") {
+        return (
+            <div className="grid grid-cols-1 gap-3">
+                <FieldGrid cols={2}>
+                    <SelectField
+                        label={t("storyInspector.field.character")}
+                        options={characterOptions}
+                        value={payload.characterId ?? ""}
+                        onChange={updateCharacter}
+                    />
+                </FieldGrid>
+                {selectedCharacter && selectedCharacter.profile.appearance.getKind() === "puppet" ? (
+                    <Section title={t("storyInspector.character.puppetParams")}>
+                        <PuppetParamRows
+                            character={selectedCharacter}
+                            params={payload.params ?? {}}
+                            onChange={params => onChange({ ...payload, params })}
+                        />
+                    </Section>
+                ) : selectedCharacter ? (
+                    <div className="text-xs text-fg-subtle">{t("storyInspector.character.notPuppetHint")}</div>
+                ) : (
+                    <div className="text-xs text-fg-subtle">{t("storyInspector.character.chooseHint")}</div>
+                )}
+            </div>
+        );
+    }
+
+    // A puppet state row addresses the inside of the box: no stage name, no transform, no transition.
+    // What it does get is the model - the names it reported and a picture of it in the state this row
+    // asks for. Blank is not "unfilled": it is the engine's `null`, the request to clear.
+    if (payload.operation === "setMotion" || payload.operation === "setSkin") {
+        const channel = payload.operation === "setMotion" ? "motion" : "skin";
+        return (
+            <div className="grid grid-cols-1 gap-3">
+                <FieldGrid cols={2}>
+                    <SelectField
+                        label={t("storyInspector.field.character")}
+                        options={characterOptions}
+                        value={payload.characterId ?? ""}
+                        onChange={updateCharacter}
+                    />
+                </FieldGrid>
+                {selectedCharacter && selectedCharacter.profile.appearance.getKind() === "puppet" ? (
+                    <Section title={t("storyInspector.section.appearance")}>
+                        <PuppetChannelControl
+                            character={selectedCharacter}
+                            channel={channel}
+                            value={payload.puppetName ?? ""}
+                            onChange={puppetName => onChange({ ...payload, puppetName })}
+                        />
+                    </Section>
+                ) : selectedCharacter ? (
+                    // A character Studio draws itself has no runtime state to ask for. The command line
+                    // refuses the line outright (`notPuppetCharacter`); a row that got here through the
+                    // inspector says the same thing rather than offering a field the compile ignores.
+                    <div className="text-xs text-fg-subtle">{t("storyInspector.character.notPuppetHint")}</div>
+                ) : (
+                    <div className="text-xs text-fg-subtle">{t("storyInspector.character.chooseHint")}</div>
+                )}
+            </div>
+        );
+    }
+
     // A rename touches the speaker label and nothing else - no portrait, so no stage name, appearance,
     // transform or transition. Offering those would be offering to edit fields the compile never reads.
     if (payload.operation === "setName") {
@@ -1390,7 +1868,18 @@ function CharacterActionEditor(props: {
                     onChange={objectName => onChange({ ...payload, objectName })}
                 />
             </FieldGrid>
-            {selectedCharacter ? (
+            {selectedCharacter && isPuppetAppearanceKind(selectedCharacter.profile.appearance.getKind()) ? (
+                // The three runtime-drawn kinds answer "which look" with a name only the model knows - so
+                // the project-side picker has nothing to show, and the model is asked instead.
+                <Section title={t("storyInspector.section.appearance")}>
+                    <PuppetChannelControl
+                        character={selectedCharacter}
+                        channel="expression"
+                        value={payload.puppetName ?? ""}
+                        onChange={puppetName => onChange({ ...payload, puppetName })}
+                    />
+                </Section>
+            ) : selectedCharacter ? (
                 <Section title={t("storyInspector.section.appearance")}>
                     <CharacterAppearancePicker
                         character={selectedCharacter}
@@ -2212,34 +2701,76 @@ function ControlPayloadFields(props: { document: StoryDocument; sceneId: StorySc
             </div>
         );
     }
+    if (props.payload.control === "break") {
+        return <div className="text-sm text-fg-muted">{t("storyInspector.control.breakHint")}</div>;
+    }
     if (props.payload.control !== "conditionBranch") {
         const groupPayload = props.payload as Extract<StoryControlPayload, { control: "sequence" | "parallel" | "race" | "repeat" }>;
+        const isRepeat = groupPayload.control === "repeat";
+        const conditional = isRepeat && groupPayload.until !== undefined;
         return (
-            <div className="nl-field-grid">
-                <SelectField
-                    label={t("storyInspector.control.control")}
-                    options={[
-                        { value: "sequence", label: t("storyInspector.control.sequence") },
-                        { value: "parallel", label: t("storyInspector.control.parallel") },
-                        { value: "race", label: t("storyInspector.control.race") },
-                        { value: "repeat", label: t("storyInspector.control.repeat") },
-                    ]}
-                    value={groupPayload.control}
-                    onChange={control => props.onChange({ ...groupPayload, control: control as "sequence" | "parallel" | "race" | "repeat" })}
-                />
-                <SelectField
-                    label={t("storyInspector.field.mode")}
-                    options={[
-                        { value: "do", label: t("storyInspector.control.mode.do") },
-                        { value: "doAsync", label: t("storyInspector.control.mode.doAsync") },
-                        { value: "all", label: t("storyInspector.control.mode.all") },
-                        { value: "allAsync", label: t("storyInspector.control.mode.allAsync") },
-                        { value: "any", label: t("storyInspector.control.mode.any") },
-                    ]}
-                    value={groupPayload.mode ?? "do"}
-                    onChange={mode => props.onChange({ ...groupPayload, mode: mode as "do" | "doAsync" | "all" | "allAsync" | "any" })}
-                />
-                <NumberField label={t("storyInspector.control.times")} value={groupPayload.times} onChange={times => props.onChange({ ...groupPayload, times })} />
+            <div className="grid grid-cols-1 gap-3">
+                <div className="nl-field-grid">
+                    <SelectField
+                        label={t("storyInspector.control.control")}
+                        options={[
+                            { value: "sequence", label: t("storyInspector.control.sequence") },
+                            { value: "parallel", label: t("storyInspector.control.parallel") },
+                            { value: "race", label: t("storyInspector.control.race") },
+                            { value: "repeat", label: t("storyInspector.control.repeat") },
+                        ]}
+                        value={groupPayload.control}
+                        onChange={control => {
+                            const next = control as "sequence" | "parallel" | "race" | "repeat";
+                            // `until` belongs to `repeat` alone - a sequence that kept one would be a
+                            // field no path reads and every future reader has to explain away.
+                            props.onChange(next === "repeat" ? { ...groupPayload, control: next } : { ...groupPayload, control: next, until: undefined });
+                        }}
+                    />
+                    <SelectField
+                        label={t("storyInspector.field.mode")}
+                        options={[
+                            { value: "do", label: t("storyInspector.control.mode.do") },
+                            { value: "doAsync", label: t("storyInspector.control.mode.doAsync") },
+                            { value: "all", label: t("storyInspector.control.mode.all") },
+                            { value: "allAsync", label: t("storyInspector.control.mode.allAsync") },
+                            { value: "any", label: t("storyInspector.control.mode.any") },
+                        ]}
+                        value={groupPayload.mode ?? "do"}
+                        onChange={mode => props.onChange({ ...groupPayload, mode: mode as "do" | "doAsync" | "all" | "allAsync" | "any" })}
+                    />
+                    {isRepeat ? (
+                        <SelectField
+                            label={t("storyInspector.control.loopKind")}
+                            options={[
+                                { value: "times", label: t("storyInspector.control.loopKindTimes") },
+                                { value: "until", label: t("storyInspector.control.loopKindUntil") },
+                            ]}
+                            value={conditional ? "until" : "times"}
+                            // The switch is a swap, not an overlay: the form it leaves keeps no field
+                            // behind, because a stored `times` under an `until` loop is a number the
+                            // header would offer to edit and the compiler would never read.
+                            onChange={kind => props.onChange(kind === "until"
+                                ? { ...groupPayload, times: undefined, until: groupPayload.until ?? EMPTY_EXPRESSION_CONDITION }
+                                : { ...groupPayload, until: undefined, times: groupPayload.times ?? 2 })}
+                        />
+                    ) : null}
+                    {isRepeat && !conditional ? (
+                        <NumberField label={t("storyInspector.control.times")} value={groupPayload.times} onChange={times => props.onChange({ ...groupPayload, times })} />
+                    ) : null}
+                </div>
+                {conditional ? (
+                    <div className="flex flex-col gap-2">
+                        <div className={FIELD_LABEL_CLASS}>{t("storyInspector.control.until")}</div>
+                        <ConditionEditor
+                            document={props.document}
+                            sceneId={props.sceneId}
+                            value={groupPayload.until}
+                            onChange={until => props.onChange({ ...groupPayload, until: until ?? EMPTY_EXPRESSION_CONDITION })}
+                        />
+                        <div className="text-2xs text-fg-subtle">{t("storyInspector.control.untilHint")}</div>
+                    </div>
+                ) : null}
             </div>
         );
     }
@@ -2281,28 +2812,6 @@ function ControlPayloadFields(props: { document: StoryDocument; sceneId: StorySc
             ) : (
                 <div className="text-sm text-fg-muted">{t("storyInspector.control.elseHint")}</div>
             )}
-        </div>
-    );
-}
-
-function CodePayloadFields(props: { payload: StoryCodePayload; onChange: (payload: StoryBlock["payload"]) => void }) {
-    const { t } = useTranslation();
-    return (
-        <div className="grid grid-cols-1 gap-2">
-            <div className="max-w-xs">
-                <SelectField
-                    label={t("storyInspector.code.language")}
-                    options={CODE_LANGUAGE_OPTIONS}
-                    value={props.payload.language}
-                    onChange={language => props.onChange({ ...props.payload, language: language as StoryCodePayload["language"] })}
-                />
-            </div>
-            <LabeledTextarea
-                label={t("storyInspector.code.source")}
-                className="min-h-28 font-mono"
-                value={props.payload.source}
-                onChange={source => props.onChange({ ...props.payload, source })}
-            />
         </div>
     );
 }
@@ -2367,22 +2876,6 @@ function TextIdReadout(props: { text: StoryTextSegment }) {
     );
 }
 
-function SelectField(props: { label: string; options: SelectOption[]; value: string | number; onChange: (value: string | number) => void }) {
-    return (
-        <div>
-            <label className={FIELD_LABEL_CLASS}>{props.label}</label>
-            <Select
-                fullWidth
-                portalMenu
-                className={SELECT_CLASS}
-                options={props.options}
-                value={props.value}
-                onChange={props.onChange}
-            />
-        </div>
-    );
-}
-
 function TextField(props: {
     label: string;
     value: string;
@@ -2408,40 +2901,6 @@ function TextField(props: {
                 value={props.value}
                 placeholder={props.placeholder}
                 onChange={props.onChange}
-            />
-        </div>
-    );
-}
-
-function NumberField(props: { label: string; value: number | undefined; onChange: (value: number | undefined) => void }) {
-    return (
-        <div>
-            <label className={FIELD_LABEL_CLASS}>{props.label}</label>
-            <NumericDraftEnhancedInput
-                committedDisplay={props.value === undefined ? "" : String(props.value)}
-                onFiniteNumber={props.onChange}
-                onEmpty={() => props.onChange(undefined)}
-                type="text"
-                inputMode="decimal"
-            />
-        </div>
-    );
-}
-
-/**
- * Edits a millisecond-backed timing field in seconds. `value` and `onChange` both speak the
- * stored milliseconds; only the text the author reads and types is seconds.
- */
-function SecondsField(props: { label: string; value: number | undefined; onChange: (ms: number | undefined) => void }) {
-    return (
-        <div>
-            <label className={FIELD_LABEL_CLASS}>{props.label}</label>
-            <NumericDraftEnhancedInput
-                committedDisplay={formatStorySecondsValue(props.value)}
-                onFiniteNumber={seconds => props.onChange(storySecondsToMs(seconds))}
-                onEmpty={() => props.onChange(undefined)}
-                type="text"
-                inputMode="decimal"
             />
         </div>
     );
@@ -2504,6 +2963,7 @@ function VoiceInspectorSection({ block }: { block: StoryBlock }) {
                         type="button"
                         className={`grid h-7 w-7 shrink-0 place-items-center rounded-md border border-edge bg-surface-raised transition-colors hover:text-fg ${voice.isPlaying ? "text-primary" : "text-fg-muted"}`}
                         title={voice.isPlaying ? t("story.rows.voiceStop") : t("story.rows.voicePlay")}
+                        aria-label={voice.isPlaying ? t("story.rows.voiceStop") : t("story.rows.voicePlay")}
                         onClick={voice.toggleAudition}
                     >
                         {voice.isPlaying ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
@@ -2511,68 +2971,6 @@ function VoiceInspectorSection({ block }: { block: StoryBlock }) {
                 ) : null}
             </div>
         </Section>
-    );
-}
-
-function Section(props: { title?: string; right?: ReactNode; className?: string; children: ReactNode }) {
-    return (
-        <section className={["rounded-lg border border-edge bg-fill-subtle p-2.5", props.className ?? ""].join(" ")}>
-            {props.title || props.right ? (
-                <div className="mb-2 flex items-center justify-between gap-2">
-                    {props.title ? (
-                        <div className="min-w-0 truncate text-2xs font-medium tracking-wide text-fg-muted">{props.title}</div>
-                    ) : <span />}
-                    {props.right ? <div className="shrink-0">{props.right}</div> : null}
-                </div>
-            ) : null}
-            {props.children}
-        </section>
-    );
-}
-
-/** Collapsible disclosure using the project chevron (matches the story panel accordion). */
-function Disclosure(props: { title: string; children: ReactNode }) {
-    return (
-        <details className="group">
-            <summary className="flex cursor-pointer select-none list-none items-center gap-1 text-2xs font-medium tracking-wide text-fg-subtle transition-colors hover:text-fg-muted [&::-webkit-details-marker]:hidden">
-                <ChevronRight className="h-3 w-3 transition-transform group-open:rotate-90" />
-                {props.title}
-            </summary>
-            <div className="mt-2">{props.children}</div>
-        </details>
-    );
-}
-
-/**
- * Standard dense field grid used across every action editor. Columns respond to
- * the property card's own width (see `.nl-field-grid` in styles.css), so a narrow
- * editor pane collapses to fewer columns instead of overflowing horizontally.
- */
-function FieldGrid(props: { cols?: 2 | 3 | 4; className?: string; children: ReactNode }) {
-    const cols = props.cols ?? 3;
-    const colClass = cols === 2 ? "nl-field-grid-2" : cols === 4 ? "nl-field-grid-4" : "";
-    return <div className={["nl-field-grid", colClass, props.className ?? ""].join(" ")}>{props.children}</div>;
-}
-
-/** Compact inline segmented toggle (e.g. Preset / Motion). */
-function SegToggle<T extends string>(props: { value: T; options: { value: T; label: string }[]; onChange: (value: T) => void }) {
-    return (
-        <div className="inline-flex overflow-hidden rounded-md border border-edge bg-surface">
-            {props.options.map((option, index) => (
-                <button
-                    key={option.value}
-                    type="button"
-                    className={[
-                        "h-7 px-2.5 text-xs transition-colors",
-                        index > 0 ? "border-l border-edge" : "",
-                        props.value === option.value ? "bg-primary/20 text-primary" : "text-fg-muted hover:bg-fill-subtle hover:text-fg",
-                    ].join(" ")}
-                    onClick={() => props.onChange(option.value)}
-                >
-                    {option.label}
-                </button>
-            ))}
-        </div>
     );
 }
 

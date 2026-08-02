@@ -88,7 +88,9 @@ function BuildRow({ build, now }: { build: BuildActivityRecord; now: number }) {
                     <span className="truncate text-xs text-fg-muted">
                         {build.ok ? t("dashboard.builds.ok") : t("dashboard.builds.failed")}
                     </span>
-                    {build.platform && <span className="truncate text-2xs text-fg-subtle">{build.platform}</span>}
+                    {build.platforms?.length ? (
+                        <span className="truncate text-2xs text-fg-subtle">{build.platforms.join(" · ")}</span>
+                    ) : null}
                 </div>
                 <div className="flex shrink-0 items-center gap-3 text-2xs tabular-nums text-fg-subtle">
                     <span>{formatBuildDuration(translator, build.durationMs)}</span>
@@ -376,11 +378,8 @@ export function DashboardTab({ active }: EditorTabComponentProps) {
                             <StatRow label={t("dashboard.scale.characters")} value={formatNumber(scale.characters)} />
                             <StatRow label={t("dashboard.scale.assets")} value={formatNumber(scale.assets)} />
                             <StatRow
-                                label={t("dashboard.scale.blueprints")}
-                                value={formatNumber(scale.blueprints)}
-                                hint={tn("dashboard.units.nodes", scale.blueprintNodes, {
-                                    count: scale.blueprintNodes,
-                                })}
+                                label={t("dashboard.scale.blueprintNodes")}
+                                value={formatNumber(scale.blueprintNodes)}
                             />
                             <StatRow label={t("dashboard.scale.uiSurfaces")} value={formatNumber(scale.uiSurfaces)} />
                             <StatRow label={t("dashboard.scale.variables")} value={formatNumber(variableCount)} />

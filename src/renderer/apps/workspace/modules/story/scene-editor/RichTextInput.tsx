@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
-import type { CSSProperties, KeyboardEvent } from "react";
+import type { ClipboardEvent, CSSProperties, KeyboardEvent } from "react";
 import type { StoryInlineEvent, StoryInterpolationRef, StoryRichRun } from "@shared/types/story";
 import type { StoryCaretTarget } from "./storySceneEditorTypes";
 import { parseColorValue } from "@/apps/workspace/modules/properties/framework/utils/colorUtils";
@@ -99,6 +99,16 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
      * hands to the row being entered.
      */
     onArrowOut?: (direction: "up" | "down" | "left" | "right", caretX: number | null) => void;
+    /**
+     * `Tab` / `Shift+Tab` with the caret in the field — the parent moves focus to the style toolbar
+     * ("Tab advances within a row"). `backwards` is Shift+Tab, which enters the strip from its far
+     * end, the way stepping backwards into any composite control does.
+     *
+     * Returns whether the key was taken. It has to be answerable at press time rather than assumed:
+     * a row whose toolbar has scrolled out of its pane renders no strip at all, and swallowing Tab
+     * there would leave the key doing nothing with no way to tell why.
+     */
+    onTab?: (backwards: boolean) => boolean;
     /** Backspace pressed with a collapsed caret at the start of an empty line (row demote / delete). */
     onBackspaceAtEmptyStart?: () => void;
     /**
@@ -107,13 +117,37 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
      * Fires for moves *within* the row too, which never reach {@link onArrowOut}.
      */
     onGoalColumnInvalidated?: () => void;
+    /**
+     * A paste carrying more than one line arrived while this row was open for editing.
+     *
+     * The split is here rather than at the handler because it is a fact about the field, not about the
+     * story: **a row is one line.** A single-line paste is left entirely to the browser — the caret,
+     * the marks the text lands in, and this row's own undo stack are all things Chromium gets right
+     * and a re-implementation would only get differently. More than one line is text this field cannot
+     * hold, so it goes to whoever can make rows out of it.
+     *
+     * Returns whether the caller took it; only then is the browser's own paste cancelled, so a handler
+     * that declines still leaves the author with a working paste.
+     */
+    onMultiLinePaste?: (event: ClipboardEvent<HTMLDivElement>) => boolean;
     onPauseClick?: (info: PauseClickInfo) => void;
     onInterpolationClick?: (info: InterpolationClickInfo) => void;
     onEventClick?: (info: EventClickInfo) => void;
     resolveInterpolationLabel?: ResolveInterpolationLabel;
     onActiveMarksChange?: (marks: ActiveMarks) => void;
+    /**
+     * Render the runs without making the element editable.
+     *
+     * The only property that actually stops typing: gating the commit path is not enough, because a
+     * `contentEditable` element lets the browser place the caret and apply keystrokes without asking
+     * Studio anything. Measured on a frozen workspace before this existed - a row took a whole typed
+     * sentence, showed it, and threw it away on thaw. Chips, marks and colours still render; the
+     * imperative `focus()` and the mount-time caret placement become no-ops.
+     */
+    readOnly?: boolean;
 }>(function RichTextInput(props, ref) {
     const { t } = useTranslation();
+    const readOnly = props.readOnly === true;
     const editorRef = useRef<HTMLDivElement | null>(null);
     const savedRange = useRef<{ start: number; end: number } | null>(null);
     const historyRef = useRef<RichTextHistory>(new RichTextHistory());
@@ -150,6 +184,10 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
         }
         const runs = normalizeRuns(props.initialRuns);
         renderRunsToElement(el, runs, renderOptionsRef.current);
+        if (readOnly) {
+            // No focus and no caret: the point is that the author cannot start typing into it.
+            return;
+        }
         el.focus();
         // An explicit range means the author already selected this text in the read-only row and we
         // are carrying their selection across the swap into the editor; a goal column means they
@@ -359,6 +397,17 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
             (event.shiftKey ? props.onRedoBeyondRow : props.onUndoBeyondRow)?.();
             return;
         }
+        if (event.key === "Tab" && props.onTab) {
+            // Hand the caret over BEFORE focus leaves. The toolbar gives the line back on Escape and
+            // every one of its commands applies to a selection, but a contentEditable that has lost
+            // focus has no selection left to read — `savedRange` is the only copy, and `onBlur` saves
+            // it too late for a handler that runs on this keystroke.
+            saveSelection();
+            if (props.onTab(event.shiftKey)) {
+                event.preventDefault();
+            }
+            return;
+        }
         if (event.key === "Escape") {
             event.preventDefault();
             props.onExit();
@@ -405,7 +454,7 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
             edges.caretX,
         );
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [getCaretEdges, props.onArrowOut, props.onBackspaceAtEmptyStart, props.onExit, props.onEnter, props.onShiftEnter, props.onUndoBeyondRow, props.onRedoBeyondRow, undo, redo]);
+    }, [getCaretEdges, saveSelection, props.onArrowOut, props.onBackspaceAtEmptyStart, props.onExit, props.onEnter, props.onShiftEnter, props.onTab, props.onUndoBeyondRow, props.onRedoBeyondRow, undo, redo]);
 
     // Keep the toolbar's active state in sync as the caret / selection moves.
     useEffect(() => {
@@ -536,7 +585,10 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
     useImperativeHandle(ref, () => ({
         focus: () => {
             const el = editorRef.current;
-            if (!el) {
+            // Read-only: refuse focus outright. The parent still calls this from the toolbar and popover
+            // paths, and focusing a non-editable div would put a visible focus ring on something that
+            // takes no input.
+            if (!el || readOnly) {
                 return;
             }
             el.focus();
@@ -560,17 +612,18 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
         updateEventAt: (unit, event) => spliceUnits(unit, 1, [{ event }], true),
         removeEventAt: (unit) => spliceUnits(unit, 1, [], false),
         getRuns: () => (editorRef.current ? domToRuns(editorRef.current) : null),
-    }), [applyMark, insertPause, insertInterpolation, insertEvent, spliceUnits]);
+    }), [applyMark, insertPause, insertInterpolation, insertEvent, readOnly, spliceUnits]);
 
     return (
         <div
             ref={editorRef}
             className={props.className}
             style={{ ...props.style, caretColor: caretColor ?? undefined }}
-            contentEditable
+            contentEditable={!readOnly}
             suppressContentEditableWarning
             role="textbox"
             aria-multiline="false"
+            aria-readonly={readOnly || undefined}
             data-placeholder={props.placeholder ?? ""}
             onClick={event => {
                 event.stopPropagation();
@@ -620,6 +673,17 @@ export const RichTextInput = forwardRef<RichTextInputHandle, {
                 }
             }}
             onInput={emitChange}
+            onPaste={event => {
+                if (readOnly || !props.onMultiLinePaste) {
+                    return;
+                }
+                if (!/\r?\n/.test(event.clipboardData.getData("text/plain").trim())) {
+                    return;
+                }
+                if (props.onMultiLinePaste(event)) {
+                    event.preventDefault();
+                }
+            }}
             onKeyUp={saveSelection}
             // Clicking into the text states a column as plainly as an arrow does. The row's own
             // mousedown never sees this: a contentEditable counts as an interactive target.

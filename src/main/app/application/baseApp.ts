@@ -25,6 +25,7 @@ import { WindowManager } from "./managers/windowManager";
 import { GlobalStateManager } from "./managers/storage/globalState";
 import { PluginPermissionManager } from "./managers/pluginPermissionManager";
 import { PluginManager } from "./managers/pluginManager";
+import { PluginIconCache } from "./managers/pluginIconCache";
 import { isMainDevMode, parseMainCommandLine } from "./commandLine";
 import { applyThemeMode, getWindowBackgroundColor } from "./theme";
 import { StudioDebugServer } from "./managers/debug/studioDebugServer";
@@ -42,6 +43,9 @@ export type AppEvents = {
     "ready": [];
     "ready-failed": [error: Error];
 };
+
+/** What a dev-server reload broadcast asks for. Mirrors dev-electron.js. */
+type DevReloadTarget = "all" | "workspace" | "builtin-plugins";
 
 export class BaseApp {
     public static Events = {
@@ -62,6 +66,7 @@ export class BaseApp {
     public readonly globalState: GlobalStateManager;
     public readonly pluginPermissionManager: PluginPermissionManager;
     public readonly pluginManager: PluginManager;
+    public readonly pluginIconCache: PluginIconCache;
 
     private initialized: boolean = false;
     private readyError: Error | null = null;
@@ -93,6 +98,7 @@ export class BaseApp {
         this.pluginManager = new PluginManager(this.getUserDataDir(), this.pluginPermissionManager, {
             builtInPluginsDir: this.getBuiltInPluginsDir(),
         });
+        this.pluginIconCache = new PluginIconCache(this.getUserDataDir());
 
         this.protocolManager = new ProtocolManager(this);
         this.windowManager = new WindowManager(this);
@@ -519,33 +525,27 @@ export class BaseApp {
     /**
      * Connect to the development reload server. Failures are never fatal:
      * a missing dev server only disables auto-reload.
+     *
+     * The port comes from --dev-reload-port, which dev-electron.js passes from its
+     * own DEV_RELOAD_PORT. Hardcoding 5588 here did two bad things to a worktree
+     * session on NLS_DEV_RELOAD_PORT: its own reload never arrived, and — with the
+     * main checkout also running — it latched onto *that* session's socket and
+     * reloaded its windows on the other tree's rebuilds.
      */
     private async setupDevReloadSocket(): Promise<void> {
+        const { port, error } = this.commandLine.devReload;
+        if (error) {
+            this.logger.warn(`[Dev] ${error}. Falling back to port ${port}.`);
+        }
+
         try {
             const { WebSocket } = await import("ws");
-            const ws = new WebSocket("ws://localhost:5588");
+            const ws = new WebSocket(`ws://localhost:${port}`);
             ws.onerror = (event) => {
-                this.logger.warn("[Dev] Reload server not reachable; auto-reload disabled.", event.message);
+                this.logger.warn(`[Dev] Reload server on port ${port} not reachable; auto-reload disabled.`, event.message);
             };
             ws.onmessage = (event) => {
-                const target = this.parseDevReloadTarget(event.data);
-                this.windowManager.getWindows().forEach((w) => {
-                    if (w.isClosed()) {
-                        return;
-                    }
-                    if (target === "workspace" && w.getWindowType() !== WindowAppType.Workspace) {
-                        return;
-                    }
-                    // Avoid interrupting an in-flight navigation which causes ERR_ABORTED
-                    try {
-                        const wc = w.getWebContents();
-                        if (!wc.isLoadingMainFrame()) {
-                            w.reload();
-                        }
-                    } catch (_e) {
-                        // Window might be destroyed; ignore
-                    }
-                });
+                void this.handleDevReload(this.parseDevReloadTarget(event.data));
             };
         } catch (error) {
             this.logger.warn("[Dev] Failed to set up reload socket:", error);
@@ -568,7 +568,45 @@ export class BaseApp {
         }
     }
 
-    private parseDevReloadTarget(data: unknown): "all" | "workspace" {
+    /**
+     * Apply one dev reload broadcast.
+     *
+     * `builtin-plugins` is the rebuild of `dist/builtin-plugins`. Reloading the
+     * windows alone would show the same code again: the packages the renderer
+     * loads are the copies the main process synced into userData at start-up, so
+     * the sync has to run again *before* the reload, or a dev edit to a built-in
+     * plugin would only appear after restarting Studio.
+     */
+    private async handleDevReload(target: DevReloadTarget): Promise<void> {
+        if (target === "builtin-plugins") {
+            try {
+                await this.pluginManager.refreshBuiltInPlugins();
+            } catch (error) {
+                this.logger.warn("[Dev] Failed to re-sync built-in plugins:", error);
+            }
+        }
+
+        const workspaceOnly = target !== "all";
+        this.windowManager.getWindows().forEach((w) => {
+            if (w.isClosed()) {
+                return;
+            }
+            if (workspaceOnly && w.getWindowType() !== WindowAppType.Workspace) {
+                return;
+            }
+            // Avoid interrupting an in-flight navigation which causes ERR_ABORTED
+            try {
+                const wc = w.getWebContents();
+                if (!wc.isLoadingMainFrame()) {
+                    w.reload();
+                }
+            } catch (_e) {
+                // Window might be destroyed; ignore
+            }
+        });
+    }
+
+    private parseDevReloadTarget(data: unknown): DevReloadTarget {
         const text = typeof data === "string"
             ? data
             : Buffer.isBuffer(data)
@@ -580,7 +618,9 @@ export class BaseApp {
 
         try {
             const parsed = JSON.parse(text) as { target?: unknown };
-            return parsed.target === "workspace" ? "workspace" : "all";
+            return parsed.target === "workspace" || parsed.target === "builtin-plugins"
+                ? parsed.target
+                : "all";
         } catch {
             return "all";
         }

@@ -10,9 +10,11 @@ import type {
     StoryVariableScope,
     StoryVariableValueType,
 } from "@shared/types/story";
-import { describeDeclaration } from "@shared/types/story";
+import { describeDeclaration, listSceneIdsInDocumentOrder } from "@shared/types/story";
 import { translate } from "@/lib/i18n";
 import { useWorkspace } from "../../../context";
+import { useWorkspaceFrozen } from "@/apps/workspace/hooks/useWorkspaceFrozen";
+import { isRowTextEditable } from "./storySceneReadOnly";
 import { Services } from "@/lib/workspace/services/services";
 import type { CharacterService } from "@/lib/workspace/services/core/CharacterService";
 import type { PanelStateService } from "@/lib/workspace/services/core/PanelStateService";
@@ -27,12 +29,17 @@ import { buildStoryCommandContext } from "./storyCommandContext";
 import { canCommit, parseCommandLine } from "./storyCommandParser";
 import { resolveCommandLine, type StoryCommandResolvedArgs } from "./storyCommandResolution";
 import { getCommandSpec } from "./commands/registry";
+import { opensInspectorAfterCommit } from "./commands/spec";
 import { LocalBlueprintService } from "@/lib/workspace/services/ui-editor/LocalBlueprintService";
+import type { PuppetDescriptionService } from "@/lib/workspace/services/puppet/PuppetDescriptionService";
+import type { StoryPuppetVocabulary } from "./storyCommandValues";
 
 import { collectTempSpeakers, promoteTempSpeaker } from "@/lib/workspace/services/story/storyModel";
 import { CHARACTERS_PANEL_ID } from "../../characters";
+import { PROPERTIES_PANEL_ID } from "../../properties/propertiesPanelId";
 import {
     annotateDialogueGroups,
+    annotateNestingBranches,
     buildDialogueAppearances,
     buildVisibleRows,
     canAcceptChildren,
@@ -51,14 +58,17 @@ import {
     updateTextPayload,
 } from "./storySceneBlockUtils";
 import { isInteractiveTarget, isTextInputActive } from "./storySceneDom";
-import { getStoryEditorLensContainerIds, getStoryEditorViewPrefs, getStoryEditorViewState, patchStoryEditorViewPrefs, patchStoryEditorViewState, setStoryEditorLensContainer, type StoryEditorDensity } from "./storyEditorSessionStore";
-import { applyStagingLensToRows, resolveEffectiveLensContainers } from "./storyStagingLens";
+import { getStoryEditorViewPrefs, getStoryEditorViewState, patchStoryEditorViewPrefs, patchStoryEditorViewState, type StoryEditorDensity } from "./storyEditorSessionStore";
 import { cloneSerializedBlock, insertSerializedClone, serializeBlockSubtree } from "./storySceneClipboard";
 import { getSelectionUnitRange, richRunsToPlain } from "./richText";
 import type { RichTextInputHandle } from "./RichTextInput";
 import type { EditorMode, StoryBlockTarget, StoryCaretTarget, StoryStagePlacement } from "./storySceneEditorTypes";
-import { useStorySceneClipboardHandlers } from "./useStorySceneClipboardHandlers";
+import { useStorySceneClipboardHandlers, type StoryPasteWizardRequest } from "./useStorySceneClipboardHandlers";
+import { materializePastedRows } from "@/lib/story/paste/storyPasteModel";
+import type { PastePlan, PasteSeparatorChoice, SpeakerMappingTarget } from "@/lib/story/paste/storyPasteTypes";
+import { forgetStoryPasteSeparator, getStoryPasteMemory, rememberStoryPasteSpeakers, saveStoryPasteSeparator } from "./storyPasteMemory";
 import { useSlashAtAlias } from "@/apps/workspace/hooks/useSlashAtAlias";
+import { useProjectAudioTracks } from "@/lib/story/useProjectAudioTracks";
 import { isActionCommandLine, toCanonicalCommandLine } from "./commandTrigger";
 
 const STORY_EDITOR_HISTORY_LIMIT = 100;
@@ -90,10 +100,18 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
     const panelStateService = useMemo(() => (context && isInitialized ? context.services.get<PanelStateService>(Services.PanelState) : null), [context, isInitialized]);
     /** Owner of the persistent-variable declarations the story's `persistent` scope points at. */
     const blueprintService = useMemo(() => (context && isInitialized ? context.services.get<LocalBlueprintService>(Services.LocalBlueprint) : null), [context, isInitialized]);
+    /** What a puppet character's model says it contains - the source of every motion / expression / skin the editor offers. */
+    const puppetDescriptionService = useMemo(() => (context && isInitialized ? context.services.get<PuppetDescriptionService>(Services.PuppetDescription) : null), [context, isInitialized]);
     // When on, a leading "@" in an insert slot is rewritten to "/" so it opens the action creator -
     // the escape hatch for a Simplified-Chinese IME, which types "、" for the "/" key. Defaults on for
     // a Simplified-Chinese device; the user can override it in Settings (Editor).
     const slashAtAlias = useSlashAtAlias();
+    /**
+     * Whether this window's project data is frozen. Read here as well as in the tab because two of the
+     * controller's entry points are simultaneously the way to READ a row and the way to start editing
+     * it, and only the controller can tell those branches apart - see the two uses below.
+     */
+    const frozen = useWorkspaceFrozen();
 
     const storyId = payload?.storyId;
     const sceneId = payload?.sceneId;
@@ -163,30 +181,6 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
             patchStoryEditorViewPrefs(panelStateService, { density: value });
         }
     }, [panelStateService]);
-    // Which parallel/race containers show their staging lens (M7). Held as React state for reactivity and
-    // mirrored to PanelStateService so the view survives tab switches and restarts (same persistence as
-    // density). Keyed by container block id; stale ids for deleted containers are inert.
-    const [lensContainerIds, setLensContainerIds] = useState<Set<StoryBlockId>>(() => (panelStateService ? getStoryEditorLensContainerIds(panelStateService) : new Set()));
-    const setContainerLens = useCallback((containerId: StoryBlockId, on: boolean) => {
-        setLensContainerIds(previous => {
-            if (previous.has(containerId) === on) {
-                return previous;
-            }
-            const next = new Set(previous);
-            if (on) {
-                next.add(containerId);
-            } else {
-                next.delete(containerId);
-            }
-            return next;
-        });
-        if (panelStateService) {
-            setStoryEditorLensContainer(panelStateService, containerId, on);
-        }
-    }, [panelStateService]);
-    const toggleContainerLens = useCallback((containerId: StoryBlockId) => {
-        setContainerLens(containerId, !lensContainerIds.has(containerId));
-    }, [lensContainerIds, setContainerLens]);
     const [editorMode, setEditorMode] = useState<EditorMode>({ kind: "idle" });
     /**
      * The line being typed into the open insert slot.
@@ -215,6 +209,50 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
      * show up in this editor's candidates without a reload.
      */
     const [blueprintRevision, setBlueprintRevision] = useState(0);
+    /**
+     * Bumped when a puppet model has described itself. The lookup mounts the author's own runtime, so
+     * it cannot be awaited on a render path - the editor draws with whatever answers are already in,
+     * and this brings it back when one more lands.
+     */
+    const [puppetRevision, setPuppetRevision] = useState(0);
+    /** The project's audio tracks, so `/bgm theme track=Ambience` completes and resolves by name. */
+    const audioTracks = useProjectAudioTracks();
+
+    /**
+     * A freeze that lands while a row is open for editing closes the editor, discarding the draft.
+     *
+     * The author freezes the workspace by an act of their own (browsing a version), so this is a real
+     * path rather than a corner: without it the caret stays in the `contenteditable` and keeps taking
+     * keystrokes that nothing will keep. It sets `idle` directly instead of calling `commitTextEdit`,
+     * because committing is precisely what must not happen - the write boundary would refuse the save,
+     * but the in-memory scene would still carry the edit until the thaw's re-read threw it away.
+     * `slotDiscardedRef` marks an open insert slot as abandoned so its own teardown does not commit it.
+     */
+    useEffect(() => {
+        if (!frozen) {
+            return;
+        }
+        slotDiscardedRef.current = true;
+        insertDraftRef.current = "";
+        // A `Ctrl+Shift+V` pressed just before the freeze landed has no paste left to be consumed by,
+        // so the flag would sit here and turn the first paste after the thaw plain. Belt to the
+        // tab's braces (its `onKeyDown` is freeze-wrapped, so no new flag can be set while frozen).
+        plainPasteRequestedRef.current = false;
+        setEditorMode(current => (current.kind === "text" || current.kind === "insert" ? { kind: "idle" } : current));
+    }, [frozen]);
+
+    /**
+     * The same answer, readable from inside an `await`.
+     *
+     * A callback that closed over `frozen` would report whatever was true when it was created, and the
+     * one place that asks is on the far side of a modal confirm - precisely the window in which the
+     * author can freeze the workspace. See the bulk paste in `useStorySceneClipboardHandlers`.
+     */
+    const frozenRef = useRef(frozen);
+    useEffect(() => {
+        frozenRef.current = frozen;
+    }, [frozen]);
+    const isFrozenNow = useCallback(() => frozenRef.current, []);
 
     // Persist the focused row + selection so they survive the tab unmounting when the author switches
     // away and a Studio restart (paired with the seed above and the scroll persistence in the tab).
@@ -285,6 +323,15 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         });
     }, [blueprintService]);
 
+    useEffect(() => {
+        if (!puppetDescriptionService) {
+            return;
+        }
+        return puppetDescriptionService.onDescriptionChanged(() => {
+            setPuppetRevision(revision => revision + 1);
+        });
+    }, [puppetDescriptionService]);
+
     const scene = useMemo(() => (document && sceneId ? document.scenes[sceneId] ?? null : null), [document, sceneId]);
     /**
      * Temp speakers alive anywhere in this story, offered back as candidates. Derived from the
@@ -293,6 +340,47 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
      */
     const tempSpeakers = useMemo(() => (document ? collectTempSpeakers(document) : []), [document]);
     const characters = useMemo(() => characterService?.listCharacter() ?? [], [characterRevision, characterService]);
+
+    /**
+     * The puppet characters, and whichever of their models have already described themselves.
+     *
+     * Every puppet character in the project, not only the ones this scene mentions: the command line
+     * offers a list the moment the author names a character, which is before any row exists to scan
+     * for. The cost is bounded - the service dedupes concurrent lookups, remembers the answer for the
+     * session and caches it under `editor/cache/`, so a model is mounted once per change to the model
+     * or its runtime rather than once per scene opened.
+     */
+    const puppetCharacters = useMemo(
+        () => characters.filter(character => character.profile.appearance.getKind() === "puppet").map(character => character.profile.getId()),
+        [characters],
+    );
+
+    useEffect(() => {
+        if (!puppetDescriptionService) {
+            return;
+        }
+        for (const characterId of puppetCharacters) {
+            // Fire and forget: it never throws (an unavailable description is a normal return value),
+            // and `onDescriptionChanged` above is what brings an answer back into the render.
+            void puppetDescriptionService.describeCharacter(characterId);
+        }
+    }, [puppetCharacters, puppetDescriptionService]);
+
+    const puppetByCharacterId = useMemo(() => {
+        const vocabularies: Record<string, StoryPuppetVocabulary> = {};
+        for (const characterId of puppetCharacters) {
+            const description = puppetDescriptionService?.peekCharacter(characterId);
+            if (description) {
+                vocabularies[characterId] = {
+                    motions: description.motions,
+                    expressions: description.expressions,
+                    skins: description.skins,
+                    params: description.params,
+                };
+            }
+        }
+        return vocabularies;
+    }, [puppetCharacters, puppetDescriptionService, puppetRevision]);
 
     /** What a name typed on the command line may refer to. Rebuilt as the project changes under it. */
     const commandContext = useMemo(
@@ -303,8 +391,14 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
             sceneId,
             scene,
             persistentVariables: blueprintService?.listPersistentVariables() ?? [],
+            // For the `mode:"value"` blueprints an expression may call by name. Rebuilt with the rest
+            // of the context on `blueprintRevision`, so renaming one in the blueprint editor changes
+            // what the command line resolves without a reload.
+            blueprintDocument: blueprintService?.getBlueprintDocument() ?? null,
+            puppetByCharacterId,
+            audioTracks,
         }),
-        [assetsService, blueprintService, blueprintRevision, characters, document, sceneId, scene],
+        [assetsService, audioTracks, blueprintService, blueprintRevision, characters, document, puppetByCharacterId, sceneId, scene],
     );
     // Each dialogue speaker's accumulated appearance (WI-3), so a dialogue row's avatar can follow the
     // most recent enter/expression. Keyed on the scene's content, not on collapse.
@@ -313,32 +407,27 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         if (!scene) {
             return [];
         }
-        // Staging lens (M7): a container showing its lens is inherently expanded — its direct children
-        // ARE the tracks — so a stale collapse flag must not hide them. `resolveEffectiveLensContainers`
-        // drops deleted/since-changed ids and any lens nested inside another (that shows as a subgroup).
-        // The lens is a staging visualization; "narrative only" hides staging, so it is inert there (and
-        // gating it off avoids a lone narrative child inside a parallel rendering as an orphan track).
-        const effectiveLensIds = narrativeOnly ? new Set<StoryBlockId>() : resolveEffectiveLensContainers(scene, lensContainerIds);
-        const effectiveCollapsed = effectiveLensIds.size > 0
-            ? new Set([...collapsedBlockIds].filter(id => !effectiveLensIds.has(id)))
-            : collapsedBlockIds;
-        let rows = buildVisibleRows(scene, effectiveCollapsed);
+        // The staging lens (M7) used to sit here, doing two things that outlived it once its bar
+        // timeline was removed: it dropped the collapse flag for any container it was on — so the fold
+        // chevron on a parallel block was silently dead for the rest of that project's life — and it
+        // replaced the container's whole SUBTREE with one track per direct child, which quietly hid
+        // grandchildren. Neither had any remaining visual effect to justify it.
+        let rows = buildVisibleRows(scene, collapsedBlockIds);
         // "Narrative only" (WI-6) drops staging rows but leaves each survivor's line number as-is —
         // filtering after buildVisibleRows (which assigns them) is what keeps the numbers un-renumbered.
         if (narrativeOnly) {
             rows = rows.filter(row => isNarrativeRow(row.block));
         }
-        // Swap each lens container's subtree for [header + one bar-timeline track per direct child].
-        rows = applyStagingLensToRows(scene, rows, effectiveLensIds);
         if (dialogueAppearances) {
             rows = rows.map(row => {
                 const appearance = dialogueAppearances.get(row.block.id);
                 return appearance ? { ...row, appearance } : row;
             });
         }
-        // Grouping runs last, over the exact rows that will render (WI-5).
-        return annotateDialogueGroups(rows);
-    }, [collapsedBlockIds, dialogueAppearances, lensContainerIds, narrativeOnly, scene]);
+        // Grouping runs last, over the exact rows that will render (WI-5); the branch lookahead runs
+        // after it, over the same final list, so "the next row" means the next row on screen.
+        return annotateNestingBranches(annotateDialogueGroups(rows));
+    }, [collapsedBlockIds, dialogueAppearances, narrativeOnly, scene]);
     const rowIndexById = useMemo(() => {
         const result = new Map<StoryBlockId, number>();
         visibleRows.forEach((row, index) => result.set(row.block.id, index));
@@ -446,11 +535,18 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         if (!block || !isTextEditableBlock(block)) {
             return;
         }
+        // Frozen: the row stays selected (the mousedown already did that) and the native text selection
+        // stays where the author dragged it, so the line is still readable and copyable - it just does
+        // not become a caret. This gesture never goes through `StoryRowActions.startTextEdit`, so the
+        // no-op there did not cover it; see `isRowTextEditable`.
+        if (!isRowTextEditable(frozen)) {
+            return;
+        }
         const range = getSelectionUnitRange(pending.textEl);
         const segment = getTextSegment(block);
         const caret: StoryCaretTarget = range ? { start: range.start, end: range.end } : "end";
         setEditorMode({ kind: "text", blockId: pending.blockId, value: segment?.value ?? "", rich: segment?.rich, caret });
-    }, [scene]);
+    }, [frozen, scene]);
 
     const runDragSelectAutoScroll = useCallback(() => {
         const container = scrollContainerRef.current;
@@ -703,7 +799,11 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         const hasNameChange = patch.name !== undefined && nextName !== scene.name;
         const hasDescriptionChange = patch.description !== undefined && nextDescription !== (scene.description ?? "");
         const hasBackgroundChange = patch.defaultBackgroundAssetId !== undefined && nextBackgroundAssetId !== (scene.defaultBackgroundAssetId ?? undefined);
-        if (!hasNameChange && !hasDescriptionChange && !hasBackgroundChange) {
+        // The service is the authority on what a bgm patch means; this only decides whether the edit is
+        // worth an undo step, so comparing the whole record is both sufficient and cheap.
+        const hasBgmChange = patch.bgm !== undefined
+            && JSON.stringify(patch.bgm ?? null) !== JSON.stringify(scene.bgm ?? null);
+        if (!hasNameChange && !hasDescriptionChange && !hasBackgroundChange && !hasBgmChange) {
             return false;
         }
 
@@ -752,7 +852,7 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         }
         const block = createBlockForCommand(kind, () => uuidService.generate(), initialText, characterId);
         if (block.kind === "jump" && !block.payload.targetSceneId && document) {
-            block.payload.targetSceneId = Object.keys(document.scenes)[0] ?? "";
+            block.payload.targetSceneId = listSceneIdsInDocumentOrder(document)[0] ?? "";
         }
         return block;
     }, [document, uuidService]);
@@ -1155,7 +1255,11 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         // than a property inspector — a card of fields for a row that has no fields yet is a dead end,
         // and it was the first thing anyone hit after mistyping a command.
         if (block.kind === "invalid") {
-            startLineEdit(block);
+            // Frozen: nothing to fall back to (an invalid row HAS no inspector), so the row stays put
+            // rather than opening a line editor whose text would be discarded on thaw.
+            if (!frozen) {
+                startLineEdit(block);
+            }
             return;
         }
         if (hasInspector(block)) {
@@ -1171,10 +1275,25 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
             return;
         }
         // Any other card-less container (a condition branch, incl. else) adds a line in its body.
-        if (canAcceptChildren(block)) {
+        if (canAcceptChildren(block) && !frozen) {
             startInsertInside(blockId);
         }
-    }, [scene, startInsertInside]);
+    }, [frozen, scene, startInsertInside]);
+
+    /**
+     * Bring the property editor onto the screen. Visibility only — no focus moves, so the caret and the
+     * keyboard stay in the scene exactly where the gesture left them, and the author sees the row's
+     * fields without losing the row.
+     *
+     * This is the one place that decides the rail is *on screen*; what it renders is decided elsewhere,
+     * by the selection the tab publishes (see the rail effect in `StorySceneEditorTab`). Keeping the two
+     * apart is deliberate: the rail following the selection must stay a silent, per-selection thing, or
+     * arrow-keying down a scene would keep re-opening a panel the author closed. Revealing happens only
+     * for a gesture that asks for it.
+     */
+    const revealInspectorPanel = useCallback(() => {
+        uiService?.panels.show(PROPERTIES_PANEL_ID);
+    }, [uiService]);
 
     /** Escape's inspector rung: close the property editor, keeping the row selected. */
     const closeInspector = useCallback(() => {
@@ -1185,21 +1304,28 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
     // open their inspector (or their card-less operation); with nothing selected it falls back to a slot.
     const enterEditOrInspectorForActive = useCallback(() => {
         if (!scene || !activeBlockId) {
-            startInsertAfter(null, true);
+            if (!frozen) {
+                startInsertAfter(null, true);
+            }
             return;
         }
         const block = scene.blocks[activeBlockId];
         if (!block) {
-            startInsertAfter(null, true);
+            if (!frozen) {
+                startInsertAfter(null, true);
+            }
             return;
         }
-        if (isTextEditableBlock(block)) {
+        // Frozen: fall through to the inspector rather than doing nothing. Enter on a dialogue row is
+        // how an author looks at what the row says, and the inspector is the read-only face of it -
+        // opening a caret they cannot keep is the one outcome to avoid.
+        if (isTextEditableBlock(block) && !frozen) {
             const segment = getTextSegment(block);
             setEditorMode({ kind: "text", blockId: activeBlockId, value: segment?.value ?? "", rich: segment?.rich, caret: "end" });
             return;
         }
         activateBlockForInspectorOrOp(activeBlockId);
-    }, [activeBlockId, activateBlockForInspectorOrOp, scene, startInsertAfter]);
+    }, [activeBlockId, activateBlockForInspectorOrOp, frozen, scene, startInsertAfter]);
 
     const commitNarrationFromInsert = useCallback((focusNext: boolean) => {
         if (editorMode.kind !== "insert" || slotDiscardedRef.current) {
@@ -1418,9 +1544,10 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
             return false;
         }
         const block = spec.build(args, { generateId: () => uuidService.generate(), context: commandContext });
-        insertBlock(block, editorMode.slot.afterBlockId, spec.inspectorAfterCommit === true, { target: editorMode.slot.target, replaceBlockId: editorMode.slot.replaceBlockId });
+        const openInspector = opensInspectorAfterCommit(spec, block);
+        insertBlock(block, editorMode.slot.afterBlockId, openInspector, { target: editorMode.slot.target, replaceBlockId: editorMode.slot.replaceBlockId });
         scaffoldContainer(block, args.test?.kind === "expression" ? args.test.expression : undefined);
-        if (spec.inspectorAfterCommit) {
+        if (openInspector) {
             return true;
         }
         // A speaker with no line yet (`/say Alice`) lands the caret in the body, exactly as picking a
@@ -1701,9 +1828,38 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         });
     }, []);
 
-    const { copySelectionToClipboard, handlePaste } = useStorySceneClipboardHandlers({
+    /**
+     * The prose paste the wizard is standing over, or null.
+     *
+     * Nothing has been written while this is set - not a row, not a character - so cancelling is
+     * exactly "drop this", with no undo step and nothing to clean up.
+     */
+    const [pasteWizard, setPasteWizard] = useState<StoryPasteWizardRequest | null>(null);
+    /** Bumped when a separator preset is saved or dropped; see {@link pasteMemory}. */
+    const [pasteMemoryRevision, setPasteMemoryRevision] = useState(0);
+
+    /**
+     * Anything that takes focus off the open insert slot has to say so first: the slot commits its line
+     * on blur, and a half-typed `/bg for` committed that way is an `invalid` row a production build
+     * refuses to compile. `slotDiscardedRef` is the existing latch for "this slot's blur means nothing".
+     */
+    const suspendInsertSlotCommit = useCallback(() => {
+        if (editorMode.kind === "insert") {
+            slotDiscardedRef.current = true;
+        }
+    }, [editorMode]);
+
+    /** Undo {@link suspendInsertSlotCommit} once nothing is stealing focus any more. */
+    const resumeInsertSlotCommit = useCallback(() => {
+        if (editorMode.kind === "insert") {
+            slotDiscardedRef.current = false;
+        }
+    }, [editorMode]);
+
+    const { copySelectionToClipboard, handlePaste, handleRowTextPaste, insertPastedBlocks } = useStorySceneClipboardHandlers({
         storyService,
         uuidService,
+        uiService,
         storyId,
         sceneId,
         scene,
@@ -1712,12 +1868,91 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         selectedBlockIds,
         activeBlockId,
         visibleRows,
+        editorMode,
+        insertInputRef,
         plainPasteRequestedRef,
+        isFrozen: isFrozenNow,
         recordHistory,
         setActiveBlockId,
         setSelectedBlockIds,
         setEditorMode,
+        requestPasteWizard: setPasteWizard,
+        suspendInsertSlotCommit,
+        resumeInsertSlotCommit,
+        dismissInsertChooser,
     });
+
+    const cancelPasteWizard = useCallback(() => {
+        setPasteWizard(null);
+        resumeInsertSlotCommit();
+    }, [resumeInsertSlotCommit]);
+
+    /**
+     * Turn the wizard's plan into rows.
+     *
+     * Order matters and is the reason this lives here rather than in the modal: the characters the
+     * author asked for are created FIRST, so `materializePastedRows` can bind their real ids, and the
+     * mapping memory is written with those ids rather than with "create one" - otherwise importing
+     * chapter two would create a second copy of every character chapter one made.
+     *
+     * `promoteTempSpeaker` is deliberately not used. It rebinds every matching temp speaker in the
+     * whole document, and a paste must not silently rewrite rows the author was not looking at.
+     *
+     * `authoredMappings` is only what the author changed from the wizard's own defaults, so nothing
+     * guessed is ever written to the per-project memory.
+     */
+    const confirmPasteWizard = useCallback((plan: PastePlan, authoredMappings: Record<string, SpeakerMappingTarget>) => {
+        const request = pasteWizard;
+        // Closed rather than left standing: a confirm that cannot run (the workspace froze under the
+        // open dialog, a service went away on a project switch) must not leave the author pressing a
+        // button that does nothing.
+        if (!request || !uuidService || !characterService || !storyService || !storyId || !sceneId || frozen) {
+            cancelPasteWizard();
+            return;
+        }
+        try {
+            const createdCharacterIds: Record<string, string> = {};
+            for (const name of plan.charactersToCreate) {
+                createdCharacterIds[name] = characterService.createCharacter(name).profile.getId();
+            }
+            const { blocks } = materializePastedRows(plan, {
+                generateId: () => uuidService.generate(),
+                createdCharacterIds,
+            });
+            recordHistory();
+            insertPastedBlocks(blocks, request.target);
+            // An open insert slot survives the wizard: its line is the author's, uncommitted, and
+            // going idle here would drop it without ever writing it anywhere. Every other mode has
+            // nothing in flight (a row being edited was committed by the modal taking focus).
+            setEditorMode(current => (current.kind === "insert" ? current : { kind: "idle" }));
+            rememberStoryPasteSpeakers(panelStateService, resolveMappingsForMemory(authoredMappings, createdCharacterIds));
+            // The next paste in this session has to see what this one just decided - that is the whole
+            // point of the memory, and the store is on disk rather than in state, so nothing else says so.
+            setPasteMemoryRevision(revision => revision + 1);
+        } finally {
+            setPasteWizard(null);
+            resumeInsertSlotCommit();
+        }
+    }, [cancelPasteWizard, characterService, frozen, insertPastedBlocks, panelStateService, pasteWizard, recordHistory, resumeInsertSlotCommit, sceneId, storyId, storyService, uuidService]);
+
+    const savePasteSeparator = useCallback((name: string, choice: PasteSeparatorChoice) => {
+        saveStoryPasteSeparator(panelStateService, name, choice);
+        setPasteMemoryRevision(revision => revision + 1);
+    }, [panelStateService]);
+
+    const forgetPasteSeparator = useCallback((name: string) => {
+        forgetStoryPasteSeparator(panelStateService, name);
+        setPasteMemoryRevision(revision => revision + 1);
+    }, [panelStateService]);
+
+    // The memory lives on disk, not in React state, so a bump is what tells the open wizard that a
+    // preset was just saved or dropped. Reading and writing it is not a project write and stays live
+    // on a frozen workspace (see `storyPasteMemory`).
+    const pasteMemory = useMemo(
+        () => getStoryPasteMemory(panelStateService),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [panelStateService, pasteMemoryRevision],
+    );
 
     const handleCopy = useCallback((event: ClipboardEvent<HTMLDivElement>) => {
         if (!isStoryEditorFocusActive()) {
@@ -2074,7 +2309,11 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         if (!isStoryEditorFocusActive()) {
             return;
         }
-        if (isTextInputActive()) {
+        // The insert slot is the one text input this editor pastes *for* (see the root paste handler's
+        // matching carve-out), so the no-wizard gesture has to reach it too - otherwise the caret being
+        // in the slot silently turned `Ctrl+Shift+V` back into an ordinary paste, which opens the very
+        // wizard it means to skip. The slot's own line is still never committed by that paste.
+        if (isTextInputActive(insertInputRef.current)) {
             return;
         }
         if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "v") {
@@ -2129,24 +2368,54 @@ export function useStorySceneEditorController(tabId: string, payload: StoryScene
         activeBlockId, selectedBlockIds, collapsedBlockIds, editorMode, addRowFocused, selectionRevision,
         characters, commandContext, visibleRows, shouldRenderActiveInsertSlot,
         density, setDensity, narrativeOnly, setNarrativeOnly,
-        lensContainerIds, toggleContainerLens,
         rootRef, scrollContainerRef, insertInputRef, textInputRef, uuidService,
         focusRoot, focusWorkspace, revealBlock, handleKeyDown, copySelectionToClipboard: handleCopy, handlePaste: handlePasteInEditor,
+        handleRowTextPaste,
+        pasteWizard, pasteMemory, cancelPasteWizard, confirmPasteWizard, savePasteSeparator, forgetPasteSeparator,
         deleteRows, deleteSelection, replaceRowWithBlankLine, startInsertAfter, startInsertBefore, selectRow, beginDragSelection,
         selectionRootIds, toggleDisableSelection,
         extendDragSelection, toggleCollapsed, setEditorMode, updateBlockPayloadFor, updateBlockPayloads, updateSceneMetadata,
         setDialogueSpeaker, setDialogueGroupPosition, createCharacterFromSpeaker, commitTextEdit, handleInsertValueChange,
-        undoEdit, redoEdit,
+        // Exposed for the writes that arrive from OUTSIDE this tab (a script import, driven from the
+        // story panel or the palette) and must still land as one undo step here.
+        recordHistory, undoEdit, redoEdit,
         startInsertAfterSelection, indentSelection, selectAllRows, moveActiveRowSelection,
         insertContinuationAfterCurrentTextEdit, commitNarrationFromInsert, handleInsertBackspaceEmpty, chooseCommand, chooseCharacterForInsert,
         dismissInsertChooser, discardInsertSlot, resolveInsertLine, commitInvalidFromInsert, chooseTempSpeakerForInsert, tempSpeakers,
         createActionFromSidebar, addInsideContainer, addConditionBranch,
         navigateFromTextEdit, resetGoalColumn, handleBackspaceAtEmptyStart, enterEditOrInspectorForActive,
-        activateBlockForInspectorOrOp, closeInspector,
+        activateBlockForInspectorOrOp, closeInspector, revealInspectorPanel,
         extendRowSelection, moveSelectedRows, duplicateSelection, jumpRowSelection, pageRowSelection,
         moveDraggedBlockAfter, moveDraggedBlockToSortablePosition, startDraggingBlock, endDraggingBlock,
         createLayerBeforeBlock, slashAtAlias,
     };
+}
+
+/**
+ * The mapping decisions as they should be REMEMBERED, which is not quite as they were made.
+ *
+ * A `createCharacter` decision is stored as the character it actually created. Storing the decision
+ * verbatim would mean the next chapter opens with "create a character called 林" pre-selected for a 林
+ * that now exists - one paste per chapter, one duplicate cast per chapter.
+ */
+function resolveMappingsForMemory(
+    authoredMappings: Record<string, SpeakerMappingTarget>,
+    createdCharacterIds: Record<string, string>,
+): Record<string, SpeakerMappingTarget> {
+    const resolved: Record<string, SpeakerMappingTarget> = {};
+    for (const [key, target] of Object.entries(authoredMappings)) {
+        if (target.kind !== "createCharacter") {
+            resolved[key] = target;
+            continue;
+        }
+        // The plan named the characters to create by the label the author saw, so the label is the
+        // lookup. A name that somehow did not get created is dropped rather than remembered wrong.
+        const created = Object.entries(createdCharacterIds).find(([name]) => name.trim().toLowerCase() === key);
+        if (created) {
+            resolved[key] = { kind: "character", characterId: created[1] };
+        }
+    }
+    return resolved;
 }
 
 /**

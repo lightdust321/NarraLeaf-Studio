@@ -8,6 +8,7 @@ import type {
     StoryCommandStageObjectKind,
     StoryCommandTargetKind,
     StoryCommandValue,
+    StoryPuppetChannel,
 } from "../storyCommandValues";
 import type { StoryCommandGroupId } from "../storyCommandCategories";
 
@@ -85,8 +86,15 @@ export type StoryCommandSpec<P extends StoryCommandParamsShape = StoryCommandPar
      * `/image forest.png` land an image called `forest`. Returns only the keys it adds.
      */
     deriveArgs?: (args: ResolvedArgsOf<P>, context: StoryCommandContext) => Partial<Record<keyof P & string, StoryCommandValue>>;
-    /** Open the property inspector right after commit - for commands whose surface is inspector-first (`/fx`). */
-    inspectorAfterCommit?: boolean;
+    /**
+     * Open the property inspector right after commit - for commands whose surface is inspector-first
+     * (`/fx`).
+     *
+     * A predicate is for a command where only SOME lines are inspector-first: `/camera motion` has to
+     * pick a Story Motion, which is a binding no line can carry, while `/camera zoom 2` is complete as
+     * typed and must not have the caret yanked out of the row.
+     */
+    inspectorAfterCommit?: boolean | ((block: StoryBlock) => boolean);
     /**
      * Container scaffolding the controller runs after insert: `condition` creates the if-branch
      * (carrying this line's `test` expression), `choice` creates the first option.
@@ -165,6 +173,16 @@ export function asText(value: StoryCommandValue | undefined): string | undefined
     return trimmed === "" ? undefined : trimmed;
 }
 
+/** A puppet's requested state name, or undefined - which the payload stores as "no request" (`null`). */
+export function asPuppetName(value: StoryCommandValue | undefined): string | undefined {
+    return value?.kind === "puppetName" ? value.name : undefined;
+}
+
+/** A resolved project audio track's id, or undefined - which means "leave the row's default". */
+export function asAudioTrackId(value: StoryCommandValue | undefined): string | undefined {
+    return value?.kind === "audioTrack" ? value.trackId : undefined;
+}
+
 /** The resolved target of a generic verb (`/show poster`), or undefined while unresolved. */
 export function asTarget(value: StoryCommandValue | undefined): Extract<StoryCommandValue, { kind: "target" }>["target"] | undefined {
     return value?.kind === "target" ? value.target : undefined;
@@ -182,6 +200,28 @@ export function secondsParam(hint = "duration"): StoryCommandParamSpec {
 /** The `at=` word list (bible §1.2). Exported so a positional placement slot spells the same three words. */
 export const PLACEMENT_OPTIONS = [{ value: "left" }, { value: "center" }, { value: "right" }] as const;
 
+/**
+ * A state name of a puppet-kind character's backend, on one channel (`/motion Doll run`).
+ *
+ * Never `core`. The engine's `null` on any of these channels is the *absence* of a request, and it
+ * visibly clears - so `/motion Doll` with no name is a legal, meaningful line ("stop running, rest"),
+ * and requiring the name would have deleted the only way to say it.
+ */
+export function puppetNameParam(channel: StoryPuppetChannel, dependsOn: string, hint: string): StoryCommandParamSpec {
+    return { hint, type: { kind: "puppetName", channel, dependsOn }, positional: true };
+}
+
+/**
+ * `track=` - the project audio track a play lands on.
+ *
+ * Only on the two commands that CREATE a sound (`/bgm`, `/sound`). A `/vol piano 0.4` addresses a
+ * handle that already has a track and cannot be given a second one, so offering the key there would
+ * be a control that reads as an edit and compiles to a diagnostic.
+ */
+export function audioTrackParam(): StoryCommandParamSpec {
+    return { hint: "track", type: { kind: "audioTrack" } };
+}
+
 /** `at=` - a placement. */
 export function placementParam(): StoryCommandParamSpec {
     return {
@@ -197,6 +237,19 @@ export function placementParam(): StoryCommandParamSpec {
  * `accepts` is load-bearing twice over: resolution dispatches on it, and the sidebar files the command
  * under every subject it names (§4.2). Widening it therefore adds menu entries as well as legal lines.
  */
+/**
+ * Whether a just-committed block should route the author into the property inspector. The one place
+ * that reads {@link StoryCommandSpec.inspectorAfterCommit}, so its boolean and predicate forms cannot
+ * drift apart at the two call sites the controller has.
+ */
+export function opensInspectorAfterCommit(
+    spec: { inspectorAfterCommit?: boolean | ((block: StoryBlock) => boolean) } | null | undefined,
+    block: StoryBlock,
+): boolean {
+    const rule = spec?.inspectorAfterCommit;
+    return typeof rule === "function" ? rule(block) : rule === true;
+}
+
 export function targetParam(
     accepts: readonly StoryCommandTargetKind[],
     options?: { core?: boolean; skippable?: boolean; fallbackKind?: StoryCommandStageObjectKind },

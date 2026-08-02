@@ -15,6 +15,7 @@ import {
     Narrator,
     Pause,
     Persistent,
+    Puppet,
     Push,
     Reveal,
     Scene,
@@ -72,10 +73,13 @@ import type {
     StoryVariableRef,
 } from "@shared/types/story";
 import {
+    collectStoryExpressionInvocations,
     collectStoryExpressionVariables,
     duplicateSceneLabels,
     isStoryExpressionEvaluable,
+    storyVisitedRefId,
     layerActionTargetRef,
+    listScenesInDocumentOrder,
     sceneLabelNames,
     resolveDisplayableTargetRef,
     resolveStoryLayerRef,
@@ -84,7 +88,7 @@ import {
     storyPersistentDefs,
     storyVariableRefKey,
 } from "@shared/types/story";
-import type { StoryExpressionReader } from "@shared/utils/storyExpressionEval";
+import type { StoryExpressionEnv } from "@shared/utils/storyExpressionEval";
 import { evaluateStoryExpression, isTruthy, strictEquals, toDisplayString } from "@shared/utils/storyExpressionEval";
 import type { BlueprintDocument } from "@shared/types/blueprint/document";
 import type { PersistentVariableRuntimeTable } from "@shared/types/variables/registry";
@@ -96,6 +100,17 @@ import {
 import type { GameLocalizationBundle } from "@shared/types/localization";
 import { resolveLocaleChain } from "@shared/types/localization";
 import type { GameVoiceBundle } from "@shared/types/voice";
+import type { AudioClipRegion } from "@shared/types/audio";
+import { audioClipRegionToSoundConfig } from "@shared/types/audio";
+import type { AudioTrackChannel, AudioTrackPlayback, ProjectAudioTrack } from "@shared/types/audioTrack";
+import {
+    AUDIO_TRACK_CHANNELS,
+    AUDIO_TRACK_ID_VOICE,
+    BUILTIN_AUDIO_TRACKS,
+    resolveAudioTrack,
+    resolveAudioTrackChain,
+    resolveAudioTrackPlayback,
+} from "@shared/types/audioTrack";
 import { parseTranslatedText } from "@shared/utils/localizationText";
 import {
     boolProp,
@@ -125,6 +140,14 @@ import {
     type CompileStoryActionScriptInput,
     type StoryActionFnCatalog,
 } from "./storyActionBlueprint";
+import {
+    createStoryVisitedPersistent,
+    isStoryVisited,
+    markStoryVisitedStatement,
+    STORY_VISITED_OPTIONS_KEY,
+    STORY_VISITED_SCENES_KEY,
+    type StoryVisitedContent,
+} from "./storyVisited";
 
 /**
  * App-level persistent variable bridge (shared with UI blueprints). `get` reads a cached snapshot
@@ -274,6 +297,54 @@ function voiceConfigForLine(ctx: SceneCompileContext, textId: string): { voiceId
     return ctx.voiceIdMap && ctx.voiceIdMap[textId] ? { voiceId: textId } : undefined;
 }
 
+/** Which character speaks each voice unit, so a take can be routed to that character's bus. */
+function speakerByTextId(document: StoryDocument): Map<string, string> {
+    const speakers = new Map<string, string>();
+    for (const scene of Object.values(document.scenes ?? {})) {
+        for (const block of Object.values(scene.blocks ?? {})) {
+            if (block.kind !== "nodeAction" || block.payload.action !== "dialogue") {
+                continue;
+            }
+            const characterId = block.payload.characterId?.trim();
+            const textId = block.payload.text?.textId;
+            if (characterId && textId) {
+                speakers.set(textId, characterId);
+            }
+        }
+    }
+    return speakers;
+}
+
+/**
+ * The engine's `Scene.voices` table, with each take routed to its speaker's bus.
+ *
+ * The voice *module* is the pipeline a voiced game actually uses - takes keyed by unit id, one set
+ * per language - so per-character voice volume that only reached the per-line `voiceAssetId`
+ * fallback would be a feature that works in the demo and not in the game.
+ *
+ * A take whose speaker sits on the plain `voice` bus stays a bare URL, which is exactly what the
+ * table held before this existed: the engine wraps a string in `Sound.voice()` itself, so a project
+ * with no per-character track produces the same table it always did, entry for entry.
+ */
+function buildSceneVoices(input: {
+    document: StoryDocument;
+    voiceIdMap: Record<string, string>;
+    characters: ReadonlyMap<string, DevModeCharacterSummary>;
+    audioTracks: readonly ProjectAudioTrack[];
+}): Record<string, string | Sound> {
+    const speakers = speakerByTextId(input.document);
+    const voices: Record<string, string | Sound> = {};
+    for (const [unitId, url] of Object.entries(input.voiceIdMap)) {
+        const characterId = speakers.get(unitId);
+        const requested = characterId ? input.characters.get(characterId)?.voiceTrackId : undefined;
+        const busId = resolveVoiceBusId(input.audioTracks, requested);
+        voices[unitId] = busId === AUDIO_TRACK_ID_VOICE
+            ? url
+            : createBusSound(input.audioTracks, busId, AUDIO_TRACK_ID_VOICE, { src: url });
+    }
+    return voices;
+}
+
 export type NlrStoryCompileDiagnostic = {
     level: "warning" | "error";
     blockId?: string;
@@ -295,7 +366,12 @@ type NlrStatement = unknown;
 type NlrChainLike = {
     getActions: () => NlrAction[];
 };
-export type StoryAssetKind = "image" | "audio" | "video" | "font" | "other";
+/**
+ * `model` is the multi-file bundle a puppet draws — a manifest plus whatever it names. It resolves
+ * to the bundle's *entry file* URL, and the engine resolves the siblings off it (`resolveSibling`),
+ * so nothing here ever enumerates a bundle's members.
+ */
+export type StoryAssetKind = "image" | "audio" | "video" | "font" | "model" | "other";
 type NlrCondition = Lambda<boolean> | ((ctx: ScriptCtx) => boolean);
 
 /** Name-keyed NLR elements a compiled scene created; lets hosts look up live objects (e.g. a preview's transform target). */
@@ -303,6 +379,13 @@ export type CompiledSceneElements = {
     images: Map<string, Image>;
     texts: Map<string, Text>;
     layers: Map<string, Layer>;
+    /** Puppet-kind characters, keyed by the same stage name their image-backed siblings use. */
+    puppets: Map<string, Puppet>;
+    /**
+     * Named sounds this scene's compile built, keyed by the name the sound-control family addresses
+     * them by - `bgm` for the music channel, the derived object name for a `/sound`.
+     */
+    sounds: Map<string, Sound>;
 };
 
 export type CompiledNlrStory = {
@@ -318,6 +401,12 @@ export type CompiledNlrStory = {
      * namespace-prefix convention. Empty when the compiled story has no saved namespace.
      */
     savedNamespaceName: string;
+    /**
+     * Storable namespace holding the visited record (see `./storyVisited`), resolved the same way as
+     * {@link CompiledNlrStory.savedNamespaceName}. Hosts read `Is Scene Visited` / `Is Option Picked`
+     * out of it. Empty when the compile builds no visited namespace (the boot-time empty story).
+     */
+    visitedNamespaceName: string;
     /**
      * Per-scene Storable namespace holding that scene's "scene" (editor: Local) variables, keyed by
      * Studio scene id. A scene-local namespace only exists while its scene is the active one at
@@ -364,6 +453,10 @@ export type StagePreviewCompileInput = {
     /** M-VAR: persistent variable registry table, baked into the bundle; replaces the old blueprint-doc field. */
     persistentVariables?: PersistentVariableRuntimeTable;
     persistence?: StoryPersistenceBridge;
+    /** In/out points marked on audio assets; see {@link CompileInput.audioClips}. */
+    audioClips?: Record<string, AudioClipRegion>;
+    /** The project's audio tracks; see {@link CompileInput.audioTracks}. */
+    audioTracks?: readonly ProjectAudioTrack[];
     /**
      * Fires synchronously once the pre-posed stage state has been fully applied (elements
      * registered, residual effects settled) - the first frame at which the stage is a faithful
@@ -409,8 +502,23 @@ type SceneCompileContext = {
     avatarAssetIdByUrl: Map<string, string>;
     /** Stage sprites already registered as portraits, so a second row does not register them twice. */
     boundPortraits?: WeakSet<Image>;
+    /**
+     * Characters whose dialog avatar this compile has already decided — a stage sprite's resolver, or
+     * a puppet's flat url.
+     *
+     * Compile-wide, not per scene, and that is the whole point: `Character` instances are shared
+     * across the scenes of one compile, so a character staged in scene 1 must not have its live
+     * resolver overwritten by scene 2's "never appeared here, use the default" pass. Whoever gets
+     * here first wins, and the fallback pass ({@link bindOffstageDefaultAvatars}) runs last.
+     */
+    avatarBoundCharacterIds: Set<string>;
     /** Single NLR Persistent (Storable-backed, per-save) holding all "saved" variables. */
     savedPersistent: Persistent<Record<string, StoryLiteralValue>>;
+    /**
+     * The visited record's Persistent (see `./storyVisited`). Compile-wide like `savedPersistent`,
+     * because the record is: a scene entered from another scene must land in the same two sets.
+     */
+    visitedPersistent: Persistent<StoryVisitedContent>;
     /** Scene-scope declaration table of this scene (variableId → def), scanned once per compile. */
     sceneVariables: Record<string, StorySceneVariableDefinition>;
     /** Document-wide "saved" declaration table (variableId → def), scanned once per compile. */
@@ -429,10 +537,25 @@ type SceneCompileContext = {
     localization?: SceneLocalizationResolver;
     /** Active voice language's unit id → clip URL map; absent when the project has no voice or the host passes none. */
     voiceIdMap?: Record<string, string>;
+    /** Asset id → marked in/out points, folded into every `Sound` this compile builds. */
+    audioClips?: Record<string, AudioClipRegion>;
+    /** The project's audio tracks; already defaulted to the built-ins by the caller. */
+    audioTracks: readonly ProjectAudioTrack[];
+    /**
+     * The track each named sound handle was created on, keyed the same way `sounds` is.
+     *
+     * Two rows may address one handle - `/sound piano` then `/vol piano 0.4` - and only the first
+     * creates it. Recording the track it was created on is what lets a later row resolve the SAME
+     * bus instead of the built-in fallback, and what lets a second creating row that names a
+     * *different* track be reported rather than silently ignored (see {@link getSound}).
+     */
+    soundTrackIds: Map<string, string>;
     /** Fn declarations shared across all story-action blueprints in this scene. */
     sceneFnCatalog: StoryActionFnCatalog;
     images: Map<string, Image>;
     texts: Map<string, Text>;
+    /** Puppet-kind characters. A separate map because a `Puppet` is not an `Image` and shares no API with one. */
+    puppets: Map<string, Puppet>;
     layers: Map<string, Layer>;
     videos: Map<string, Video>;
     vfx: Map<string, Vfx>;
@@ -462,6 +585,24 @@ type CompileInput = {
     /** Game voice (bundle payload + current voice-language getter); see {@link StoryVoiceRuntime}. */
     voice?: StoryVoiceRuntime;
     /**
+     * In/out points marked on audio assets, keyed by asset id (the bundle's `audio.clips`).
+     *
+     * Every `Sound` this compile builds folds the region of its own asset in, so a clip loops where
+     * the author marked it rather than over the whole file. Absent means "no clip is marked", which
+     * plays everything whole.
+     */
+    audioClips?: Record<string, AudioClipRegion>;
+    /**
+     * The project's audio tracks (`editor/audio-tracks.json`), which every audio row resolves against
+     * for its bus, its gain multiplier and its fade/loop defaults.
+     *
+     * Optional so a host that has not been wired yet still compiles: absent means
+     * {@link BUILTIN_AUDIO_TRACKS}, i.e. the three seeded tracks, which reproduce exactly what this
+     * compiler hard-coded before tracks existed. A project that never opened the Audio surface has
+     * those three and nothing else, so for it the two are the same list.
+     */
+    audioTracks?: readonly ProjectAudioTrack[];
+    /**
      * Row-precise launch ("play from here" in Dev Mode). When set, the entry scene is replaced by a
      * one-shot pre-posed scene: the stage arrives at `targetBlockId`'s settled state (from the
      * snapshot) and then plays the real story forward from that row — following jumps into the other
@@ -473,6 +614,12 @@ type CompileInput = {
 
 const EMPTY_IMAGE_SRC = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'></svg>";
 const SCENE_INITIAL_BACKGROUND_BLOCK_ID = "__scene_initial_background";
+const SCENE_BACKGROUND_MUSIC_BLOCK_ID = "__scene_background_music";
+/**
+ * The reserved registry name the sound-control family addresses when no target is given
+ * (`/vol 0.5` is the music channel). Mirrors `BGM_OBJECT_NAME` in the editor.
+ */
+const BGM_SOUND_NAME = "bgm";
 const EMPTY_STORY_ID = "__nlr_empty_story__";
 const EMPTY_SCENE_ID = "__nlr_empty_scene__";
 const UNKNOWN_CHARACTER_ID = "__unknown_character__";
@@ -500,6 +647,7 @@ export function createEmptyCompiledNlrStory(): CompiledNlrStory {
         avatarAssetIdByUrl: new Map(),
         actionIdBindings: [],
         savedNamespaceName: "",
+        visitedNamespaceName: "",
         sceneLocalNamespaceNames: {},
         diagnostics: [],
     };
@@ -517,6 +665,8 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
     const sceneElements: Record<string, CompiledSceneElements> = {};
     const characters = new Map<string, Character>();
     const avatarAssetIdByUrl = new Map<string, string>();
+    // Compile-wide, because `characters` is: see `SceneCompileContext.avatarBoundCharacterIds`.
+    const avatarBoundCharacterIds = new Set<string>();
     const characterSummaries = new Map((input.characters ?? []).map(character => [character.id, character]));
     const animations = new Map(Object.entries(input.animations ?? {}));
     const assetUrlCache = new Map<string, string | null>();
@@ -525,12 +675,18 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
     const voiceIdMap = input.voice
         ? await buildSceneVoiceMap({ voice: input.voice, resolveAssetUrl, assetUrlCache, diagnostics })
         : undefined;
+    const audioTracks = input.audioTracks ?? BUILTIN_AUDIO_TRACKS;
+    const sceneBackgroundMusic = new Map<string, { sound: Sound; trackId: string }>();
     const allScenes = await createNlrScenes({
         document: input.document,
         resolveAssetUrl,
         assetUrlCache,
         diagnostics,
         voiceIdMap,
+        audioClips: input.audioClips,
+        audioTracks,
+        characters: characterSummaries,
+        backgroundMusic: sceneBackgroundMusic,
     });
 
     // Single Storable-backed namespace seeded with every saved variable's default.
@@ -545,6 +701,10 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         Object.assign(savedDefaults, input.launch.snapshot.savedVariables);
     }
     const savedPersistent = nlrStory.createPersistent(SAVED_PERSISTENT_NAMESPACE, savedDefaults);
+    // Deliberately NOT seeded from `input.launch`: a row-precise launch fabricates a starting state,
+    // and pretending the player had already walked the scenes on the way there would put fake
+    // entries in a record whose whole job is to say where the player has actually been.
+    const visitedPersistent = createStoryVisitedPersistent(nlrStory);
     const persistentDefaults = collectPersistentDefaults(input.document);
     const persistentVariables = input.persistentVariables ?? {};
     const persistentView = collectPersistentView(input.document, persistentVariables);
@@ -552,8 +712,10 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
     pushPersistentNameCollisionDiagnostics(diagnostics, persistentView);
     const localization = input.localization ? createSceneLocalizationResolver(input.localization) : undefined;
 
-    for (const scene of Object.values(input.document.scenes)) {
+    // Document order, so the Problems panel reads down the story instead of down a UUID sort.
+    for (const scene of listScenesInDocumentOrder(input.document)) {
         const nlrScene = allScenes[scene.id];
+        const sceneMusic = sceneBackgroundMusic.get(scene.id);
         const sceneFnCatalog = collectSceneStoryActionFns({
             document: input.document,
             blueprintDocument: input.blueprintDocument,
@@ -568,7 +730,9 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
             characters,
             characterSummaries,
             avatarAssetIdByUrl,
+            avatarBoundCharacterIds,
             savedPersistent,
+            visitedPersistent,
             sceneVariables: sceneVariableDefs(scene),
             savedVariables,
             persistentDefaults,
@@ -581,10 +745,16 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
             sceneFnCatalog,
             images: new Map(),
             texts: new Map(),
+            puppets: new Map(),
             layers: new Map(),
             videos: new Map(),
             vfx: new Map(),
-            sounds: new Map(),
+            // Seeded with the scene's configured track under the name the sound-control family
+            // defaults to, so `/vol 0.5` on a scene with music means what it looks like.
+            sounds: sceneMusic ? new Map([[BGM_SOUND_NAME, sceneMusic.sound]]) : new Map(),
+            soundTrackIds: sceneMusic ? new Map([[BGM_SOUND_NAME, sceneMusic.trackId]]) : new Map(),
+            audioClips: input.audioClips,
+            audioTracks,
             animations,
             resolveAssetUrl,
             assetUrlCache,
@@ -595,7 +765,15 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         // Seed declared scene-local defaults at the head of the scene's statement list. They must be
         // statements (not build-time sets): `Scene.local.init` resets the namespace on every scene
         // entry, so the seeds have to re-run each time the scene starts.
-        const seeds: NlrStatement[] = [];
+        //
+        // The visit is recorded from the same position, and for the same reason: it belongs to the
+        // moment the scene STARTS, and it must re-run on every entry (a re-entry after a load has to
+        // put the id back). Nothing an author writes is involved - Ink's `visited`, Ren'Py's
+        // `seen_label` and Yarn's `visited()` are all automatic, and a feature that needs a manual
+        // marker row on every scene is a feature nobody turns on.
+        const seeds: NlrStatement[] = [
+            markStoryVisitedStatement(visitedPersistent, STORY_VISITED_SCENES_KEY, scene.id),
+        ];
         for (const def of Object.values(ctx.sceneVariables)) {
             if (def.defaultValue !== undefined) {
                 seeds.push(nlrScene.local.set(def.storageKey, def.defaultValue as any));
@@ -603,7 +781,7 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         }
         const statements = await compileBlockList(ctx, scene.rootBlockIds);
         nlrScene.action([...seeds, ...statements] as unknown as Parameters<Scene["action"]>[0]);
-        sceneElements[scene.id] = { images: ctx.images, texts: ctx.texts, layers: ctx.layers };
+        sceneElements[scene.id] = { images: ctx.images, texts: ctx.texts, layers: ctx.layers, puppets: ctx.puppets, sounds: ctx.sounds };
     }
 
     // Row-precise launch: the story enters through a one-shot pre-posed scene that arrives at the
@@ -620,7 +798,9 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
             characters,
             characterSummaries,
             avatarAssetIdByUrl,
+            avatarBoundCharacterIds,
             savedPersistent,
+            visitedPersistent,
             savedVariables,
             persistentDefaults,
             persistentKeys,
@@ -635,6 +815,17 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         : allScenes[input.sceneId];
     nlrStory.entry(nlrEntryScene);
 
+    // Last, once every scene (and the launch tail) has had its say about who stood on stage.
+    await bindOffstageDefaultAvatars({
+        characters,
+        characterSummaries,
+        avatarBoundCharacterIds,
+        avatarAssetIdByUrl,
+        resolveAssetUrl,
+        assetUrlCache,
+        diagnostics,
+    });
+
     const sceneLocalNamespaceNames: Record<string, string> = {};
     for (const [sceneId, nlrScene] of Object.entries(allScenes)) {
         sceneLocalNamespaceNames[sceneId] = DevTools.getNamespaceName(nlrScene.local);
@@ -648,6 +839,7 @@ export async function compileStudioStoryToNlr(input: CompileInput): Promise<Comp
         sceneId: entryScene.id,
         actionIdBindings,
         savedNamespaceName: DevTools.getNamespaceName(savedPersistent),
+        visitedNamespaceName: DevTools.getNamespaceName(visitedPersistent),
         sceneLocalNamespaceNames,
         diagnostics,
         characters,
@@ -673,7 +865,9 @@ async function buildLaunchEntryScene(params: {
     characters: Map<string, Character>;
     characterSummaries: Map<string, DevModeCharacterSummary>;
     avatarAssetIdByUrl: Map<string, string>;
+    avatarBoundCharacterIds: Set<string>;
     savedPersistent: Persistent<Record<string, StoryLiteralValue>>;
+    visitedPersistent: Persistent<StoryVisitedContent>;
     savedVariables: Record<string, StorySavedVariableDefinition>;
     persistentDefaults: Record<string, StoryLiteralValue>;
     persistentKeys: Set<string>;
@@ -704,9 +898,23 @@ async function buildLaunchEntryScene(params: {
         })
         : snapshot.background?.color
             ?? await resolveSceneInitialBackground({ scene, resolveAssetUrl, assetUrlCache, diagnostics });
+    // A row-precise launch replaces the scene, so it has to carry the scene's own music too -
+    // otherwise "play from here" is the one way to enter a scene silently.
+    const audioTracks = input.audioTracks ?? BUILTIN_AUDIO_TRACKS;
+    const launchMusic = await resolveSceneBackgroundMusic({
+        scene,
+        audioClips: input.audioClips,
+        audioTracks,
+        resolveAssetUrl,
+        assetUrlCache,
+        diagnostics,
+    });
     const launchScene = new Scene(
         scene.runtimeName || scene.name || scene.id,
-        backgroundSrc ? { background: backgroundSrc } : undefined,
+        {
+            ...(backgroundSrc ? { background: backgroundSrc } : {}),
+            ...(launchMusic ? { backgroundMusic: launchMusic.sound, backgroundMusicFade: launchMusic.fadeMs } : {}),
+        },
     );
 
     const ctx: SceneCompileContext = {
@@ -719,7 +927,9 @@ async function buildLaunchEntryScene(params: {
         characters: params.characters,
         characterSummaries: params.characterSummaries,
         avatarAssetIdByUrl: params.avatarAssetIdByUrl,
+        avatarBoundCharacterIds: params.avatarBoundCharacterIds,
         savedPersistent: params.savedPersistent,
+        visitedPersistent: params.visitedPersistent,
         sceneVariables: sceneVariableDefs(scene),
         savedVariables: params.savedVariables,
         persistentDefaults: params.persistentDefaults,
@@ -736,10 +946,14 @@ async function buildLaunchEntryScene(params: {
         }),
         images: new Map(),
         texts: new Map(),
+        puppets: new Map(),
         layers: new Map(),
         videos: new Map(),
         vfx: new Map(),
-        sounds: new Map(),
+        sounds: launchMusic ? new Map([[BGM_SOUND_NAME, launchMusic.sound]]) : new Map(),
+        soundTrackIds: launchMusic ? new Map([[BGM_SOUND_NAME, launchMusic.trackId]]) : new Map(),
+        audioClips: input.audioClips,
+        audioTracks,
         animations: params.animations,
         resolveAssetUrl,
         assetUrlCache,
@@ -892,6 +1106,10 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
     }
     Object.assign(savedDefaults, snapshot.savedVariables);
     const savedPersistent = nlrStory.createPersistent(SAVED_PERSISTENT_NAMESPACE, savedDefaults);
+    // The preview compiles a single row, not a playthrough, so nothing here ever records a visit -
+    // the namespace exists only because `SceneCompileContext` requires one and a choice row inside
+    // the previewed block still compiles its (never-taken) option branches.
+    const visitedPersistent = createStoryVisitedPersistent(nlrStory);
 
     // Snapshot background wins; otherwise the scene's default initial background.
     const backgroundSrc = snapshot.background?.assetId
@@ -922,7 +1140,9 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         characters: new Map(),
         characterSummaries,
         avatarAssetIdByUrl: new Map(),
+        avatarBoundCharacterIds: new Set(),
         savedPersistent,
+        visitedPersistent,
         sceneVariables: sceneVariableDefs(scene),
         savedVariables,
         persistentDefaults: collectPersistentDefaults(input.document),
@@ -937,10 +1157,14 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         }),
         images: new Map(),
         texts: new Map(),
+        puppets: new Map(),
         layers: new Map(),
         videos: new Map(),
         vfx: new Map(),
         sounds: new Map(),
+        soundTrackIds: new Map(),
+        audioClips: input.audioClips,
+        audioTracks: input.audioTracks ?? BUILTIN_AUDIO_TRACKS,
         animations,
         resolveAssetUrl,
         assetUrlCache,
@@ -1065,6 +1289,17 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
     }
     statements.push(previewMarker(input.onAfterTarget));
 
+    // Before the preload sweep below, so a fallback avatar this resolves is warmed with the rest.
+    await bindOffstageDefaultAvatars({
+        characters: ctx.characters,
+        characterSummaries,
+        avatarBoundCharacterIds: ctx.avatarBoundCharacterIds,
+        avatarAssetIdByUrl: ctx.avatarAssetIdByUrl,
+        resolveAssetUrl,
+        assetUrlCache,
+        diagnostics,
+    });
+
     // Register every image URL this compile resolved (snapshot poses AND the target's own
     // sources) with the scene's preloader - injected elements bypass NLR's usual preload
     // prediction, which would otherwise warn per image.
@@ -1085,11 +1320,12 @@ export async function compileStagePreviewToNlr(input: StagePreviewCompileInput):
         sceneId: scene.id,
         actionIdBindings,
         savedNamespaceName: DevTools.getNamespaceName(savedPersistent),
+        visitedNamespaceName: DevTools.getNamespaceName(visitedPersistent),
         sceneLocalNamespaceNames: { [scene.id]: DevTools.getNamespaceName(previewScene.local) },
         diagnostics,
         characters: ctx.characters,
         avatarAssetIdByUrl: ctx.avatarAssetIdByUrl,
-        sceneElements: { [scene.id]: { images: ctx.images, texts: ctx.texts, layers: ctx.layers } },
+        sceneElements: { [scene.id]: { images: ctx.images, texts: ctx.texts, layers: ctx.layers, puppets: ctx.puppets, sounds: ctx.sounds } },
         playbackStop,
     };
 }
@@ -1191,14 +1427,39 @@ async function createNlrScenes(input: {
     diagnostics: NlrStoryCompileDiagnostic[];
     /** Active voice language's unit id → clip URL map, shared by every scene (voice ids are global). */
     voiceIdMap?: Record<string, string>;
+    /** Asset id → marked in/out points, so a scene's own track loops where the author marked it. */
+    audioClips?: Record<string, AudioClipRegion>;
+    /** The project's audio tracks, so a scene's music resolves its bus like every other row. */
+    audioTracks: readonly ProjectAudioTrack[];
+    /** Character summaries by id, so each voice take lands on its speaker's bus. */
+    characters: ReadonlyMap<string, DevModeCharacterSummary>;
+    /**
+     * Filled with each scene's configured track, keyed by Studio scene id.
+     *
+     * The caller seeds it into that scene's sound registry under the reserved name `bgm`, which is
+     * what makes `/vol 0.5` and `/seek bgm 30` address the scene's own music. Without it the control
+     * family would answer "no background music is set" on precisely the scene that has some. The
+     * audio track rides along for the same reason: a later `/vol` on that handle has to reach the
+     * gain the scene's music was built with, not the built-in fallback's.
+     */
+    backgroundMusic?: Map<string, { sound: Sound; trackId: string }>;
 }): Promise<Record<string, Scene>> {
     const scenes: Record<string, Scene> = {};
-    const voices = input.voiceIdMap && Object.keys(input.voiceIdMap).length > 0 ? input.voiceIdMap : undefined;
+    const voices = input.voiceIdMap && Object.keys(input.voiceIdMap).length > 0
+        ? buildSceneVoices({
+            document: input.document,
+            voiceIdMap: input.voiceIdMap,
+            characters: input.characters,
+            audioTracks: input.audioTracks,
+        })
+        : undefined;
     // Two scenes with the same runtime name share one `Scene.local` namespace, so their scene-local
     // variables would silently read and write each other's values. The name keys the namespace
     // (`DevTools.getNamespaceName`), so a collision is a real data hazard, not cosmetic (bible §3.3).
+    // Document order decides WHICH of the two colliding scenes gets blamed - the later one, as with
+    // duplicate labels. Reading the record would hand that verdict to whichever id sorts lower.
     const namesSeen = new Set<string>();
-    for (const scene of Object.values(input.document.scenes)) {
+    for (const scene of listScenesInDocumentOrder(input.document)) {
         const runtimeName = scene.runtimeName || scene.name || scene.id;
         if (namesSeen.has(runtimeName)) {
             pushDiagnostic(
@@ -1215,12 +1476,33 @@ async function createNlrScenes(input: {
             assetUrlCache: input.assetUrlCache,
             diagnostics: input.diagnostics,
         });
-        const config: { background?: string; voices?: Record<string, string> } = {};
+        const config: {
+            background?: string;
+            // `string | Sound` because a take on a per-character bus has to arrive as a built
+            // `Sound` - the engine wraps a bare string with `Sound.voice()`, which would put every
+            // take back on the plain `voice` bus.
+            voices?: Record<string, string | Sound>;
+            backgroundMusic?: Sound;
+            backgroundMusicFade?: number;
+        } = {};
         if (background) {
             config.background = background;
         }
         if (voices) {
             config.voices = voices;
+        }
+        const music = await resolveSceneBackgroundMusic({
+            scene,
+            audioClips: input.audioClips,
+            audioTracks: input.audioTracks,
+            resolveAssetUrl: input.resolveAssetUrl,
+            assetUrlCache: input.assetUrlCache,
+            diagnostics: input.diagnostics,
+        });
+        if (music) {
+            config.backgroundMusic = music.sound;
+            config.backgroundMusicFade = music.fadeMs;
+            input.backgroundMusic?.set(scene.id, { sound: music.sound, trackId: music.trackId });
         }
         scenes[scene.id] = new Scene(
             runtimeName,
@@ -1248,6 +1530,119 @@ async function resolveSceneInitialBackground(input: {
         assetUrlCache: input.assetUrlCache,
         diagnostics: input.diagnostics,
     });
+}
+
+/**
+ * The scene's own opening track, as engine scene config.
+ *
+ * Constructor config rather than a leading `setBackgroundMusic` statement, because the engine plays
+ * `backgroundMusic` during the scene's *init* - so it is already going when the first row runs, and
+ * it survives a load into the middle of the scene. A statement could do neither.
+ *
+ * The audio track supplies the bus and the loop default, resolved the same way an audio row resolves
+ * them - the `bgm` built-in when the scene names no track. The fade is the scene's own field and
+ * nothing else: a fade belongs to the moment, so an unstated one is a hard cut, which is what a
+ * scene's music did before tracks existed.
+ */
+async function resolveSceneBackgroundMusic(input: {
+    scene: StoryScene;
+    audioClips?: Record<string, AudioClipRegion>;
+    audioTracks: readonly ProjectAudioTrack[];
+    resolveAssetUrl: Required<CompileInput>["resolveAssetUrl"];
+    assetUrlCache: Map<string, string | null>;
+    diagnostics: NlrStoryCompileDiagnostic[];
+}): Promise<{ sound: Sound; fadeMs: number; trackId: string } | null> {
+    const bgm = input.scene.bgm;
+    const assetId = bgm?.assetId?.trim();
+    if (!bgm || !assetId) {
+        return null;
+    }
+    const url = await resolveAssetUrlCached({
+        assetId,
+        assetType: "audio",
+        blockId: SCENE_BACKGROUND_MUSIC_BLOCK_ID,
+        resolveAssetUrl: input.resolveAssetUrl,
+        assetUrlCache: input.assetUrlCache,
+        diagnostics: input.diagnostics,
+    });
+    if (!url) {
+        return null;
+    }
+    const track = resolveAudioTrack(input.audioTracks, bgm.audioTrackId, "bgm");
+    const playback = resolveAudioTrackPlayback(track, {
+        volume: bgm.volume,
+        loop: bgm.loop,
+    });
+    return {
+        sound: createBusSound(input.audioTracks, playback.busId, "bgm", {
+            src: url,
+            loop: playback.loop,
+            volume: playback.volume,
+            ...audioClipRegionToSoundConfig(input.audioClips?.[assetId]),
+        }),
+        fadeMs: bgm.fadeMs ?? 0,
+        trackId: track.id,
+    };
+}
+
+/**
+ * Which of the three seeded buses a bus hangs beneath - the *root* of its chain, not its parent.
+ *
+ * The engine's two slot checks (a scene's `backgroundMusic`, a line's `voice`) are descendant tests
+ * against `bgm` / `voice`, so `voice/party/alice` has to answer `voice` however deep it sits. The
+ * chain is walked master-most-first here for exactly that reason: the seeded bus nearest the master
+ * output is the one the engine's own walk arrives at last and the one that decides the slot.
+ *
+ * A bus whose chain reaches master without passing through any of the three - an author's own root,
+ * `ambience` parented to null - answers the caller's own fallback instead. It is not an error: the
+ * clip plays on its declared bus either way, and the fallback only picks the factory, i.e. which
+ * slot the resulting `Sound` is allowed to occupy.
+ */
+function audioTrackSeededRoot(
+    tracks: readonly ProjectAudioTrack[],
+    busId: string,
+    fallbackChannel: AudioTrackChannel,
+): AudioTrackChannel {
+    const chain = resolveAudioTrackChain(tracks, busId, fallbackChannel);
+    for (let index = chain.length - 1; index >= 0; index -= 1) {
+        const id = chain[index].id;
+        if ((AUDIO_TRACK_CHANNELS as readonly string[]).includes(id)) {
+            return id as AudioTrackChannel;
+        }
+    }
+    return fallbackChannel;
+}
+
+/**
+ * A `Sound` on a given bus.
+ *
+ * `type` **is** the track's id now. The three factories no longer name three fixed channels - they
+ * default `type` and nothing else - so the bus travels in the config and the factory is chosen only
+ * to satisfy the engine's slot checks (see {@link audioTrackSeededRoot}).
+ *
+ * The clip's `volume` is the author's own number, never pre-multiplied by the bus gains above it:
+ * those live in the gain graph, where a player moving a slider reaches a clip that is already
+ * playing. Folding them in here would apply them twice and freeze them where no slider can reach.
+ *
+ * One function rather than a ternary at each site, because "which bus, therefore which player
+ * slider" is the entire mechanical content of the feature and three copies of it is three chances
+ * for one of them to keep hard-coding `Sound.sound`.
+ */
+function createBusSound(
+    tracks: readonly ProjectAudioTrack[],
+    busId: string,
+    fallbackChannel: AudioTrackChannel,
+    config: Exclude<Parameters<typeof Sound.sound>[0], string>,
+): Sound {
+    const withBus = { ...config, type: busId };
+    switch (audioTrackSeededRoot(tracks, busId, fallbackChannel)) {
+        case "bgm":
+            return Sound.bgm(withBus);
+        case "voice":
+            return Sound.voice(withBus);
+        case "sound":
+            return Sound.sound(withBus);
+    }
 }
 
 async function compileBlockList(ctx: SceneCompileContext, blockIds: readonly string[]): Promise<NlrStatement[]> {
@@ -1303,6 +1698,9 @@ async function compileBlock(ctx: SceneCompileContext, blockId: string): Promise<
         if (block.payload.control === "label" || block.payload.control === "goto") {
             return compileLabelControl(ctx, block, block.payload);
         }
+        if (block.payload.control === "break") {
+            return compileBreak(ctx, block);
+        }
         return compileControlGroup(ctx, block);
     }
 
@@ -1328,11 +1726,6 @@ async function compileBlock(ctx: SceneCompileContext, blockId: string): Promise<
     if (block.kind === "declaration") {
         // Authoring metadata, not a runtime action: the scanned variable tables carry its meaning,
         // and the scene-head seeds carry its default. Nothing to emit, nothing to warn about.
-        return [];
-    }
-
-    if (block.kind === "code") {
-        diagnostic(ctx, "warning", block.id, "Code/Script blocks are not part of the NLR Story action surface and were skipped.");
         return [];
     }
 
@@ -1382,6 +1775,12 @@ async function compilePreviewTargetOwnStatements(ctx: SceneCompileContext, block
         if (block.payload.control === "conditionBranch") {
             return [];
         }
+        if (block.payload.control === "break") {
+            // The preview compiles this row on its own, without the loop it belongs to. Emitting
+            // `breakLoop()` there is an engine error at play time, so the preview holds instead.
+            diagnostic(ctx, "warning", block.id, "Preview holds at the break; it needs its loop to do anything.");
+            return [];
+        }
         return compileControlGroup(ctx, block);
     }
     return [];
@@ -1416,7 +1815,15 @@ async function compileNodeAction(ctx: SceneCompileContext, block: Extract<StoryB
             config.voiceId = voiceConfig.voiceId;
         }
         if (voiceUrl) {
-            config.voice = Sound.voice(voiceUrl);
+            // On the speaker's own bus, not the bare `voice` one. That is the whole per-character
+            // voice feature: `voice/alice` gives the player a slider for Alice alone, and a
+            // character with no track of its own resolves to `voice`, i.e. to what this always was.
+            config.voice = createBusSound(
+                ctx.audioTracks,
+                characterVoiceBusId(ctx, block.payload.characterId),
+                AUDIO_TRACK_ID_VOICE,
+                { src: voiceUrl },
+            );
         }
         if (block.payload.pauseAfter !== undefined) {
             config.pause = block.payload.pauseAfter;
@@ -1675,14 +2082,14 @@ function buildInterpolationWord(
             diagnostic(ctx, "warning", blockId, `Inline expression \`${expression.source}\` did not resolve; interpolation skipped.`);
             return null;
         }
-        const readerFor = buildExpressionReader(ctx, expression.ast, blockId);
-        if (!readerFor) {
+        const envFor = buildExpressionEnv(ctx, expression.ast, blockId);
+        if (!envFor) {
             return null;
         }
         // `toDisplayString`, not `String(...)`: a null variable renders as nothing rather than as the
         // word "null" in the middle of a line of dialogue.
         return applyInterpolationWordMarks(new Word((((scriptCtx: ScriptCtx) =>
-            toDisplayString(evaluateStoryExpression(expression.ast, readerFor(scriptCtx)))) as unknown) as any), marks);
+            toDisplayString(evaluateStoryExpression(expression.ast, envFor(scriptCtx)))) as unknown) as any), marks);
     }
     const target = interp.target;
     if (target.scope === "scene") {
@@ -1878,6 +2285,20 @@ function compileCameraAction(
             return [recordStatement(ctx, camera.darken(Math.min(1, Math.max(0, finiteOr(payload.darkness, 0))), duration, easing), block)];
         case "reset":
             return [recordStatement(ctx, camera.reset(duration, easing), block)];
+        case "motion": {
+            // A whole keyframed shot rather than one settled pose. `Camera` is a `Displayable`, so it
+            // takes the same `Transform` a sprite does, built by the same function `/transform` uses -
+            // which also owns the missing-id / unknown-asset diagnostics. `durationMs` and `easing` are
+            // deliberately ignored: the timing is in the keyframes, and honouring the row's `d=` too
+            // would silently compete with them.
+            const motion = payload.motion;
+            if (!motion || motion.mode !== "animation") {
+                diagnostic(ctx, "warning", block.id, "Camera motion is missing a Story Motion binding.");
+                return [];
+            }
+            const transform = createAnimationTransform(motion, ctx, block.id, "none");
+            return transform ? [recordStatement(ctx, camera.transform(transform), block)] : [];
+        }
         default:
             return [];
     }
@@ -1896,6 +2317,23 @@ async function compileCharacterStageAction(
     if (payload.operation === "setName") {
         const character = getCharacter(ctx, payload.characterId);
         return [recordStatement(ctx, character.setName(payload.displayName ?? ""), block)];
+    }
+
+    // A puppet character is a different element class, not a differently-sourced Image, so it
+    // branches before anything reaches `getImage`.
+    const characterAppearance = payload.characterId
+        ? ctx.characterSummaries.get(payload.characterId)?.appearance
+        : undefined;
+    if (characterAppearance?.kind === "puppet") {
+        return compileCharacterPuppetAction(ctx, block, payload, name, characterAppearance);
+    }
+
+    // Runtime state on a character Studio draws itself: there is no backend to ask, and the row was
+    // authored against the wrong character rather than being a no-op worth swallowing.
+    if (payload.operation === "setMotion" || payload.operation === "setSkin" || payload.operation === "setParams") {
+        const channel = payload.operation === "setMotion" ? "motion" : payload.operation === "setSkin" ? "skin" : "parameters";
+        diagnostic(ctx, "warning", block.id, `${payload.characterId || name} is not drawn by a runtime, so it has no ${channel} to set.`);
+        return statements;
     }
 
     if (payload.operation === "exit") {
@@ -1966,6 +2404,270 @@ async function compileCharacterStageAction(
     return statements;
 }
 
+/**
+ * Compile a stage row for a character the author's own runtime draws.
+ *
+ * A puppet is a box: the engine owns where it sits, its layer, its transform and its place in a
+ * saved game, and hands the inside to a backend registered under `appearance.backend`. So the
+ * operations that mean something here are exactly the ones that address the box - enter / exit /
+ * move - and they are compiled through the same `compileDisplayableOperation` an Image row uses,
+ * which is the point: a puppet character participates in a scene the way any other character does.
+ *
+ * The other four - `expression`, `setMotion`, `setSkin`, `setParams` - address the INSIDE of the box,
+ * which no other character kind has. They are not a source swap: the row carries a name the backend
+ * owns (`puppetName`), handed over verbatim, and the engine remembers it as persistent state that a
+ * saved game restores. A row that names nothing clears that channel, which is the engine's own
+ * `null`: "the absence of a request", not "leave whatever is there".
+ *
+ * `setParams` is the one that is not a single name. Its payload is a map and the engine's `setParam`
+ * merges, so it compiles to one statement per entry - and a parameter has no `null`: an absent key
+ * means "keep the model's own default", which is why nothing here clears one.
+ */
+async function compileCharacterPuppetAction(
+    ctx: SceneCompileContext,
+    block: StoryBlock,
+    payload: Extract<StoryActionPayload, { action: "character" }>,
+    name: string,
+    appearance: Extract<DevModeCharacterSummary["appearance"], { kind: "puppet" }>,
+): Promise<NlrStatement[]> {
+    const puppet = await getPuppetElement(ctx, name, appearance, block.id);
+    if (!puppet) {
+        return [];
+    }
+    await bindPuppetAvatar(ctx, payload.characterId);
+
+    // Blank and absent both mean `null` - the row requests nothing on this channel, and the model
+    // visibly drops back to whatever it looks like with none applied.
+    const requested = payload.puppetName?.trim() || null;
+    if (payload.operation === "expression") {
+        return [recordStatement(ctx, puppet.setExpression(requested), block)];
+    }
+    if (payload.operation === "setMotion") {
+        return [recordStatement(ctx, puppet.setMotion(requested), block)];
+    }
+    if (payload.operation === "setSkin") {
+        return [recordStatement(ctx, puppet.setSkin(requested), block)];
+    }
+    if (payload.operation === "setParams") {
+        // One statement per entry. `Puppet.setParam` merges - it sets one id and leaves the others
+        // alone - so the row's whole map arrives as a run of calls with no read-modify-write in
+        // between, and the order among them cannot matter. A row asking for nothing compiles to
+        // nothing rather than to a no-op statement the timeline would then have to draw.
+        return Object.entries(payload.params ?? {})
+            .filter(([id, value]) => id.trim() !== "" && Number.isFinite(value))
+            .map(([id, value]) => recordStatement(ctx, puppet.setParam(id.trim(), value), block));
+    }
+
+    const operation = payload.operation === "exit" ? "hide" : payload.operation === "move" ? "transform" : "show";
+    const transform = payload.operation === "exit"
+        ? payload.transform ?? { preset: "fadeOut" as const, durationMs: 250 }
+        : payload.transform;
+    const chain = compileDisplayableOperation(puppet, operation, transform, ctx, block.id);
+    return chain ? [recordStatement(ctx, chain, block)] : [];
+}
+
+/**
+ * The scene's `Puppet` for a stage name, created on first use.
+ *
+ * Created once and never re-sourced, because a puppet **cannot** change its `src`: the backend's
+ * instance lives as long as the element is on stage, and swapping the model underneath it would
+ * tear that instance down while the engine's box, transform and saved state stayed put. Returns
+ * null when the character names no model - the engine's `src` is required, and an empty one would
+ * reach a backend as a resource descriptor pointing at nothing.
+ */
+async function getPuppetElement(
+    ctx: SceneCompileContext,
+    objectName: string,
+    appearance: Extract<DevModeCharacterSummary["appearance"], { kind: "puppet" }>,
+    blockId: string,
+): Promise<Puppet | null> {
+    const key = normalizeObjectName(objectName);
+    const existing = ctx.puppets.get(key);
+    if (existing) {
+        return existing;
+    }
+    if (!appearance.assetId) {
+        diagnostic(ctx, "warning", blockId, `Puppet character "${objectName}" has no model asset.`);
+        return null;
+    }
+    if (!appearance.backend) {
+        diagnostic(ctx, "warning", blockId, `Puppet character "${objectName}" names no runtime; nothing will draw it.`);
+        return null;
+    }
+    // The bundle's entry file. Studio resolves the asset and stops there: which siblings a model
+    // pulls in is knowable only after parsing this one, and the engine does that arithmetic itself
+    // (`PuppetMountContext.resolveSibling`) against exactly this URL.
+    const bundleUrl = await resolveAsset(ctx, appearance.assetId, "model", blockId);
+    if (!bundleUrl) {
+        diagnostic(ctx, "warning", blockId, `Puppet model not found for ${objectName}.`);
+        return null;
+    }
+    const src = appearance.entry ? resolveBundleEntry(bundleUrl, appearance.entry) : bundleUrl;
+    const puppet = new Puppet({
+        backend: appearance.backend,
+        src,
+        options: appearance.options,
+        // null is the engine's own default and means the stage size, so it is passed through
+        // rather than substituted with a guess at what the stage happens to be.
+        size: appearance.size,
+        // The pose the author chose in the inspector. It has to be constructor config rather than a
+        // first action: `IPuppetUserConfig` is what survives `reset()`, so a puppet restored from a
+        // save or re-entered after `newGame()` comes back wearing it. Each channel is independently
+        // optional, and `null` is a real value there - "nothing applied" - so an unset channel is
+        // omitted rather than sent as null, which would overwrite the model's own default.
+        ...(appearance.defaultState?.motion ? { motion: appearance.defaultState.motion } : {}),
+        ...(appearance.defaultState?.expression ? { expression: appearance.defaultState.expression } : {}),
+        ...(appearance.defaultState?.skin ? { skin: appearance.defaultState.skin } : {}),
+    });
+    ctx.puppets.set(key, puppet);
+    return puppet;
+}
+
+/**
+ * Resolve an entry override against the bundle URL, by the same rule the engine's `resolveSibling`
+ * applies: everything before the last `/` is the bundle root, `.` and `..` fold, an already-absolute
+ * path wins outright, and a backslash reads as `/`.
+ *
+ * Written out rather than delegated because the engine only offers this arithmetic to a *mounted*
+ * backend, and the entry has to be decided at compile time - and duplicated deliberately rather
+ * than approximated, so the two never disagree about where a bundle's root is.
+ */
+export function resolveBundleEntry(bundleUrl: string, entry: string): string {
+    const path = entry.replace(/\\/g, "/").trim();
+    if (!path) {
+        return bundleUrl;
+    }
+    if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(path) || path.startsWith("/")) {
+        return path;
+    }
+    const base = bundleUrl.replace(/\\/g, "/");
+    const cut = base.lastIndexOf("/");
+    const root = cut === -1 ? "" : base.slice(0, cut + 1);
+    const segments: string[] = [];
+    for (const segment of `${root}${path}`.split("/")) {
+        if (segment === ".") continue;
+        if (segment === ".." && segments.length > 0 && segments[segments.length - 1] !== "..") {
+            segments.pop();
+            continue;
+        }
+        segments.push(segment);
+    }
+    return segments.join("/");
+}
+
+/**
+ * Give a puppet character the dialog avatar its profile declares.
+ *
+ * Not `bindCharacterPortrait`: that one registers the *stage sprite* as a portrait so the engine
+ * can report which differential is on screen, and a puppet has neither a sprite nor differentials.
+ * What is left is the character-level default, which is set directly.
+ */
+async function bindPuppetAvatar(ctx: SceneCompileContext, characterId: string | undefined): Promise<void> {
+    const summary = characterId ? ctx.characterSummaries.get(characterId) : undefined;
+    const assetId = summary?.defaultAvatarAssetId?.trim();
+    if (!summary || !assetId) {
+        return;
+    }
+    if (ctx.avatarBoundCharacterIds.has(summary.id)) {
+        return;
+    }
+    ctx.avatarBoundCharacterIds.add(summary.id);
+    const url = await resolveAsset(ctx, assetId, "image", `avatar:${summary.id}`);
+    if (url) {
+        ctx.avatarAssetIdByUrl.set(url, assetId);
+        getCharacter(ctx, summary.id).setAvatar(url);
+    }
+}
+
+/**
+ * The bus an operation lands on when its row names no track.
+ *
+ * `setBgm` is music by construction, everything else is a sound effect - which is exactly the split
+ * this compiler used to hard-code as `Sound.bgm` / `Sound.sound`. It survives as the *fallback*
+ * rather than the rule, so a project with no tracks configured compiles to what it always did.
+ * (Dialogue voice is not here: it is not an audio row, and its bus comes off the speaking character
+ * - see {@link characterVoiceBusId}.)
+ */
+function audioActionFallbackChannel(
+    operation: Extract<StoryActionPayload, { action: "audio" }>["operation"],
+): AudioTrackChannel {
+    return operation === "setBgm" ? "bgm" : "sound";
+}
+
+/**
+ * The bus a voice clip may play on, given what a character asks for.
+ *
+ * Three ways to land back on plain `voice`, and all three are degradations rather than errors:
+ *
+ * - **Nothing asked for.** Every character until an author gives one a track, so a project that
+ *   never opens Project → Audio compiles the bytes it always did.
+ * - **A track that no longer exists.** `resolveAudioTrack`'s ordinary fallback. References are never
+ *   rewritten, so restoring the track restores the routing; losing the separate slider is a far
+ *   lesser harm than losing the line.
+ * - **A track that is not beneath `voice`.** Only reachable by re-parenting a bus in Project → Audio
+ *   after a character was pointed at it, since the character editor offers nothing else. It matters
+ *   because the engine *throws* on a voice that is not on the voice subtree, and it throws while
+ *   constructing the `Scene` - so honouring the stale id would not misroute one line, it would fail
+ *   the whole compile on a project the author can no longer see the problem in.
+ */
+function resolveVoiceBusId(
+    tracks: readonly ProjectAudioTrack[],
+    requested: string | null | undefined,
+): string {
+    const track = resolveAudioTrack(tracks, requested, AUDIO_TRACK_ID_VOICE);
+    const underVoice = resolveAudioTrackChain(tracks, track.id, AUDIO_TRACK_ID_VOICE)
+        .some(entry => entry.id === AUDIO_TRACK_ID_VOICE);
+    return underVoice ? track.id : AUDIO_TRACK_ID_VOICE;
+}
+
+/**
+ * The bus this line's speaker's voice plays on.
+ *
+ * A temp speaker (a bare name with no character behind it) has no track to read and lands on
+ * `voice` through the same path - `characterSummaries` simply does not have the id.
+ */
+function characterVoiceBusId(ctx: SceneCompileContext, characterId: string | undefined): string {
+    const id = characterId?.trim();
+    return resolveVoiceBusId(ctx.audioTracks, id ? ctx.characterSummaries.get(id)?.voiceTrackId : undefined);
+}
+
+/**
+ * The track a row plays on, and the resolved playback that follows from it.
+ *
+ * `payload.audioTrackId` wins when the row names one. Otherwise the handle's OWN track is used when
+ * it has one - the handle was built on that bus and there is only one of it, so a later row that
+ * resolved to a different one would describe a routing the game cannot perform. Only when neither
+ * exists does the operation's natural bus decide.
+ */
+function resolveRowPlayback(
+    ctx: SceneCompileContext,
+    payload: Extract<StoryActionPayload, { action: "audio" }>,
+    soundName: string | null,
+): { track: ProjectAudioTrack; playback: AudioTrackPlayback } {
+    const trackId = payload.audioTrackId?.trim()
+        || (soundName ? ctx.soundTrackIds.get(soundName) : undefined);
+    const track = resolveAudioTrack(ctx.audioTracks, trackId, audioActionFallbackChannel(payload.operation));
+    return {
+        track,
+        playback: resolveAudioTrackPlayback(track, {
+            volume: payload.volume,
+            loop: payload.loop,
+        }),
+    };
+}
+
+/**
+ * The fade a row asks for, in ms. Absent is a hard cut.
+ *
+ * It comes from the row and only from the row. A track used to carry a fade pair and hand it over
+ * whenever a row left the field empty, which invented a default that had never existed - the same
+ * `/bgm theme` meant a cut before and an ease after, with nothing on screen saying so. Every verb
+ * here already takes its own `fade`, so there was never anything for the track's to fill in.
+ */
+function rowFadeMs(payload: Extract<StoryActionPayload, { action: "audio" }>): number {
+    return payload.fadeMs ?? 0;
+}
+
 async function compileAudioAction(
     ctx: SceneCompileContext,
     block: StoryBlock,
@@ -1973,43 +2675,104 @@ async function compileAudioAction(
 ): Promise<NlrStatement[]> {
     if (payload.operation === "setBgm") {
         if (!payload.assetId) {
-            ctx.sounds.delete("bgm");
-            return [recordStatement(ctx, ctx.nlrScene.setBackgroundMusic(null, payload.fadeMs), block)];
+            // Clearing addresses the music that is PLAYING, so the handle goes with it. There is no
+            // track to resolve: nothing is being routed, only stopped, over this row's own fade.
+            ctx.sounds.delete(BGM_SOUND_NAME);
+            ctx.soundTrackIds.delete(BGM_SOUND_NAME);
+            return [recordStatement(ctx, ctx.nlrScene.setBackgroundMusic(null, rowFadeMs(payload)), block)];
         }
+        // A `/bgm` with an asset builds a NEW handle and replaces whatever was under `bgm`, so it
+        // resolves from its own row alone: inheriting the previous music's track would make the
+        // second `/bgm` in a scene mean something different from the first, invisibly. For the same
+        // reason there is no conflict check here - a re-point is not a dropped intent.
+        const { track, playback } = resolveRowPlayback(ctx, payload, null);
         const url = await resolveAsset(ctx, payload.assetId, "audio", block.id);
         if (!url) {
             return [];
         }
-        const sound = Sound.bgm({ src: url, loop: payload.loop ?? true, volume: payload.volume ?? 1 });
+        const sound = createBusSound(ctx.audioTracks, playback.busId, "bgm", {
+            src: url,
+            loop: playback.loop,
+            volume: playback.volume,
+            ...clipRegionConfig(ctx, payload.assetId),
+        });
         // The reserved name the sound-control family defaults to: `/vol 0.5` addresses the music
         // channel by registering the BGM handle under "bgm" (see BGM_OBJECT_NAME in the editor).
-        ctx.sounds.set("bgm", sound);
-        return [recordStatement(ctx, ctx.nlrScene.setBackgroundMusic(sound, payload.fadeMs), block)];
+        ctx.sounds.set(BGM_SOUND_NAME, sound);
+        ctx.soundTrackIds.set(BGM_SOUND_NAME, track.id);
+        return [recordStatement(ctx, ctx.nlrScene.setBackgroundMusic(sound, rowFadeMs(payload)), block)];
     }
 
-    const sound = await getSound(ctx, payload.objectName || payload.assetId || "sound", payload.assetId, block.id, payload);
+    const name = normalizeObjectName(payload.objectName || payload.assetId || "sound");
+    const sound = await getSound(ctx, name, payload.assetId, block.id, payload);
     if (!sound) {
         return [];
     }
+    // Resolved AFTER `getSound`, so a row that just created the handle reads back the track it was
+    // created on rather than the fallback - the two must agree or the row's diagnostic would name a
+    // different bus from the one the handle actually holds.
+    const { playback } = resolveRowPlayback(ctx, payload, name);
+    const fadeMs = rowFadeMs(payload);
 
     switch (payload.operation) {
         case "playSound":
-            return [recordStatement(ctx, sound.play(payload.fadeMs), block)];
+            return [recordStatement(ctx, sound.play(fadeMs), block)];
         case "stopSound":
-            return [recordStatement(ctx, sound.stop(payload.fadeMs), block)];
+            return [recordStatement(ctx, sound.stop(fadeMs), block)];
         case "pauseSound":
-            return [recordStatement(ctx, sound.pause(payload.fadeMs), block)];
+            return [recordStatement(ctx, sound.pause(fadeMs), block)];
         case "resumeSound":
-            return [recordStatement(ctx, sound.resume(payload.fadeMs), block)];
+            return [recordStatement(ctx, sound.resume(fadeMs), block)];
         case "setVolume":
-            return [recordStatement(ctx, sound.setVolume(payload.volume ?? 1, payload.fadeMs), block)];
+            // The clip's own level, unmultiplied - the buses above it apply live in the gain graph,
+            // so a `/vol piano 0.4` sets `piano` to 0.4 of whatever the player's sliders allow.
+            return [recordStatement(ctx, sound.setVolume(playback.volume, fadeMs), block)];
         case "setRate":
             return [recordStatement(ctx, sound.setRate(payload.rate ?? 1), block)];
         case "muteSound":
             return [recordStatement(ctx, sound.mute(payload.muted ?? true), block)];
+        case "seekSound":
+            // Seconds at the engine boundary, milliseconds in the payload - the same conversion
+            // every other time in this compiler makes.
+            return [recordStatement(ctx, sound.seek((payload.timeMs ?? 0) / 1000), block)];
         default:
             return [];
     }
+}
+
+/**
+ * Report a row that names a track for a sound handle that already has a different one.
+ *
+ * The handle is created once, by whichever row reaches it first, and every later row addressing that
+ * name inherits its bus - so a second `/sound piano track=Ambience` does nothing at all. That is two
+ * expressed intents and only one outcome, which is a diagnostic rather than a silent win: the author
+ * who typed the second track name would otherwise have no way to learn it was dropped.
+ *
+ * A row that names NO track is not a conflict. Inheriting is the normal case, and complaining about
+ * it would put a mark on every `/vol` line in the story.
+ */
+function reportTrackConflict(
+    ctx: SceneCompileContext,
+    blockId: string,
+    payload: Extract<StoryActionPayload, { action: "audio" }>,
+    name: string,
+): void {
+    const requested = payload.audioTrackId?.trim();
+    if (!requested) {
+        return;
+    }
+    const existing = ctx.soundTrackIds.get(name);
+    if (!existing || existing === requested) {
+        return;
+    }
+    const nameOf = (id: string): string => ctx.audioTracks.find(track => track.id === id)?.name ?? id;
+    diagnostic(
+        ctx,
+        "warning",
+        blockId,
+        `"${name}" is already playing on the "${nameOf(existing)}" track, so this row's "${nameOf(requested)}" `
+        + "is ignored. Use a different sound name, or set the track on the row that starts it.",
+    );
 }
 
 async function compileImageAction(
@@ -2224,7 +2987,16 @@ async function compileChoice(ctx: SceneCompileContext, block: Extract<StoryBlock
             prompt: optionSegment.value || segmentHasInterpolation(optionSegment)
                 ? (buildLocalizedSentencePrompt(ctx, optionSegment, option.id) as any)
                 : "Option",
-            action: await compileBlockList(ctx, option.childrenIds) as any,
+            // The pick is recorded at the head of the option's OWN branch, which is the one place
+            // that runs if and only if the player chose this option. Recording anywhere else (with
+            // the menu, or via the engine's text-read record) would count an option the player only
+            // ever looked at - and "did they pick it" is the entire reason this record exists.
+            // It goes ahead of the option's authored rows so a `goto` in the first row cannot skip
+            // past it, and it survives an empty option (the branch is then just this one statement).
+            action: [
+                markStoryVisitedStatement(ctx.visitedPersistent, STORY_VISITED_OPTIONS_KEY, option.id),
+                ...await compileBlockList(ctx, option.childrenIds),
+            ] as any,
             config: {
                 hidden: conditionToLambda(ctx, option.payload.hiddenWhen, option.id),
                 disabled: conditionToLambda(ctx, option.payload.disabledWhen, option.id),
@@ -2313,10 +3085,105 @@ function compileLabelControl(
     return [recordStatement(ctx, Control.jump(target), block)];
 }
 
+/**
+ * `/break` - leave the innermost `repeat`.
+ *
+ * Faulted here rather than left to the engine when there is no loop above it. NLR's `breakLoop`
+ * outside a loop is a play-time error, which for a stray row means the author finds out on the
+ * player's screen; an `error` diagnostic finds them in the editor and refuses the production build.
+ */
+function compileBreak(ctx: SceneCompileContext, block: Extract<StoryBlock, { kind: "control" }>): NlrStatement[] {
+    let parentId = block.parentId;
+    let insideLoop = false;
+    while (parentId) {
+        const parent = ctx.scene.blocks[parentId];
+        if (!parent) {
+            break;
+        }
+        if (parent.kind === "control" && parent.payload.control === "repeat") {
+            insideLoop = true;
+            break;
+        }
+        parentId = parent.parentId;
+    }
+    if (!insideLoop) {
+        diagnostic(ctx, "error", block.id, "Break is not inside a repeat group; there is no loop for it to leave.");
+        return [];
+    }
+    return [recordStatement(ctx, Control.breakLoop(), block)];
+}
+
+/**
+ * The ceiling an `until` loop is allowed to reach before it is cut off.
+ *
+ * A conditional loop needs one, and this language in particular. The expression language has no side
+ * effects a *condition* can produce, so a condition over variables the body never assigns is not a
+ * slow loop - it is an exactly-never-terminating one, with no error, no frame, and no way for the
+ * player to tell the game from a hang. Ten thousand iterations of a body that draws nothing costs
+ * milliseconds, and any real loop that legitimately wants more of them is a script, not a scene.
+ */
+export const STORY_WHILE_LOOP_MAX_ITERATIONS = 10000;
+
+/**
+ * The engine-facing lambda for a `/repeat until` group.
+ *
+ * Two inversions live here and both are easy to read past:
+ *
+ *  1. **The negation.** `until` is a STOP condition ("go round again until the door opens"), and
+ *     `Control.whileLoop` takes a CONTINUE condition. So the value handed to the engine is `!until`.
+ *     Written as an explicit `=== false`-style negation rather than folded into the condition builder,
+ *     because `conditionToLambda` is shared with `/if` and the branch there must NOT be inverted.
+ *  2. **The counter resets on exit, not on entry.** There is no "loop entered" hook - the condition
+ *     lambda is all we get - so the tally is cleared at the moment it answers "stop". A loop nested
+ *     inside another therefore starts fresh on every outer pass, instead of spending one shared
+ *     budget across all of them and cutting later passes short.
+ */
+function whileLoopCondition(until: (scriptCtx: ScriptCtx) => boolean, blockId: string): NlrCondition {
+    let iterations = 0;
+    return (scriptCtx: ScriptCtx) => {
+        if (iterations >= STORY_WHILE_LOOP_MAX_ITERATIONS) {
+            // Runtime, not compile time: the diagnostics array was handed back to the caller long ago,
+            // and nothing about the document says this loop will spin. The console is where a Dev Mode
+            // session reads it.
+            console.warn(
+                `[storyCompiler] Repeat-until loop (block ${blockId}) stopped after ${STORY_WHILE_LOOP_MAX_ITERATIONS} iterations; its condition never became true.`,
+            );
+            iterations = 0;
+            return false;
+        }
+        if (until(scriptCtx)) {
+            iterations = 0;
+            return false;
+        }
+        iterations += 1;
+        return true;
+    };
+}
+
 async function compileControlGroup(ctx: SceneCompileContext, block: Extract<StoryBlock, { kind: "control" }>): Promise<NlrStatement[]> {
     const payload = block.payload as Extract<StoryControlPayload, { control: "sequence" | "parallel" | "race" | "repeat" }>;
     const children = await compileBlockList(ctx, block.childrenIds);
     const mode = payload.mode ?? (payload.control === "parallel" ? "all" : payload.control === "race" ? "any" : "do");
+    // `until` selects the conditional form. A group that carries one is never a counted repeat, even
+    // if a stale `times` rode along - the schema calls them mutually exclusive and this is where it
+    // has to be true.
+    if (payload.control === "repeat" && payload.until) {
+        const until = conditionToLambda(ctx, payload.until, block.id);
+        // `falseCondition` is the single value every unresolvable arm of `conditionToLambda` returns,
+        // so the identity check is exact. It matters here far more than it does for `/if`: a branch
+        // that tests false is a branch that does not run, while a STOP condition that can never
+        // become true is a loop that never ends. Refusing to emit the group is the only answer that
+        // is not "spin until the ceiling catches you".
+        if (!until || until === falseCondition) {
+            diagnostic(ctx, "error", block.id, "Repeat-until loop has no usable condition; the group was skipped.");
+            return [];
+        }
+        // The `Lambda` arm of `NlrCondition` is an empty class - structurally `{}`, so it neither
+        // narrows nor excludes anything - and no arm of `conditionToLambda` ever produces one. The
+        // assertion says that, rather than letting the vestigial arm block the call.
+        const untilFn = until as (scriptCtx: ScriptCtx) => boolean;
+        return [recordStatement(ctx, Control.whileLoop(whileLoopCondition(untilFn, block.id) as any, children as any), block)];
+    }
     const chain = payload.control === "repeat"
         ? Control.repeat(Math.max(0, payload.times ?? 1), children as any)
         : mode === "doAsync"
@@ -2369,10 +3236,34 @@ function getCharacter(ctx: SceneCompileContext, characterId: string | undefined,
     // `state.name === ""`), so `useDialog` reports a real character as `isNarrator` and the avatar
     // silently disappears. `normalizedId` is a characterId UUID, which must never reach the UI.
     // Identity is keyed on `normalizedId` above, so this string is cosmetic only.
-    const displayName = ctx.characterSummaries.get(normalizedId)?.name?.trim() || UNKNOWN_CHARACTER_NAME;
-    const character = new Character(displayName);
+    const summary = ctx.characterSummaries.get(normalizedId);
+    const displayName = summary?.name?.trim() || UNKNOWN_CHARACTER_NAME;
+    const character = new Character(displayName, characterNametagConfig(summary));
     ctx.characters.set(normalizedId, character);
     return character;
+}
+
+/** `#rgb` or `#rrggbb`; anything else is not a colour Studio wrote and is not forwarded. */
+const CHARACTER_ACCENT_HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+/**
+ * The engine-side half of the character accent: `CharacterConfig.color`, which NLR's `Nametag`
+ * applies as the CSS colour of the speaker's name. Absent config when the character has none, so the
+ * dialogue box keeps whatever its own theme says.
+ *
+ * **Deliberately NOT filtered through `isReadableAccentColor`.** That band exists so an accent stays
+ * legible on Studio's own two chrome surfaces, light and dark — it is a statement about the editor,
+ * not about the game. The dialogue box is the author's artwork: a near-white name over a dark box is
+ * an ordinary choice there, and Studio silently discarding it would ship a game that disagrees with
+ * the colour the author picked, with nothing anywhere to explain why. The band still governs every
+ * Studio surface (the story rows, the Dev Mode timeline), so the one place the two can differ is a
+ * colour Studio declines to draw in its own chrome and forwards to the game exactly as authored.
+ *
+ * The hex is validated, though — a malformed value would land in a CSS declaration.
+ */
+function characterNametagConfig(summary: DevModeCharacterSummary | undefined): { color: `#${string}` } | undefined {
+    const hex = summary?.color?.trim();
+    return hex && CHARACTER_ACCENT_HEX.test(hex) ? { color: hex as `#${string}` } : undefined;
 }
 
 /**
@@ -2475,6 +3366,14 @@ async function getVideo(ctx: SceneCompileContext, objectName: string, assetId: s
     return video;
 }
 
+/**
+ * The named sound handle, created on first mention and reused after.
+ *
+ * **The cache is keyed by NAME, and the bus rides on the handle.** A row that names an existing
+ * sound and also names a different track cannot get its track - the handle it addresses was routed
+ * to the first row's bus, and there is only one of it. So that case is reported rather than passed
+ * over; see {@link reportTrackConflict}.
+ */
 async function getSound(
     ctx: SceneCompileContext,
     objectName: string,
@@ -2485,11 +3384,12 @@ async function getSound(
     const name = normalizeObjectName(objectName);
     const existing = ctx.sounds.get(name);
     if (existing) {
+        reportTrackConflict(ctx, blockId, payload, name);
         return existing;
     }
     if (!assetId) {
         diagnostic(ctx, "warning", blockId, name === "bgm"
-            ? "No background music is set before this row - /bgm has to run first."
+            ? "No background music is set before this row; /bgm has to run first."
             : `Sound "${name}" has no asset.`);
         return null;
     }
@@ -2497,14 +3397,34 @@ async function getSound(
     if (!url) {
         return null;
     }
-    const sound = Sound.sound({
+    const { track, playback } = resolveRowPlayback(ctx, payload, null);
+    const sound = createBusSound(ctx.audioTracks, playback.busId, audioActionFallbackChannel(payload.operation), {
         src: url,
-        loop: payload.loop ?? false,
-        volume: payload.volume ?? 1,
+        loop: playback.loop,
+        volume: playback.volume,
         rate: payload.rate ?? 1,
+        ...clipRegionConfig(ctx, assetId),
     });
     ctx.sounds.set(name, sound);
+    ctx.soundTrackIds.set(name, track.id);
     return sound;
+}
+
+/**
+ * The in/out points marked on an asset, as `Sound` config.
+ *
+ * Applied to every sound the compiler builds, not only background music: an out point trims a sound
+ * effect's tail as usefully as it loops a track's body, and the author marked one region per asset -
+ * asking them to mark it again per row would be a second source of truth.
+ *
+ * The return type is inferred rather than written out. It was written out once, and when
+ * `audioClipRegionToSoundConfig` grew `loopStart` the stale annotation statically widened the new key
+ * away again - every clip's intro→loop point silently dropped on its way into the `Sound` config,
+ * with nothing failing to say so. There is no second caller that needs the type named, so the fix is
+ * to stop naming it.
+ */
+function clipRegionConfig(ctx: SceneCompileContext, assetId: string | undefined) {
+    return audioClipRegionToSoundConfig(assetId ? ctx.audioClips?.[assetId] : undefined);
 }
 
 /**
@@ -2525,7 +3445,8 @@ function getDisplayable(ctx: SceneCompileContext, name: string, kind?: string): 
     if (kind === "image" || !kind) return ctx.images.get(normalized) ?? (!kind ? ctx.texts.get(normalized) ?? ctx.layers.get(normalized) ?? null : null);
     if (kind === "text") return ctx.texts.get(normalized) ?? null;
     if (kind === "layer") return ctx.layers.get(normalized) ?? null;
-    if (kind === "character") return ctx.images.get(normalized) ?? null;
+    // A character is one element or the other, never both, so the lookup can simply try each.
+    if (kind === "character") return ctx.images.get(normalized) ?? ctx.puppets.get(normalized) ?? null;
     return null;
 }
 
@@ -2907,15 +3828,22 @@ function resolveVariableSlot(ctx: SceneCompileContext, ref: StoryVariableRef, bl
 }
 
 /**
- * Build the reader an expression evaluates against, with every referenced variable's slot resolved up
- * front. Returns null when any of them fails to resolve: an expression that silently treated a
- * deleted variable as `0` would produce a plausible wrong number, which is worse than not running.
+ * Build the environment an expression evaluates against, with everything it reaches outside its own
+ * tree resolved up front: every referenced variable's slot, and every blueprint it calls.
+ *
+ * Returns null when any of them fails to resolve. That is the whole doctrine of this function - an
+ * expression that silently treated a deleted variable as `0`, or a deleted blueprint as `null`, would
+ * produce a plausible wrong number, which is worse than not running at all.
+ *
+ * The visited capability needs no resolution pass: the record is addressed by the very ids the
+ * `visited` node carries, so there is nothing that can fail to bind. An id naming a scene the author
+ * has since deleted simply never appears in the record, which is exactly "not visited".
  */
-function buildExpressionReader(
+function buildExpressionEnv(
     ctx: SceneCompileContext,
     expr: StoryExpr,
     blockId: string,
-): ((scriptCtx: ScriptCtx) => StoryExpressionReader) | null {
+): ((scriptCtx: ScriptCtx) => StoryExpressionEnv) | null {
     const slots = new Map<string, StoryVariableSlot>();
     for (const ref of collectStoryExpressionVariables(expr)) {
         const slot = resolveVariableSlot(ctx, ref, blockId);
@@ -2924,21 +3852,58 @@ function buildExpressionReader(
         }
         slots.set(storyVariableRefKey(ref), slot);
     }
+
+    // One compile input per callee, built here rather than per evaluation: `buildStoryActionScriptInput`
+    // is pure assembly, but doing it inside the lambda would rebuild it on every branch test and every
+    // dialogue repaint.
+    const invocations = new Map<string, CompileStoryActionScriptInput>();
+    for (const call of collectStoryExpressionInvocations(expr)) {
+        if (!ctx.blueprintDocument) {
+            diagnostic(ctx, "warning", blockId, `Expression calls \`${call.name}()\`, which needs the project blueprint document; the expression was skipped.`);
+            return null;
+        }
+        invocations.set(
+            call.blueprintId,
+            buildStoryActionScriptInput(ctx, call.blueprintId, message => diagnostic(ctx, "warning", blockId, message)),
+        );
+    }
+
     const persistence = ctx.persistence;
     const persistentDefaults = ctx.persistentDefaults;
+    // Resolved once at compile time like `savedNamespaceName`: the accessor is what keeps this in step
+    // with the engine's own prefix convention instead of reconstructing it (see `storyVisited.ts`).
+    const visitedNamespace = DevTools.getNamespaceName(ctx.visitedPersistent);
 
-    return (scriptCtx: ScriptCtx) => ref => {
-        const slot = slots.get(storyVariableRefKey(ref));
-        if (!slot) {
-            return undefined;
-        }
-        if (slot.kind === "host") {
-            const stored = persistence?.get(slot.key) as StoryLiteralValue | undefined;
-            // Declared persistent rows read as their default until the host first stores a value.
-            return stored === undefined ? persistentDefaults[slot.key] : stored;
-        }
-        return scriptCtx.storable.getNamespace(slot.namespace).get(slot.key) as StoryLiteralValue | undefined;
-    };
+    return (scriptCtx: ScriptCtx) => ({
+        read: ref => {
+            const slot = slots.get(storyVariableRefKey(ref));
+            if (!slot) {
+                return undefined;
+            }
+            if (slot.kind === "host") {
+                const stored = persistence?.get(slot.key) as StoryLiteralValue | undefined;
+                // Declared persistent rows read as their default until the host first stores a value.
+                return stored === undefined ? persistentDefaults[slot.key] : stored;
+            }
+            return scriptCtx.storable.getNamespace(slot.namespace).get(slot.key) as StoryLiteralValue | undefined;
+        },
+        // Read live off the storable on every test, not captured: a `repeat until picked(…)` and a
+        // choice option's `hiddenWhen` both have to see the record as it stands now.
+        visited: ref => isStoryVisited(
+            scriptCtx.storable,
+            visitedNamespace,
+            ref.kind === "scene" ? STORY_VISITED_SCENES_KEY : STORY_VISITED_OPTIONS_KEY,
+            storyVisitedRefId(ref),
+        ),
+        invoke: blueprintId => {
+            const input = invocations.get(blueprintId);
+            // Unreachable: every callee in the tree was collected above or this function returned
+            // null. Answering `undefined` rather than throwing keeps that true even if it stops being.
+            return input
+                ? evaluateStoryActionBlueprintValueSync(input, scriptCtx) as StoryLiteralValue | undefined
+                : undefined;
+        },
+    });
 }
 
 function setVariable(
@@ -3002,15 +3967,15 @@ function setVariableFromExpression(
         diagnostic(ctx, "warning", blockId, `Expression \`${expression.source}\` did not resolve; the assignment was skipped.`);
         return null;
     }
-    const readerFor = buildExpressionReader(ctx, expression.ast, blockId);
+    const envFor = buildExpressionEnv(ctx, expression.ast, blockId);
     const slot = resolveVariableSlot(ctx, target, blockId);
-    if (!readerFor || !slot) {
+    if (!envFor || !slot) {
         return null;
     }
     const persistence = ctx.persistence;
 
     return Script.execute(scriptCtx => {
-        const result = evaluateStoryExpression(expression.ast, readerFor(scriptCtx));
+        const result = evaluateStoryExpression(expression.ast, envFor(scriptCtx));
         if (slot.kind === "host") {
             void persistence?.set(slot.key, result);
             return;
@@ -3029,13 +3994,13 @@ function conditionToLambda(ctx: SceneCompileContext, condition: StoryConditionRe
             diagnostic(ctx, "warning", blockId, `Condition \`${expression.source}\` did not resolve; it evaluates false.`);
             return falseCondition;
         }
-        const readerFor = buildExpressionReader(ctx, expression.ast, blockId);
-        if (!readerFor) {
+        const envFor = buildExpressionEnv(ctx, expression.ast, blockId);
+        if (!envFor) {
             return falseCondition;
         }
         // Re-read on every test, like the blueprint condition beside it: a branch inside a loop must
         // see the value as it stands now, not as it stood when the scene compiled.
-        return (scriptCtx: ScriptCtx) => isTruthy(evaluateStoryExpression(expression.ast, readerFor(scriptCtx)));
+        return (scriptCtx: ScriptCtx) => isTruthy(evaluateStoryExpression(expression.ast, envFor(scriptCtx)));
     }
     if (condition.kind === "blueprint") {
         if (!ctx.blueprintDocument) {
@@ -3244,7 +4209,10 @@ async function compileCharacterAvatars(
 
     // Only keys with an entry are worth resolving: a key with neither a bake nor an override
     // resolves to the character default, which `fallback` already holds.
-    for (const key of Object.keys(summary.appearance.avatars ?? {})) {
+    // A puppet carries no avatar table: it has no differentials to key one on (see
+    // `bindPuppetAvatar`, which sets the character-level default instead).
+    const avatarTable = summary.appearance.kind === "puppet" ? undefined : summary.appearance.avatars;
+    for (const key of Object.keys(avatarTable ?? {})) {
         const assetId = resolveCharacterAvatarAssetId(summary, key);
         const url = assetId ? await resolveAsset(ctx, assetId, "image", blockId) : null;
         if (url && assetId) {
@@ -3331,6 +4299,10 @@ async function bindCharacterPortrait(
     const character = getCharacter(ctx, summary.id);
     character.addPortrait(image);
     character.setAvatar(context => resolveCompiledAvatar(summary, resolved, context));
+    // Claim the character so the off-stage fallback pass leaves this resolver alone. It must: the
+    // resolver reads the engine's *live* Image (`currentSrc` / `tags`), which is what keeps the
+    // avatar right through undo, load and skip, and a flat url would freeze it at compile time.
+    ctx.avatarBoundCharacterIds.add(summary.id);
 
     // Deliberately NOT registered with `ctx.nlrScene.preloadImage`. That warms `ImageCacheManager`,
     // which stores a base64 re-encoding and decodes *that*, reachable only through
@@ -3339,6 +4311,54 @@ async function bindCharacterPortrait(
     // base64 blowup, a decode and a retained full-resolution bitmap that every consumer then
     // ignores. The warm that actually helps is keyed to the URL the widget renders and lives in
     // `characterAvatarAssets.warmAvatarDecode`, run when the session mounts this compile's table.
+}
+
+/**
+ * Give every character that spoke but never stood on stage the dialog avatar its profile declares.
+ *
+ * `defaultAvatarAssetId` is documented as "shown when no differential resolves one — the character is
+ * speaking from off-stage". That promise was only ever kept for characters who *had* been on stage:
+ * the resolver holding the fallback is installed by {@link bindCharacterPortrait}, which only stage
+ * rows call, so a preset or layered character who talks from off-stage for a whole scene got no
+ * resolver and therefore no avatar at all — while a puppet, which never stages, got one
+ * unconditionally ({@link bindPuppetAvatar}). Two paths, opposite answers to the same question.
+ *
+ * This closes it from the other end, and only from the other end: it runs after everything is
+ * compiled and skips every character already claimed, so a staged character keeps the resolver that
+ * reads the live `Image`. Studio never mirrors story state — it only fills in the case where there is
+ * no story state to read.
+ */
+async function bindOffstageDefaultAvatars(params: {
+    characters: Map<string, Character>;
+    characterSummaries: Map<string, DevModeCharacterSummary>;
+    avatarBoundCharacterIds: Set<string>;
+    avatarAssetIdByUrl: Map<string, string>;
+    resolveAssetUrl: Required<CompileInput>["resolveAssetUrl"];
+    assetUrlCache: Map<string, string | null>;
+    diagnostics: NlrStoryCompileDiagnostic[];
+}): Promise<void> {
+    for (const [key, character] of params.characters) {
+        // Temp speakers are keyed `name:<name>` and have no profile behind them; `UNKNOWN_CHARACTER_ID`
+        // resolves to no summary either. Both fall out here.
+        const summary = params.characterSummaries.get(key);
+        const assetId = summary?.defaultAvatarAssetId?.trim();
+        if (!summary || !assetId || params.avatarBoundCharacterIds.has(summary.id)) {
+            continue;
+        }
+        params.avatarBoundCharacterIds.add(summary.id);
+        const url = await resolveAssetUrlCached({
+            assetId,
+            assetType: "image",
+            blockId: `avatar:${summary.id}`,
+            resolveAssetUrl: params.resolveAssetUrl,
+            assetUrlCache: params.assetUrlCache,
+            diagnostics: params.diagnostics,
+        });
+        if (url) {
+            params.avatarAssetIdByUrl.set(url, assetId);
+            character.setAvatar(url);
+        }
+    }
 }
 
 async function resolveAsset(ctx: SceneCompileContext, assetId: string, assetType: StoryAssetKind, blockId: string): Promise<string | null> {

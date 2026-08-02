@@ -30,9 +30,121 @@ export const story = {
         deleteSceneConfirm: "Delete scene \"{name}\"?",
         deleteSceneDetail: "This removes the scene and its blocks from the story document. This action cannot be undone.",
     },
+    // Taking a scene out of Studio as a text file and bringing it back. `parseError` and `diag` are
+    // keyed by the codec's own codes (see `storyScriptTypes`), so a new code fails the parity test
+    // rather than reaching an author as a raw identifier.
+    script: {
+        exportScene: "Export as Script…",
+        exportStory: "Export Story as Script…",
+        import: "Import Script…",
+        exportTitle: "Export as Script",
+        exportAction: "Export",
+        mode: {
+            roundtrip: "Round-trip",
+            roundtripDetail: "Carries the scene's data, so the file can be imported back.",
+            review: "Review",
+            reviewDetail: "Prose only, clean to read and to diff. Cannot be imported.",
+        },
+        exported: "Exported to {path}",
+        importTitle: "Import Script",
+        importAction: "Import",
+        imported: {
+            one: "Imported {count} scene",
+            other: "Imported {count} scenes",
+        },
+        nothingToImport: "This file carries no scene.",
+        storyMismatch: "This file was exported from a different story.",
+        stale: "This scene changed after the export; importing discards those changes.",
+        sceneMissing: "This scene is no longer in the story, so it is skipped.",
+        // Undo is per open scene editor, so a multi-scene import can be undoable in part.
+        noUndo: "Importing from here cannot be undone.",
+        noUndoSome: {
+            one: "{count} of these scenes cannot be undone after importing.",
+            other: "{count} of these scenes cannot be undone after importing.",
+        },
+        // Both failure paths state what happened to the project, because "an error occurred" leaves an
+        // author unable to tell a refused import from a half-written one.
+        planFailed: "This script could not be prepared for import. Nothing was changed.",
+        importFailed: "Import stopped at \"{scene}\": {applied} of {total} scenes were written, the rest were left unchanged.",
+        line: "Line {line}",
+        stat: {
+            unchanged: "{count} unchanged",
+            edited: "{count} edited",
+            added: "{count} added",
+            removed: "{count} removed",
+            cloned: "{count} cloned",
+            moved: "{count} moved",
+        },
+        parseError: {
+            notAScript: "This file is not a story script.",
+            unsupportedVersion: "This script was written by a newer version of Studio.",
+            dataMissing: "This script carries no scene data, so it cannot be imported. Review exports are read-only.",
+            dataCorrupt: "This script's scene data is damaged and cannot be read.",
+            malformed: "This script could not be read.",
+        },
+        diag: {
+            opaqueWithoutAnchor: "An action line lost its marker, so the action could not be restored.",
+            unknownAnchor: "A marker names a row this script does not carry.",
+            shapeMismatchAction: "An action line was rewritten as prose; the action was kept and the edit dropped.",
+            shapeMismatchText: "A text line was rewritten as an action line; the text was kept and the edit dropped.",
+            duplicateAnchor: "A line was copied; the copies were given new identities.",
+            unknownRun: "A formatting marker names formatting this script does not carry.",
+            unplaceableLine: "A new line has nowhere to go here.",
+            speakerUnresolved: "This line binds no character, so the original speaker name was kept. Its text still changed.",
+        },
+    },
+    // Pasting a wall of prose into a scene. The wizard asks one question — who is speaking — and
+    // remembers the answer per project, so chapter two opens with chapter one's decisions filled in.
+    paste: {
+        title: "Paste as Rows",
+        action: "Paste",
+        totals: "{dialogue} dialogue · {narration} narration · {created} new characters",
+        lineCount: {
+            one: "{count} line",
+            other: "{count} lines",
+        },
+        moreRows: {
+            one: "…and {count} more row",
+            other: "…and {count} more rows",
+        },
+        noSpeakers: "No speaker labels; every line becomes narration.",
+        targetFor: "Who {label} is",
+        willBeCreated: "Will be created",
+        separator: {
+            none: "No speakers",
+            colon: "Name: text",
+            fullwidthColon: "Name：text",
+            dash: "Name — text",
+            lenticular: "【Name】text",
+            cornerBracket: "「Name」text",
+            tab: "Name ⇥ text",
+            regex: "Custom",
+        },
+        regexPlaceholder: "^(?<speaker>[^:]+):\\s*(?<text>.+)$",
+        problem: {
+            invalidRegex: "This pattern is not valid yet.",
+            missingGroups: "The pattern needs both a (?<speaker>…) and a (?<text>…) group.",
+        },
+        presetNamePlaceholder: "Name this separator",
+        savePreset: "Save",
+        forgetPreset: "Forget this preset",
+        target: {
+            tempSpeaker: "Name only",
+            createCharacter: "New character",
+            notASpeaker: "Not a speaker",
+            existing: "character",
+        },
+        // The plain (Ctrl+Shift+V) path, which has no wizard to show what it is about to do.
+        bulkConfirm: {
+            one: "Paste {count} row?",
+            other: "Paste {count} rows?",
+        },
+        bulkConfirmDetail: "This adds them below the current line as one undo step.",
+        scriptFile: "This is a story script. Use Import Script to bring it back in.",
+    },
     flow: {
         tabTitle: "Scene Flow",
-        tabTitleNamed: "Scene Flow — {name}",
+        tabTitleNamed: "Scene Flow: {name}",
         node: {
             blocks: {
                 one: "{count} block",
@@ -50,6 +162,65 @@ export const story = {
                 one: "{count} jump with no valid target",
                 other: "{count} jumps with no valid target",
             },
+        },
+        // Option-level branch rows drawn inside an expanded scene node. A "fork" is the question
+        // (a choice, an if-group); a "branch" is one arm answering it.
+        branch: {
+            forkChoice: "Choice",
+            forkCondition: "Condition",
+            // Deliberately not "dead end": an arm whose own nested fork does the jumping falls
+            // through too, and so does one that simply plays a line and rejoins the scene.
+            fallsThrough: "continues",
+            fallsThroughTitle: "No jump of its own; the scene continues past the fork",
+            forkCount: {
+                one: "{count} branch",
+                other: "{count} branches",
+            },
+            expand: "Show branches",
+            collapse: "Hide branches",
+        },
+        // The route rail: endings derived from the graph (a scene the story cannot leave) and
+        // every decision path that reaches one.
+        route: {
+            title: "Routes",
+            show: "Show routes",
+            hide: "Hide routes",
+            count: {
+                one: "{count} route",
+                other: "{count} routes",
+            },
+            // The header count once the walk hit the cap - the "+" is the whole point of the key.
+            countTruncated: "{count}+ routes",
+            // Says the list is capped AND that every number under it is about the capped list,
+            // because a rail that shows 200 of 4000 routes silently reads as "these are all of them".
+            truncated: "Capped at {count} routes. Counts and notes below cover only those.",
+            noEntryScene: "No entry scene, so no routes.",
+            noRoutes: "No routes.",
+            noDecisions: "No decisions",
+            // A path can stop in a scene that is not an ending, and calling that an ending is a lie.
+            stopsHere: "stops here",
+            stopsHereTitle: "A path stops here but this is not an ending: it looped back, or an option ran out of continuations",
+            diagnostics: {
+                unreachableEndings: {
+                    one: "{count} ending no route reaches",
+                    other: "{count} endings no route reaches",
+                },
+                deadBranches: {
+                    one: "{count} option on no route",
+                    other: "{count} options on no route",
+                },
+            },
+        },
+        // Variable focus (好感度分歧线). A scene's chip is the value on ARRIVAL - before that
+        // scene's own writes - so every string here has to avoid reading as a final value.
+        variable: {
+            none: "No variable focus",
+            hintArrival: "Scene chips show the value on arrival",
+            arrivalTitle: "Value on arrival, before this scene's own changes",
+            finalTitle: "Value at the end of this route",
+            rangeChip: "{name} {min}-{max}",
+            valueChip: "{name} {value}",
+            unknownChip: "{name} ?",
         },
         summary: {
             scenes: {
@@ -159,6 +330,10 @@ export const story = {
         addStarred: "Add to starred",
         removeStarred: "Remove from starred",
     },
+    music: {
+        missingAudio: "Missing audio",
+        none: "No music",
+    },
     background: {
         missingImage: "Missing image",
         none: "No background",
@@ -185,6 +360,10 @@ export const story = {
         character: "Character",
         speaker: "Speaker",
         form: "Expression",
+        motion: "Motion",
+        skin: "Skin",
+        puppetParam: "Parameter",
+        puppetParamValue: "Value",
         imageAsset: "Image",
         imageOrColor: "Image or Color",
         videoAsset: "Video",
@@ -195,10 +374,11 @@ export const story = {
         lineText: "Text",
         labelName: "Label",
         scene: "Scene",
+        track: "Audio Track",
         displayName: "Display Name",
         seekTime: "Seconds",
         // Camera
-        cameraOperation: "Pan / Zoom / Rotate / Darken / Reset",
+        cameraOperation: "Pan / Zoom / Rotate / Darken / Motion / Reset",
         cameraAmount: "Amount or Position",
         // Modifiers
         duration: "Seconds",
@@ -230,6 +410,7 @@ export const story = {
     },
     diagnostics: {
         missingAsset: "This row points at an asset the project no longer has.",
+        unknownPuppetName: "This character's model does not have that name.",
     },
     find: {
         placeholder: "Find in scene",
@@ -273,7 +454,14 @@ export const story = {
             character: "Character",
             characterOrName: "Character, or any name",
             characterForm: "One of that character's expressions",
+            puppet: {
+                motion: "A motion its runtime knows (blank rests it)",
+                expression: "An expression its runtime knows (blank clears it)",
+                skin: "A skin its runtime knows (blank restores the default)",
+                param: "A numeric parameter of its model, by id",
+            },
             scene: "Scene",
+            audioTrack: "Audio track",
             label: "Label in this scene",
             variable: "Variable",
             content: "New content, typed by the target",
@@ -310,8 +498,15 @@ export const story = {
         placeholderNote: "Note…",
         placeholderText: "Text…",
         dragRow: "Drag row",
-        insert: "Insert",
-        delete: "Delete",
+        // Two strings per row button, and the difference is load-bearing: `insert`/`delete` are the
+        // ACCESSIBLE NAMES and `insertTitle`/`deleteTitle` the tooltips, which add the keybinding. They
+        // read the same because a screen reader and a pointer deserve the same sentence — these used to
+        // be the bare words "Insert" and "Delete", left over from when the buttons had visible text, so
+        // the only thing announced was a verb with no object. The shortcut stays out of the name (it
+        // belongs to the tooltip and the cheat sheet, not to what the control IS), and the bracket
+        // convention lives in the catalogue because zh wants full-width ones.
+        insert: "Insert a blank row after this one",
+        delete: "Delete this row",
         insertTitle: "Insert a blank row after this one ({keys})",
         deleteTitle: "Delete this row ({keys})",
         playFromRow: "Play from this row",
@@ -329,7 +524,8 @@ export const story = {
         voiceOutdated: "Voice outdated, open voice table",
         voiceManage: "Open voice table",
         voicePlay: "Play voice take",
-        voiceStop: "Stop",
+        // "Stop" alone was the accessible name of a mid-row icon button; it now says what stops.
+        voiceStop: "Stop voice take",
     },
     sceneEditor: {
         defaultSceneName: "Untitled Scene",
@@ -342,6 +538,17 @@ export const story = {
         noDescription: "No description",
         defaultBackground: "Default background",
         clearBackground: "Clear background",
+        sceneMusic: "Scene music",
+        clearSceneMusic: "Clear scene music",
+        selectSceneMusic: "Select Scene Music",
+        sceneMusicVolume: "Volume",
+        sceneMusicLoop: "Loop",
+        sceneMusicFade: "Fade in (s)",
+        sceneMusicLoopRegion: "Loops {from}s to {to}s",
+        // Intro→loop: the head plays once, then the body repeats. Three markers, still one line.
+        sceneMusicIntroLoop: "Plays {from}s, loops {loop}s to {to}s",
+        sceneMusicFromIn: "Starts at {from}s",
+        sceneMusicWholeClip: "Whole clip",
         backgroundResolveError: "Image asset could not be resolved: {error}",
         selectDefaultBackground: "Select Default Background",
         tabInvalid: "Story scene editor tab is invalid.",
@@ -411,6 +618,8 @@ export const story = {
     },
     repeat: {
         times: "times",
+        // The header reads "Repeat until <condition>", so this is a preposition, not a label.
+        until: "until",
     },
     bulkDelete: {
         confirm: "Delete {count} selected rows?",
@@ -440,19 +649,22 @@ export const story = {
      */
     command: {
         background: { label: "Background", detail: "Set the scene background image or color" },
-        jump: { label: "Jump", detail: "Go to another scene — unloads it and starts it over, unlike /goto" },
+        jump: { label: "Jump", detail: "Go to another scene, unloading this one. Unlike /goto" },
         wait: { label: "Wait", detail: "Pause for seconds, or for a click" },
         nvl: { label: "NVL", detail: "Toggle the stacked dialogue panel" },
         show: { label: "Show", detail: "Show a character or a stage object" },
         hide: { label: "Hide", detail: "Hide a character or a stage object" },
         move: { label: "Move", detail: "Move a character to a position" },
         face: { label: "Face", detail: "Change a character's expression" },
+        motion: { label: "Motion", detail: "Set the motion a runtime-drawn character plays" },
+        param: { label: "Parameter", detail: "Set one numeric parameter of a runtime-drawn character's model" },
+        skin: { label: "Skin", detail: "Set the skin a runtime-drawn character wears" },
         rename: { label: "Rename", detail: "Change the name a character speaks under" },
         say: { label: "Say", detail: "A line of dialogue" },
         image: { label: "Image", detail: "Put an image on stage" },
         text: { label: "Text", detail: "Put text on stage" },
         video: { label: "Video", detail: "Put a video on stage" },
-        vfx: { label: "Ambience", detail: "A looping full-screen overlay — petals, rain, dust, light" },
+        vfx: { label: "Ambience", detail: "A looping full-screen overlay: petals, rain, dust, light" },
         layer: { label: "Layer", detail: "Create a render layer" },
         swap: { label: "Swap", detail: "Replace an object's image or text" },
         play: { label: "Play", detail: "Play a video" },
@@ -477,21 +689,24 @@ export const story = {
         declarePersis: { label: "Global variable", detail: "Declare an app-level variable blueprints can read" },
         if: { label: "If", detail: "Branch on a condition" },
         menu: { label: "Menu", detail: "Let the player choose" },
-        repeat: { label: "Repeat", detail: "Run the enclosed actions a number of times" },
+        repeat: { label: "Repeat", detail: "Run the enclosed actions a set number of times — for a condition instead, use /until" },
+        // The detail carries the one thing the token cannot: `until` says when to STOP, so the group
+        // runs while the condition is false. Named as a stop condition because that is what it is.
+        until: { label: "Until", detail: "Repeat the enclosed actions until a condition becomes true — it is checked before each pass" },
+        break: { label: "Break", detail: "Leave the repeat group this row sits in" },
         parallel: { label: "Parallel", detail: "Run the enclosed actions together" },
         race: { label: "Race", detail: "Run all, continue when the first finishes" },
         sequence: { label: "Sequence", detail: "Run the enclosed actions in order" },
         // The two details name each other: the whole difference is that /jump unloads the scene
         // and /goto does not, and no author can guess which from the token alone.
         label: { label: "Label", detail: "Mark a place in this scene for /goto to reach" },
-        goto: { label: "Go to", detail: "Move the play head to a label in this scene — unlike /jump, the scene keeps running" },
-        code: { label: "Code", detail: "A script block" },
+        goto: { label: "Go to", detail: "Move the play head to a label in this scene. Unlike /jump, the scene keeps running" },
         blueprint: { label: "Blueprint", detail: "Run a Story Action Blueprint" },
         blink: { label: "Blink", detail: "Screen blink effect" },
         vignette: { label: "Vignette", detail: "Screen vignette effect" },
         // The detail line is where "kept across scenes" belongs — every command has one, and it is the
         // first thing an author reads about the camera in the slash menu and the command reference.
-        camera: { label: "Camera", detail: "Pan, zoom, rotate or darken the stage camera — kept across scenes" },
+        camera: { label: "Camera", detail: "Pan, zoom, rotate or darken the stage camera. Kept across scenes" },
         fx: { label: "Effect", detail: "Apply an effect to an object" },
         transform: { label: "Transform", detail: "Move, scale or rotate an object" },
         note: { label: "Note", detail: "A Studio-only note" },
@@ -502,6 +717,7 @@ export const story = {
         elseIf: "Else if",
         else: "Otherwise",
         repeat: "Repeat",
+        repeatUntil: "Repeat until",
         parallel: "Run at the same time",
         race: "Race, first to finish",
         sequence: "In order",
@@ -534,8 +750,8 @@ export const story = {
         control: "Control",
         label: "Label",
         goto: "Go to",
+        break: "Break",
         jump: "Jump",
-        code: "Code",
         note: "Note",
         invalid: "Invalid",
     },
@@ -567,10 +783,15 @@ export const story = {
             exit: "Exit",
             expression: "Expression",
             setName: "Rename",
+            setMotion: "Motion",
+            setSkin: "Skin",
+            setParams: "Parameter",
         },
         waitDuration: "Wait {seconds}s",
         waitClick: "Wait for click",
         unnamed: "unnamed",
+        // A puppet row that names no state is not unfilled - it is the request to clear one.
+        puppetNone: "none",
         targetFallback: "target",
         image: "{operation} image {name}",
         text: "{operation} text {name}",
@@ -585,14 +806,15 @@ export const story = {
             zoom: "Zoom",
             rotate: "Rotate",
             darken: "Darken stage",
+            motion: "Motion",
             reset: "Reset camera",
         },
         condition: "Condition",
         branch: "{branch} branch",
         label: "Label {name}",
         goto: "Go to {name}",
+        break: "Break out of the loop",
         jump: "Jump {scene}",
-        code: "{language} code",
         note: "Note",
         invalid: "Invalid command",
         sceneUnassigned: "unassigned",

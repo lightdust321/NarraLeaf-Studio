@@ -38,6 +38,7 @@ export type ActionCommandId =
     | "soundVolume"
     | "soundRate"
     | "muteSound"
+    | "seekSound"
     | "setVariable"
     | "incrementVariable"
     | "decrementVariable"
@@ -73,8 +74,7 @@ export type ActionCommandId =
     | "jump"
     | "waitDuration"
     | "waitClick"
-    | "note"
-    | "code";
+    | "note";
 
 /**
  * One entry in a command menu, from either source: a spec (see `commands/specPalette.ts`) or a
@@ -167,6 +167,8 @@ export function createBlockForCommand(commandId: ActionCommandId, generateId: ()
             return { ...base, kind: "action", payload: { action: "audio", operation: "setRate", objectName: "sound", rate: 1 } };
         case "muteSound":
             return { ...base, kind: "action", payload: { action: "audio", operation: "muteSound", objectName: "sound", muted: true } };
+        case "seekSound":
+            return { ...base, kind: "action", payload: { action: "audio", operation: "seekSound", objectName: "sound", timeMs: 0 } };
         // The four assignment sugars build the same block `/set` does - they differ only in the
         // expression `applyCommandArgs` writes onto it, so they must not diverge here.
         case "setVariable":
@@ -236,8 +238,6 @@ export function createBlockForCommand(commandId: ActionCommandId, generateId: ()
             return { ...base, kind: "action", payload: { action: "wait", mode: "click" } };
         case "note":
             return { ...base, kind: "note", payload: { text: { textId, role: "note", value: initialText } } };
-        case "code":
-            return { ...base, kind: "code", payload: { language: "narraleaf", source: initialText, advanced: true, folded: false } };
         case "narration":
         default:
             return { ...base, kind: "nodeAction", payload: { action: "narration", text: { textId, role: "narration", value: initialText } } };

@@ -8,6 +8,7 @@ import {
     type GameRuntimeAssetManifestEntry,
     type GameRuntimeLaunchEntry,
     type GameRuntimePackPluginEntry,
+    type GameRuntimePackPuppetRuntimeEntry,
     type GameRuntimePackSidecarEntry,
     type GameRuntimePackV1,
     type GameRuntimeProjectIcon,
@@ -39,11 +40,15 @@ import {
 } from "../../../../../buildWorker/pluginBuildDependencies";
 import { splitAssetStorageId } from "@shared/utils/assetStorageId";
 import { getMimeType } from "@shared/utils/fs";
+import { detectModelBundleEntry, normalizeBundlePath, sortBundlePaths } from "@shared/utils/modelBundle";
+import { PUPPET_RUNTIMES_PROJECT_DIR, PUPPET_RUNTIME_ENTRY_FILE } from "@shared/utils/puppetRuntimes";
 import { characterAvatarAssetId } from "@shared/utils/characterAvatar";
 import { sanitizeProjectFileName } from "@shared/utils/nlproj";
 import { WEB_APPLE_TOUCH_FILENAME, WEB_FAVICON_FILENAME, writeWebShellFiles } from "./webShell";
 
-const ASSET_TYPES = ["image", "audio", "video", "json", "blueprint", "font", "other"] as const;
+const ASSET_TYPES = ["image", "audio", "video", "json", "blueprint", "font", "model", "other"] as const;
+/** Asset types whose payload is a directory tree rather than one file. */
+const BUNDLE_ASSET_TYPES: ReadonlySet<string> = new Set(["model"]);
 // "native.js" and "gate.js" are opaque support modules of @narraleaf/encryption
 // that the packaged main.js requires (via computed requires the bundler cannot
 // inline) from its own directory at startup; they are produced by the runtime
@@ -64,6 +69,12 @@ const OPTIONAL_RUNTIME_FILES = ["main.js.map", "preload.js.map", "renderer.js.ma
 const RUNTIME_BUILD_MANIFEST_FILENAME = "build-manifest.json";
 /** Where sidecar payload lands inside the app dir; mirrored by buildAsarUnpackPatterns. */
 const SIDECAR_DIR_NAME = "sidecars";
+/**
+ * Author-installed puppet backends: read from the project's own directory, written under this name in
+ * the pack. The project-side layout is shared with the editor and the installer, so it is imported
+ * rather than repeated — three copies of it was how the editor could list a backend the pack skipped.
+ */
+const PUPPET_RUNTIMES_PACK_DIR = "puppet";
 /**
  * Marks an `include` entry as an artifact of a declared build dependency rather
  * than a file inside the plugin package. Kept in step with the manifest
@@ -179,6 +190,7 @@ type AssetMetadataRecord = {
     hash?: unknown;
     ext?: unknown;
     source?: unknown;
+    extras?: unknown;
 };
 
 export async function compileGameRuntimeArtifact(
@@ -289,6 +301,11 @@ export async function compileGameRuntimeArtifact(
             ...(input.sidecarPlatformKey ? { sidecarPlatformKey: input.sidecarPlatformKey } : {}),
             ...(input.hostUserDataDir ? { hostUserDataDir: input.hostUserDataDir } : {}),
         });
+        const packPuppetRuntimes = await copyPuppetRuntimes({
+            appDir,
+            projectPath: input.projectPath,
+            target,
+        });
 
         const pack: GameRuntimePackV1 = {
             schemaVersion: GAME_RUNTIME_PACK_SCHEMA_VERSION,
@@ -308,6 +325,7 @@ export async function compileGameRuntimeArtifact(
                 items: assetManifest,
             },
             plugins: packPlugins,
+            ...(packPuppetRuntimes.length > 0 ? { puppetRuntimes: packPuppetRuntimes } : {}),
             // The network policy is a desktop-shell mechanism (CSP + webRequest);
             // a web export is served over HTTP(S) by nature, so its pack carries
             // no policy at all.
@@ -481,6 +499,16 @@ async function copyProjectAssets(input: {
         for (const [assetId, rawAsset] of Object.entries(metadata)) {
             const normalized = normalizeAssetRecord(assetId, type, rawAsset);
             const sourcePath = resolveAssetSourcePath(input.projectPath, normalized);
+            if (BUNDLE_ASSET_TYPES.has(type)) {
+                Object.assign(manifest, await copyAssetBundle({
+                    ...input,
+                    type,
+                    normalized,
+                    sourceDir: sourcePath,
+                    authoredEntry: readAuthoredBundleEntry(rawAsset),
+                }));
+                continue;
+            }
             const sourceLabel = normalized.source === "remote" ? "remote cache" : "local asset";
             // The MIME type is derived from the extension, not from where the
             // bytes land, so it is available even when the store keeps the item
@@ -517,6 +545,133 @@ async function copyProjectAssets(input: {
         }
     }
     return manifest;
+}
+
+/**
+ * Copy one model bundle into the pack: **every file**, keyed `{assetId}/{pathInsideBundle}`.
+ *
+ * The whole tree ships because a model's manifest is the only thing that knows which files matter -
+ * Hiyori names one of its motions solely under `TapBody`, so the root listing does not imply the
+ * file set - and Studio deliberately never parses that manifest. Copying "what looks relevant" is
+ * not something that can be done correctly here.
+ *
+ * The key scheme is what makes the runtime work unchanged: `nlgame://asset/{id}/{rel}` and the web
+ * shell's `./assets/{id}/{rel}` both resolve by manifest key, so `resolveSibling()` arithmetic
+ * against the served entry URL lands on a key that exists. The bare `{id}` also gets an entry,
+ * pointing at the entry file, so a caller holding only the asset id still reaches the manifest.
+ *
+ * One manifest entry per file follows the precedent set by `copyBakedCharacterAvatars`, which
+ * already expands one project artifact into N entries under synthetic ids.
+ */
+async function copyAssetBundle(input: {
+    projectPath: string;
+    assetsDir: string;
+    target: PackTarget;
+    type: string;
+    normalized: ReturnType<typeof normalizeAssetRecord>;
+    sourceDir: string;
+    authoredEntry?: string;
+}): Promise<Record<string, GameRuntimeAssetManifestEntry>> {
+    const { normalized, sourceDir } = input;
+    const manifest: Record<string, GameRuntimeAssetManifestEntry> = {};
+
+    let files: string[];
+    try {
+        files = sortBundlePaths(await listBundleFiles(sourceDir));
+    } catch (error) {
+        throw new Error(
+            `Failed to read model bundle "${normalized.name}" (${normalized.id}) at ${sourceDir}: ` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        );
+    }
+    if (files.length === 0) {
+        throw new Error(`Model bundle "${normalized.name}" (${normalized.id}) is empty at ${sourceDir}`);
+    }
+
+    const authored = input.authoredEntry ? normalizeBundlePath(input.authoredEntry) : null;
+    const entry = authored && files.includes(authored)
+        ? authored
+        : detectModelBundleEntry(files).entry;
+    if (!entry) {
+        // A hard failure, not a warning: a bundle with no entry is an asset the engine cannot mount,
+        // and shipping it produces a game that breaks at the character's first appearance with no
+        // trace back to the build.
+        throw new Error(
+            `Model bundle "${normalized.name}" (${normalized.id}) has no entry file. ` +
+            "Choose one in the asset inspector before building.",
+        );
+    }
+
+    const makeEntry = (key: string, relativePath: string, filePath: string): GameRuntimeAssetManifestEntry => ({
+        id: key,
+        type: input.type,
+        name: key === normalized.id ? normalized.name : `${normalized.name}/${filePath}`,
+        source: "local",
+        relativePath,
+        originalRelativePath: path.relative(input.projectPath, path.join(sourceDir, filePath)).replace(/\\/g, "/"),
+        hash: key === normalized.id ? normalized.hash : undefined,
+        mimeType: getMimeType(filePath),
+    });
+
+    let entryRelativePath = "";
+    for (const filePath of files) {
+        const key = `${normalized.id}/${filePath}`;
+        const absolute = path.join(sourceDir, ...filePath.split("/"));
+        let relativePath: string;
+        try {
+            if (input.target.kind === "sealed") {
+                relativePath = gameRuntimeBundleAssetEntry(key);
+                await input.target.writer.add(relativePath, await fs.readFile(absolute));
+            } else {
+                relativePath = path.posix.join("assets", key);
+                const destination = path.join(input.assetsDir, normalized.id, ...filePath.split("/"));
+                await fs.mkdir(path.dirname(destination), { recursive: true });
+                await fs.copyFile(absolute, destination);
+            }
+        } catch (error) {
+            throw new Error(
+                `Failed to copy model bundle file "${filePath}" of "${normalized.name}" (${normalized.id}) ` +
+                `from ${absolute}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+        }
+        manifest[key] = makeEntry(key, relativePath, filePath);
+        if (filePath === entry) {
+            entryRelativePath = relativePath;
+        }
+    }
+
+    // The bare id resolves to the entry file, and carries the entry path so a caller holding only
+    // the id can build a URL the bundle's own relative references resolve against.
+    manifest[normalized.id] = {
+        ...makeEntry(normalized.id, entryRelativePath, entry),
+        bundleEntry: entry,
+    };
+
+    return manifest;
+}
+
+/** Every regular file under `root`, relative and `/`-separated. */
+async function listBundleFiles(root: string, prefix = ""): Promise<string[]> {
+    const collected: string[] = [];
+    for (const dirent of await fs.readdir(root, { withFileTypes: true })) {
+        const relative = prefix ? `${prefix}/${dirent.name}` : dirent.name;
+        if (dirent.isDirectory()) {
+            collected.push(...await listBundleFiles(path.join(root, dirent.name), relative));
+        } else if (dirent.isFile()) {
+            const normalized = normalizeBundlePath(relative);
+            if (normalized) {
+                collected.push(normalized);
+            }
+        }
+    }
+    return collected;
+}
+
+function readAuthoredBundleEntry(rawAsset: AssetMetadataRecord): string | undefined {
+    const extras = rawAsset?.extras as { modelEntry?: unknown } | undefined;
+    return typeof extras?.modelEntry === "string" && extras.modelEntry.trim()
+        ? extras.modelEntry.trim()
+        : undefined;
 }
 
 /**
@@ -573,12 +728,79 @@ async function copyBakedCharacterAvatars(input: {
     }
 }
 
+/**
+ * Copy the project's puppet backends into the pack, one directory per backend.
+ *
+ * The whole directory travels, not just `index.js`: a backend is free to keep
+ * shader sources, a wasm blob or a licence file beside its entry and reach them
+ * through the host's `resolveFile`, exactly as it does in Dev Mode.
+ *
+ * A project with no `runtimes/puppet/` is the normal case and not an error. A
+ * directory with no `index.js` is skipped with a warning rather than failing the
+ * build: it is indistinguishable from a half-finished install, and the pack is
+ * still a working game for every character that does not use it.
+ */
+async function copyPuppetRuntimes(input: {
+    appDir: string;
+    projectPath: string;
+    target: PackTarget;
+}): Promise<GameRuntimePackPuppetRuntimeEntry[]> {
+    const root = path.join(input.projectPath, ...PUPPET_RUNTIMES_PROJECT_DIR);
+    let dirents;
+    try {
+        dirents = await fs.readdir(root, { withFileTypes: true });
+    } catch {
+        return [];
+    }
+    const entries: GameRuntimePackPuppetRuntimeEntry[] = [];
+    for (const dirent of dirents.filter(item => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+        const sourceDir = path.join(root, dirent.name);
+        const files = sortBundlePaths(await listBundleFiles(sourceDir));
+        if (!files.includes(PUPPET_RUNTIME_ENTRY_FILE)) {
+            console.warn(
+                "[gameRuntimeArtifactCompiler]",
+                `puppet runtime "${dirent.name}" has no ${PUPPET_RUNTIME_ENTRY_FILE}; it is not packaged`,
+            );
+            continue;
+        }
+        for (const file of files) {
+            const relativePath = path.posix.join(PUPPET_RUNTIMES_PACK_DIR, dirent.name, file);
+            const sourcePath = path.join(sourceDir, ...file.split("/"));
+            try {
+                if (input.target.kind === "sealed") {
+                    await input.target.writer.add(gameRuntimeBundleRuntimeEntry(relativePath), await fs.readFile(sourcePath));
+                } else {
+                    const targetPath = path.join(input.appDir, ...relativePath.split("/"));
+                    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+                    await fs.copyFile(sourcePath, targetPath);
+                }
+            } catch (error) {
+                throw new Error(
+                    `Failed to copy puppet runtime "${dirent.name}" file ${file} from ${sourcePath}: ` +
+                    `${error instanceof Error ? error.message : String(error)}`,
+                );
+            }
+        }
+        entries.push({
+            name: dirent.name,
+            entryRelativePath: path.posix.join(PUPPET_RUNTIMES_PACK_DIR, dirent.name, PUPPET_RUNTIME_ENTRY_FILE),
+            files: files.filter(file => file !== PUPPET_RUNTIME_ENTRY_FILE),
+        });
+    }
+    return entries;
+}
+
 async function copyRuntimePlugins(input: {
     appDir: string;
     projectPath: string;
     runtimePlugins: GameRuntimePluginSource[];
     target: PackTarget;
-    /** Absent on preview and web compiles: those ship no sidecars. */
+    /**
+     * Absent on web compiles only - a static site has no process to spawn. A
+     * preview passes the *host's* key and does ship sidecars, which is the point:
+     * exercising one should not cost a full production build. See the field of
+     * the same name on GameRuntimeArtifactInput.
+     */
     sidecarPlatformKey?: string;
     hostUserDataDir?: string;
 }): Promise<GameRuntimePackPluginEntry[]> {

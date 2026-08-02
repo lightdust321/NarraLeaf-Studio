@@ -1,10 +1,14 @@
 import { FsRejectError, FsRejectErrorCode, FsRequestResult } from "@shared/types/os";
+import type { FsTextEncoding } from "@shared/types/textEncoding";
 import { FileDetails, FileStat, FileEntry, DirectorySizeResult } from "@shared/utils/fs";
 import { IFileSystemService, WorkspaceContext } from "../services";
 import { Service } from "../Service";
 import { RequestStatus } from "@shared/types/ipcEvents";
 import { AppHost, AppProtocol } from "@shared/types/constants";
 import { appPrivilegedFacade } from "@/lib/app/privilegedFacade";
+import { refuseFrozenWrite, refuseReloadingWrite } from "@/lib/app/writeFreeze";
+import { readProjectDataFromSource } from "@/lib/app/documentSource";
+import { mergeConflictReadPath } from "@/lib/app/mergeConflictReads";
 import { getInterface } from "@/lib/app/bridge";
 
 /**
@@ -23,6 +27,25 @@ export type FsWriteOutcome = {
 };
 
 const writeObservers = new Set<(outcome: FsWriteOutcome) => void>();
+
+/**
+ * A write that the freeze latch refused, answered as a no-op success.
+ *
+ * The four verbs below report to {@link writeObservers}, and a refusal must not reach them: the
+ * subscriber is `SaveStatusService`, whose whole vocabulary there is "this path failed" / "this path
+ * recovered". A refusal is neither. It is announced on its own channel
+ * (`observeRefusedWrites`) instead, which is what lets the notice say *frozen* rather than *failed*.
+ *
+ * See `frozenNoOp` in the privileged facade for why a refusal is not an error.
+ *
+ * The same answer covers a write refused because the working tree is being re-read
+ * (`refuseReloadingWrite`). That hold is enforced here and not in the privileged facade because the
+ * only writes a reload can produce come from a document service's load path, and every one of those
+ * goes through this class - `RendererDocumentStorage`, the asset shards, the service stores. The
+ * facade's direct writers (asset import, project settings) are author actions, and a reload does not
+ * perform them.
+ */
+const FROZEN_NO_OP: FsRequestResult<void> = { ok: true, data: undefined };
 
 function reportWriteOutcome(path: string, result: FsRequestResult<void>): FsRequestResult<void> {
     if (writeObservers.size > 0) {
@@ -75,27 +98,80 @@ export class BaseFileSystemService {
         return this.wrapIPCError(await getInterface().fs.directorySize(path));
     }
 
-    public static async read(path: string, encoding: BufferEncoding): Promise<FsRequestResult<string>> {
-        return this.fetch(path, encoding);
+    public static async read(path: string, encoding: FsTextEncoding): Promise<FsRequestResult<string>> {
+        const substituted = await this.readFromDocumentSource(path, encoding);
+        if (substituted) {
+            return substituted;
+        }
+        // After the source and never before it: a revision view answers for the whole project, and
+        // a merge's leftovers on disk are not part of any revision. Below it, one more redirection
+        // for the handful of paths an open merge has made unparseable - see `mergeConflictReads`,
+        // which is what lets a project mid-merge be opened at all.
+        return this.fetch(mergeConflictReadPath(path) ?? path, encoding);
     }
 
     public static async readRaw(path: string): Promise<FsRequestResult<Uint8Array>> {
         return this.fetchRaw(path);
     }
 
-    public static async write(path: string, data: string, encoding: BufferEncoding): Promise<FsRequestResult<void>> {
+    /**
+     * The version-view half of the boundary: while the workspace is showing a revision,
+     * project data is read out of that revision rather than off the disk.
+     *
+     * Answers null when the caller should read the disk - no source installed, a path
+     * outside the repository (`.nlstudio/`, `editor/cache/`, `dist/`), or an encoding a
+     * source cannot answer. `@/lib/app/documentSource` owns the reasoning; the only thing
+     * decided here is the shape of the answer, and "not present at that version" has to
+     * be the SAME `NOT_FOUND` every load path already handles - the branch that puts a
+     * service into its "missing, use defaults" state at project open.
+     */
+    private static async readFromDocumentSource(
+        path: string,
+        encoding: FsTextEncoding,
+    ): Promise<FsRequestResult<string> | null> {
+        // A source hands back a string; anything read under another encoding is being read
+        // for its bytes, and decoding a blob as UTF-8 to re-encode it would corrupt it.
+        if (encoding !== "utf-8" && encoding !== "utf8") {
+            return null;
+        }
+        const answered = await readProjectDataFromSource(path);
+        if (!answered) {
+            return null;
+        }
+        if (answered.text === null) {
+            return {
+                ok: false,
+                error: { code: FsRejectErrorCode.NOT_FOUND, message: `${path} does not exist at the version being shown` },
+            };
+        }
+        return { ok: true, data: answered.text };
+    }
+
+    public static async write(path: string, data: string, encoding: FsTextEncoding): Promise<FsRequestResult<void>> {
+        if (refuseFrozenWrite(path) || refuseReloadingWrite(path)) {
+            return FROZEN_NO_OP;
+        }
         return reportWriteOutcome(path, await this.put(path, data, encoding));
     }
 
     public static async writeRaw(path: string, data: Uint8Array): Promise<FsRequestResult<void>> {
+        if (refuseFrozenWrite(path) || refuseReloadingWrite(path)) {
+            return FROZEN_NO_OP;
+        }
         return reportWriteOutcome(path, await this.putRaw(path, data));
     }
 
     public static async ensureRegularFile(path: string, data: string, encoding: BufferEncoding): Promise<FsRequestResult<void>> {
+        if (refuseFrozenWrite(path) || refuseReloadingWrite(path)) {
+            return FROZEN_NO_OP;
+        }
         return reportWriteOutcome(path, this.wrapIPCError(await appPrivilegedFacade.fs.ensureRegularFile(path, data, encoding)));
     }
 
     public static async writeFileNoFollow(path: string, data: string, encoding: BufferEncoding): Promise<FsRequestResult<void>> {
+        if (refuseFrozenWrite(path) || refuseReloadingWrite(path)) {
+            return FROZEN_NO_OP;
+        }
         return reportWriteOutcome(path, this.wrapIPCError(await appPrivilegedFacade.fs.writeFileNoFollow(path, data, encoding)));
     }
 
@@ -135,7 +211,18 @@ export class BaseFileSystemService {
         return this.wrapIPCError(await appPrivilegedFacade.fs.moveDir(src, dest));
     }
 
+    /**
+     * Redirected to the active document source along with {@link read}, because several
+     * load paths ask this first and treat `false` as "create the default" -
+     * `StoryService.loadLibrary` is one. Left on the disk, a document absent from the
+     * revision would be reported as present and then fail to read, which is a louder and
+     * less honest version of the same answer.
+     */
     public static async isFileExists(path: string): Promise<FsRequestResult<boolean>> {
+        const substituted = await this.readFromDocumentSource(path, "utf-8");
+        if (substituted) {
+            return { ok: true, data: substituted.ok };
+        }
         return this.wrapIPCError(await appPrivilegedFacade.fs.isFileExists(path));
     }
 
@@ -151,7 +238,7 @@ export class BaseFileSystemService {
         return this.wrapIPCError(await appPrivilegedFacade.fs.isDir(path));
     }
 
-    public static async readJSON<T>(path: string, encoding: BufferEncoding = "utf-8"): Promise<FsRequestResult<T>> {
+    public static async readJSON<T>(path: string, encoding: FsTextEncoding = "utf-8"): Promise<FsRequestResult<T>> {
         const fileResult = await this.read(path, encoding);
         if (!fileResult.ok) {
             return fileResult;
@@ -172,7 +259,7 @@ export class BaseFileSystemService {
         }
     }
 
-    private static async fetch(path: string, encoding: BufferEncoding): Promise<FsRequestResult<string>> {
+    private static async fetch(path: string, encoding: FsTextEncoding): Promise<FsRequestResult<string>> {
         const requestResult = this.wrapIPCError(await appPrivilegedFacade.fs.requestRead(path, encoding));
         if (!requestResult.ok) {
             return requestResult;
@@ -220,7 +307,7 @@ export class BaseFileSystemService {
         };
     }
 
-    private static async put(path: string, data: string, encoding: BufferEncoding): Promise<FsRequestResult<void>> {
+    private static async put(path: string, data: string, encoding: FsTextEncoding): Promise<FsRequestResult<void>> {
         const requestResult = this.wrapIPCError(await appPrivilegedFacade.fs.requestWrite(path, encoding));
         if (!requestResult.ok) {
             return requestResult;
@@ -319,7 +406,7 @@ export class FileSystemService extends Service<FileSystemService> implements IFi
         return BaseFileSystemService.directorySize(path);
     }
 
-    public async read(path: string, encoding: BufferEncoding): Promise<FsRequestResult<string>> {
+    public async read(path: string, encoding: FsTextEncoding): Promise<FsRequestResult<string>> {
         return BaseFileSystemService.read(path, encoding);
     }
 
@@ -327,7 +414,7 @@ export class FileSystemService extends Service<FileSystemService> implements IFi
         return BaseFileSystemService.readRaw(path);
     }
 
-    public async write(path: string, data: string, encoding: BufferEncoding): Promise<FsRequestResult<void>> {
+    public async write(path: string, data: string, encoding: FsTextEncoding): Promise<FsRequestResult<void>> {
         return BaseFileSystemService.write(path, data, encoding);
     }
 
@@ -395,7 +482,7 @@ export class FileSystemService extends Service<FileSystemService> implements IFi
         return BaseFileSystemService.isDir(path);
     }
 
-    public async readJSON<T>(path: string, encoding: BufferEncoding = "utf-8"): Promise<FsRequestResult<T>> {
+    public async readJSON<T>(path: string, encoding: FsTextEncoding = "utf-8"): Promise<FsRequestResult<T>> {
         return BaseFileSystemService.readJSON<T>(path, encoding);
     }
 }

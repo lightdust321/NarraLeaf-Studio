@@ -22,9 +22,17 @@ const { rootDir, isDev } = require('./utils');
         format: 'cjs',
         bundle: true,
         // @narraleaf/encryption is kept external (required from node_modules, not bundled).
-        // @lore-vcs/sdk and koffi likewise: koffi resolves its own .node addon and the
-        // platform lorelib shared library by path at runtime, which bundling breaks.
-        external: ['electron', 'esbuild', '@narraleaf/encryption', '@lore-vcs/sdk', 'koffi'],
+        // koffi likewise: it resolves its own .node addon by path at runtime, which
+        // bundling breaks. lorelib itself is loaded through a computed require of the
+        // @lore-vcs/sdk-<platform> package, which esbuild cannot follow and therefore
+        // leaves alone - see vcs/lore/library.ts.
+        //   esbuild is external for the same reason as koffi -- it spawns its own
+        // platform binary from @esbuild/<platform>, resolved by path -- and it is a
+        // *runtime* dependency, not just this script's: the Live2D puppet runtime
+        // installer bundles the author's Cubism SDK on their machine, because the
+        // Cubism Framework ships as TypeScript and nobody may publish a prebuilt
+        // adapter. See managers/puppet/live2dRuntimeBuild.ts.
+        external: ['electron', 'esbuild', '@narraleaf/encryption', 'koffi'],
         sourcemap: isDev(),
         minify: !isDev(),
         target: ['node18'],
@@ -75,10 +83,9 @@ const { rootDir, isDev } = require('./utils');
         format: 'cjs',
         bundle: true,
         // Same externals as the main bundle: @narraleaf/encryption is a native
-        // addon whose computed-require sidecars resolve by path at runtime, and
-        // koffi / @lore-vcs/sdk load their own binaries by path — bundling any of
-        // them breaks resolution.
-        external: ['electron', '@narraleaf/encryption', '@lore-vcs/sdk', 'koffi'],
+        // addon whose computed-require sidecars resolve by path at runtime, and koffi
+        // loads its own binary by path — bundling either breaks resolution.
+        external: ['electron', '@narraleaf/encryption', 'koffi'],
         sourcemap: isDev(),
         minify: !isDev(),
         target: ['node18'],

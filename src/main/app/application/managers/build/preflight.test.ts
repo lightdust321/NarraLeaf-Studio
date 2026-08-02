@@ -8,11 +8,19 @@ import type {
     PluginSidecarContribution,
     PluginSidecarTargetContribution,
 } from "@shared/types/plugins";
+import type { SigningCredential, SigningCredentialKind } from "@shared/types/signing";
 import {
     checkIcon,
     collectSidecarRequirements,
+    daysUntil,
+    findGpgBinary,
     readMobileOrientation,
+    readProjectSigningIds,
     sidecarLosesExecBit,
+    signingCredentialSupportedOnHost,
+    signingExpiryCode,
+    signingPlatformForTarget,
+    signingReachesNetwork,
 } from "./preflight";
 
 const config = (app: unknown): ProjectConfigData => ({ app, metadata: {} } as ProjectConfigData);
@@ -61,6 +69,7 @@ describe("sidecar preflight", () => {
             contributes: {
                 blueprintNodes: [],
                 widgets: [],
+                tests: [],
                 runtimeData: [],
                 locales: [],
                 runtimeCapabilities: [],
@@ -222,5 +231,210 @@ describe("checkIcon", () => {
         expect(await checkIcon(projectPath, config, "windows")).toMatchObject({ status: "ok", baked: false });
         // Linux never had its own slot here; it now inherits the master.
         expect(await checkIcon(projectPath, config, "linux")).toMatchObject({ status: "ok" });
+    });
+});
+
+describe("readProjectSigningIds", () => {
+    it("reads a credential id per platform", () => {
+        expect(readProjectSigningIds(config({
+            signing: { windows: "cred-win", android: "cred-droid" },
+        }))).toEqual({ windows: "cred-win", android: "cred-droid" });
+    });
+
+    it("reports nothing for projects saved before signing existed", () => {
+        expect(readProjectSigningIds(config({}))).toEqual({});
+        expect(readProjectSigningIds(config(undefined))).toEqual({});
+        expect(readProjectSigningIds(null)).toEqual({});
+    });
+
+    it("drops blanks, non-strings and platforms it does not know", () => {
+        // "absent" is the meaningful state - it means "build this one unsigned" -
+        // so a malformed entry must land there rather than become an id of "".
+        // "web" is the unknown one: it is a real build target with no signing
+        // slot, so a hand-edited or newer-Studio config could name it.
+        expect(readProjectSigningIds(config({
+            signing: { windows: "  ", linux: 42, web: "cred-web", ios: " cred-ios " },
+        }))).toEqual({ ios: "cred-ios" });
+    });
+
+    it("survives a signing key that is not an object at all", () => {
+        expect(readProjectSigningIds(config({ signing: "cred-win" }))).toEqual({});
+    });
+});
+
+describe("signingPlatformForTarget", () => {
+    it("maps each build target onto the slot it signs from", () => {
+        expect(signingPlatformForTarget("windows")).toBe("windows");
+        expect(signingPlatformForTarget("macos")).toBe("macos");
+        expect(signingPlatformForTarget("linux")).toBe("linux");
+        expect(signingPlatformForTarget("android")).toBe("android");
+        expect(signingPlatformForTarget("ios")).toBe("ios");
+    });
+
+    it("gives the web export no slot", () => {
+        // Not "forgotten": a web export is files on a server, with nothing to
+        // sign and nothing that would check a signature.
+        expect(signingPlatformForTarget("web")).toBeNull();
+    });
+});
+
+describe("signingCredentialSupportedOnHost", () => {
+    it("confines the Windows certificate store to Windows hosts", () => {
+        // electron-builder throws "supported only on Windows" rather than
+        // producing an unsigned artifact, so preflight has to catch it first.
+        expect(signingCredentialSupportedOnHost("windows-store", "windows")).toBe(true);
+        expect(signingCredentialSupportedOnHost("windows-store", "macos")).toBe(false);
+        expect(signingCredentialSupportedOnHost("windows-store", "linux")).toBe(false);
+    });
+
+    it("confines both macOS kinds to macOS hosts", () => {
+        // Not just the keychain one: signing with a .p12 still goes through
+        // Apple's codesign, which exists nowhere else. app-builder-lib's
+        // isSignAllowed returns false off darwin and skips signing silently.
+        for (const kind of ["macos-keychain", "macos-apple"] as const) {
+            expect(signingCredentialSupportedOnHost(kind, "macos")).toBe(true);
+            expect(signingCredentialSupportedOnHost(kind, "windows")).toBe(false);
+            expect(signingCredentialSupportedOnHost(kind, "linux")).toBe(false);
+        }
+    });
+
+    it("lets every other kind sign from any host", () => {
+        for (const kind of ["windows-pfx", "windows-azure", "android-keystore", "ios-apple", "linux-gpg"] as const) {
+            for (const host of ["windows", "macos", "linux"] as const) {
+                expect(signingCredentialSupportedOnHost(kind, host)).toBe(true);
+            }
+        }
+    });
+});
+
+describe("signingReachesNetwork", () => {
+    const credential = (kind: SigningCredentialKind, extra: Record<string, string> = {}): SigningCredential =>
+        ({ id: "x", label: "x", createdAt: "2026-01-01T00:00:00.000Z", kind, ...extra }) as SigningCredential;
+
+    it("flags the Windows paths, which timestamp or sign remotely", () => {
+        expect(signingReachesNetwork(credential("windows-pfx"))).toBe(true);
+        expect(signingReachesNetwork(credential("windows-store"))).toBe(true);
+        expect(signingReachesNetwork(credential("windows-azure"))).toBe(true);
+    });
+
+    it("keeps the local paths offline", () => {
+        // The mobile repack and gpg never leave the machine; the offline
+        // guarantee the build pipeline makes still holds for them.
+        expect(signingReachesNetwork(credential("android-keystore"))).toBe(false);
+        expect(signingReachesNetwork(credential("ios-apple"))).toBe(false);
+        expect(signingReachesNetwork(credential("linux-gpg"))).toBe(false);
+    });
+
+    it("flags a macOS credential only when it actually notarizes", () => {
+        // The distinction this function was widened for: codesign is local, and
+        // notarization uploads the app to Apple. Two credentials of the same
+        // kind can differ, which is why the whole credential comes in.
+        expect(signingReachesNetwork(credential("macos-keychain", { identity: "Developer ID Application: X" })))
+            .toBe(false);
+        expect(signingReachesNetwork(credential("macos-apple", { p12File: "cert.p12" }))).toBe(false);
+        expect(signingReachesNetwork(credential("macos-apple", {
+            p12File: "cert.p12",
+            notaryKeyFile: "key.p8",
+            notaryKeyId: "ABC123",
+            notaryIssuerId: "11111111-2222-3333-4444-555555555555",
+        }))).toBe(true);
+    });
+
+    it("does not treat a half-filled notary set as notarizing", () => {
+        // The vault refuses such an import, but credentials.json is a file on
+        // the author's disk: a hand-edited one must not be read as "notarizes"
+        // and warned about, nor silently as "does not" if it were complete.
+        expect(signingReachesNetwork(credential("macos-apple", {
+            p12File: "cert.p12",
+            notaryKeyId: "ABC123",
+        }))).toBe(false);
+    });
+});
+
+describe("signingExpiryCode", () => {
+    it("blocks on a certificate outside its validity window, either edge", () => {
+        expect(signingExpiryCode("expired")).toBe("signing-credential-expired");
+        // Not "expiring": a start date in the future fails signing today, just
+        // like an end date in the past.
+        expect(signingExpiryCode("not-yet-valid")).toBe("signing-credential-expired");
+    });
+
+    it("warns inside the expiry window and says nothing outside it", () => {
+        expect(signingExpiryCode("expiring")).toBe("signing-credential-expiring");
+        expect(signingExpiryCode("valid")).toBeNull();
+    });
+});
+
+describe("daysUntil", () => {
+    const now = new Date("2026-07-28T12:00:00Z");
+
+    it("counts whole days to the deadline", () => {
+        expect(daysUntil("2026-08-07T12:00:00Z", now)).toBe(10);
+        expect(daysUntil("2026-07-29T00:00:00Z", now)).toBe(0);
+    });
+
+    it("floors a past or unparseable date at zero", () => {
+        expect(daysUntil("2020-01-01T00:00:00Z", now)).toBe(0);
+        expect(daysUntil("not a date", now)).toBe(0);
+    });
+});
+
+describe("findGpgBinary", () => {
+    let root: string;
+
+    beforeEach(async () => {
+        root = await fs.mkdtemp(path.join(os.tmpdir(), "nls-preflight-gpg-"));
+    });
+
+    afterEach(async () => {
+        await fs.rm(root, { recursive: true, force: true });
+    });
+
+    async function writeBinary(dir: string, name: string): Promise<string> {
+        await fs.mkdir(dir, { recursive: true });
+        const filePath = path.join(dir, name);
+        await fs.writeFile(filePath, "");
+        return filePath;
+    }
+
+    it("finds gpg on PATH", async () => {
+        const bin = path.join(root, "bin");
+        const gpg = await writeBinary(bin, "gpg");
+        expect(await findGpgBinary({ env: { PATH: bin }, platform: "linux" })).toBe(gpg);
+    });
+
+    it("prefers the path recorded on the credential over PATH", async () => {
+        const onPath = path.join(root, "bin");
+        await writeBinary(onPath, "gpg");
+        const configured = await writeBinary(path.join(root, "custom"), "gpg");
+        expect(await findGpgBinary({ configuredPath: configured, env: { PATH: onPath }, platform: "linux" }))
+            .toBe(configured);
+    });
+
+    it("accepts GNUPG_PATH naming either the binary or the directory holding it", async () => {
+        const dir = path.join(root, "gnupg");
+        const gpg = await writeBinary(dir, "gpg");
+        expect(await findGpgBinary({ env: { GNUPG_PATH: gpg }, platform: "linux" })).toBe(gpg);
+        expect(await findGpgBinary({ env: { GNUPG_PATH: dir }, platform: "linux" })).toBe(gpg);
+    });
+
+    it("looks for the .exe names and the Gpg4win install location on Windows", async () => {
+        const programFiles = path.join(root, "Program Files");
+        const gpg = await writeBinary(path.join(programFiles, "GnuPG", "bin"), "gpg.exe");
+        expect(await findGpgBinary({ env: { PATH: "", ProgramFiles: programFiles }, platform: "win32" })).toBe(gpg);
+        // The POSIX names must not match on Windows, or a directory called "gpg"
+        // would read as a binary.
+        expect(await findGpgBinary({ env: { PATH: path.dirname(gpg) }, platform: "linux" })).toBeNull();
+    });
+
+    it("reports nothing when the host has no gpg", async () => {
+        expect(await findGpgBinary({ env: { PATH: path.join(root, "empty") }, platform: "linux" })).toBeNull();
+        expect(await findGpgBinary({ env: {}, platform: "linux" })).toBeNull();
+    });
+
+    it("does not mistake a directory for the binary", async () => {
+        const bin = path.join(root, "bin");
+        await fs.mkdir(path.join(bin, "gpg"), { recursive: true });
+        expect(await findGpgBinary({ env: { PATH: bin }, platform: "linux" })).toBeNull();
     });
 });

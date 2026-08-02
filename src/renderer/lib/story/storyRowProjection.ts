@@ -3,6 +3,7 @@ import type {
     StoryActionPayload,
     StoryBlock,
     StoryBlockId,
+    StoryConditionRef,
     StoryDocument,
     StoryExpr,
     StoryScene,
@@ -70,6 +71,13 @@ export type StoryRowLookups = {
      * has always done for the list.
      */
     assetName?: (assetId: string) => string | null;
+    /**
+     * The name of a Story Motion asset, or `null` when it is unknown. Same split as `assetName`: a row
+     * stores only the motion's id and the projection is pure. Omit it and a motion row falls back to
+     * naming its operation — which is what the Dev Mode timeline does, since its bundle carries no
+     * motion index.
+     */
+    motionName?: (animationId: string) => string | null;
     /** The scene the block belongs to — variable, layer and displayable refs resolve against it. */
     scene?: StoryScene;
     /** Every scene in the document: jump targets and cross-scene variable names. */
@@ -184,8 +192,14 @@ export type StoryContainerHeaderInfo = {
     role: StoryContainerRole;
     /** Branch (if / else-if) headers carry an editable condition; else / others do not. */
     hasCondition: boolean;
-    /** Repeat groups expose an inline repeat count. */
+    /** Counted repeat groups expose an inline repeat count. Never set together with {@link repeatUntil}. */
     repeatTimes?: number;
+    /**
+     * Conditional repeat groups (`/repeat until=…`) expose the stop condition instead of a count.
+     * Which of the two is defined IS the form of the loop - there is no third field saying which,
+     * because the payload does not have one either (`until` present selects the conditional form).
+     */
+    repeatUntil?: StoryConditionRef;
 };
 
 /** Header descriptor for a container block - the pill text + which inline editors it exposes. */
@@ -204,10 +218,20 @@ export function getStoryContainerHeaderInfo(block: StoryBlock): StoryContainerHe
             return { pill, role: "branch", hasCondition: payload.branch !== "else" };
         }
         // Not containers, so they have no header at all - they render as ordinary rows.
-        if (payload.control === "label" || payload.control === "goto") {
+        if (payload.control === "label" || payload.control === "goto" || payload.control === "break") {
             return null;
         }
         if (payload.control === "repeat") {
+            // `until` is what selects the conditional form, so it is read first: a group carrying one
+            // is never shown a count, even if a stale `times` survived beside it.
+            if (payload.until !== undefined) {
+                return {
+                    pill: translate("story.containerHeader.repeatUntil"),
+                    role: "group",
+                    hasCondition: false,
+                    repeatUntil: payload.until,
+                };
+            }
             return { pill: translate("story.containerHeader.repeat"), role: "group", hasCondition: false, repeatTimes: payload.times ?? 1 };
         }
         if (payload.control === "parallel") {
@@ -265,7 +289,7 @@ export type StoryBlockBadgeId =
     | "background" | "character" | "audio" | "variable" | "wait" | "image"
     | "transform" | "displayable" | "text" | "layer" | "video" | "vfx" | "nvl"
     | "blueprint" | "camera" | "effect"
-    | "label" | "goto" | "control" | "jump" | "code" | "invalid" | "declaration" | "note";
+    | "label" | "goto" | "break" | "control" | "jump" | "invalid" | "declaration" | "note";
 
 export type StoryBlockBadge = {
     id: StoryBlockBadgeId;
@@ -324,10 +348,12 @@ export function storyBlockBadge(block: StoryBlock): StoryBlockBadge {
         // would otherwise wear the generic "Control" of a container they are not.
         if (block.payload.control === "label") return badge("label", "story.badge.label", "flow");
         if (block.payload.control === "goto") return badge("goto", "story.badge.goto", "flow");
+        // Same reasoning as label/goto: a break is an exit, not a container, and the generic
+        // "Control" badge would file it beside the group it is trying to leave.
+        if (block.payload.control === "break") return badge("break", "story.badge.break", "flow");
         return badge("control", "story.badge.control", "flow");
     }
     if (block.kind === "jump") return badge("jump", "story.badge.jump", "scene");
-    if (block.kind === "code") return badge("code", "story.badge.code", "utils");
     if (block.kind === "invalid") return badge("invalid", "story.badge.invalid", null);
     if (block.kind === "declaration") {
         return badge("declaration", `story.badge.declare.${block.payload.scope}` as TranslationKey, "data");
@@ -397,6 +423,49 @@ function variableRefShortLabel(ref: StoryVariableRef, scene?: StoryScene, scenes
 }
 
 /**
+ * One-line, id-free summary of a condition - what a `/repeat until` header prints.
+ *
+ * Deliberately not shared with the editor's own `conditionSummary`: that one is a React component's
+ * helper and takes a `t` from the hook, while this module is React-free and reads the active locale
+ * through `translate`. The shapes it has to answer for are the same three, and both must stay
+ * id-free - a header saying `var_9f3c > 0` is a header the author has to open the inspector to read.
+ */
+export function storyConditionSummary(
+    condition: StoryConditionRef | undefined,
+    scene?: StoryScene,
+    scenes?: Record<string, StoryScene>,
+): string {
+    if (!condition) {
+        return translate("story.condition.summarySet");
+    }
+    if (condition.kind === "blueprint") {
+        return translate("story.condition.summaryGraph");
+    }
+    if (condition.kind === "expression") {
+        // An empty source is the "not filled in yet" state the inspector creates when the author
+        // switches a loop to its conditional form, so it reads as a prompt rather than as blank.
+        return condition.expression.source.trim() || translate("story.condition.summaryExpression");
+    }
+    const name = variableRefShortLabel(condition.target, scene, scenes);
+    const operator = translate(`story.condition.op${conditionOperatorSuffix(condition.operator)}` as TranslationKey);
+    const suffix = condition.operator === "equals" || condition.operator === "notEquals"
+        ? ` ${String(condition.value ?? "")}`
+        : "";
+    return `${name} ${operator}${suffix}`.trim();
+}
+
+/** `isTrue` → `IsOn`: the catalog spells these in plain language, not in operator names. */
+function conditionOperatorSuffix(operator: Extract<StoryConditionRef, { kind: "variable" }>["operator"]): string {
+    switch (operator) {
+        case "isTrue": return "IsOn";
+        case "isFalse": return "IsOff";
+        case "equals": return "Equals";
+        case "notEquals": return "NotEquals";
+        case "exists": return "Exists";
+    }
+}
+
+/**
  * How an assignment row reads in the list.
  *
  * `gold = 100` for a constant, and the *shorthand* for the shapes that have one — `/inc gold` rather
@@ -448,8 +517,18 @@ const CAMERA_PAN_PLACEMENTS: Record<number, StagePlacement> = (["left", "center"
  * How a camera row reads: the operation plus the one value it carries. The verb is NOT repeated from
  * the badge, but the knob is named ("Zoom ×1.5", not "×1.5"), because five operations share one badge.
  */
-function describeCamera(payload: Extract<StoryActionPayload, { action: "camera" }>): string {
+function describeCamera(
+    payload: Extract<StoryActionPayload, { action: "camera" }>,
+    motionName?: StoryRowLookups["motionName"],
+): string {
     const operation = translate(`story.describe.cameraOp.${payload.operation}` as TranslationKey);
+    if (payload.operation === "motion") {
+        // The bound motion IS the content of this row; several `/camera motion` rows in a scene are
+        // otherwise all just "Motion".
+        const animationId = payload.motion?.animationId;
+        const name = animationId ? motionName?.(animationId) : undefined;
+        return name ? `${operation} ${name}` : operation;
+    }
     if (payload.operation === "zoom") {
         return `${operation} ×${payload.zoom ?? 1}`;
     }
@@ -506,6 +585,23 @@ export function describeStoryBlock(block: StoryBlock, lookups: StoryRowLookups):
             if (payload.operation === "setName") {
                 return `${operation} ${name} → ${payload.displayName || translate("story.describe.unnamed")}`;
             }
+            // A puppet state row's whole content is the name it requests, and the blank case is not a
+            // gap but the meaning: no request, so the model rests.
+            if (payload.operation === "setMotion" || payload.operation === "setSkin" || (payload.operation === "expression" && payload.puppetName !== undefined)) {
+                return `${operation} ${name} → ${payload.puppetName?.trim() || translate("story.describe.puppetNone")}`;
+            }
+            // A parameter row's content is a map. The first entry reads in full and the rest are
+            // counted: a head turn is three parameters, and printing all three would push the
+            // character's own name out of a one-line row.
+            if (payload.operation === "setParams") {
+                const entries = Object.entries(payload.params ?? {});
+                const [first] = entries;
+                if (!first) {
+                    return `${operation} ${name} → ${translate("story.describe.puppetNone")}`;
+                }
+                const more = entries.length > 1 ? ` +${entries.length - 1}` : "";
+                return `${operation} ${name} → ${first[0]} ${first[1]}${more}`;
+            }
             return `${operation} ${name}`;
         }
         if (payload.action === "audio") {
@@ -529,7 +625,7 @@ export function describeStoryBlock(block: StoryBlock, lookups: StoryRowLookups):
         if (payload.action === "vfx") return translate("story.describe.vfx", { operation: payload.operation, name: payload.objectName || translate("story.describe.unnamed") });
         if (payload.action === "nvl") return translate("story.describe.nvl");
         if (payload.action === "blueprint") return translate("story.describe.blueprint");
-        if (payload.action === "camera") return describeCamera(payload);
+        if (payload.action === "camera") return describeCamera(payload, lookups.motionName);
         return translate("story.describe.effect", { effect: payload.effect });
     }
     if (block.kind === "control") {
@@ -539,13 +635,11 @@ export function describeStoryBlock(block: StoryBlock, lookups: StoryRowLookups):
         // to find which one a goto points at.
         if (block.payload.control === "label") return translate("story.describe.label", { name: block.payload.name || translate("story.describe.unnamed") });
         if (block.payload.control === "goto") return translate("story.describe.goto", { name: block.payload.targetLabel || translate("story.describe.unnamed") });
+        if (block.payload.control === "break") return translate("story.describe.break");
         return block.payload.control;
     }
     if (block.kind === "jump") {
         return translate("story.describe.jump", { scene: getStorySceneName(scenes, block.payload.targetSceneId) });
-    }
-    if (block.kind === "code") {
-        return translate("story.describe.code", { language: block.payload.language });
     }
     if (block.kind === "invalid") {
         // The author's own text is the most useful thing to show them - it never parsed, so there is
@@ -630,6 +724,9 @@ export function storyRowFragments(
         fragments.push({ kind: "text", text: container.pill });
         if (container.repeatTimes !== undefined) {
             fragments.push({ kind: "text", text: `${container.repeatTimes} ${translate("story.repeat.times")}` });
+        }
+        if (container.repeatUntil !== undefined) {
+            fragments.push({ kind: "text", text: storyConditionSummary(container.repeatUntil, lookups.scene, lookups.scenes) });
         }
     }
     const segment = getStoryTextSegment(block);

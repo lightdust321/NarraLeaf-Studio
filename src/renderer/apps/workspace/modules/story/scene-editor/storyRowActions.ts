@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { MouseEvent } from "react";
+import type { ClipboardEvent, MouseEvent } from "react";
 import type { StoryBlock, StoryBlockId, StoryRichRun } from "@shared/types/story";
 import type { StoryStagePlacement } from "./storySceneEditorTypes";
 
@@ -32,6 +32,11 @@ export type StoryRowActions = {
     /** Open this row's text for in-place editing (no-op on a row that carries none). */
     startTextEdit: (blockId: StoryBlockId) => void;
     editRichChange: (blockId: StoryBlockId, value: string, runs: StoryRichRun[]) => void;
+    /**
+     * A multi-line paste landed in this row's text field. Returns whether it was taken — a row is one
+     * line, so more than one goes to the paste pipeline, and anything it declines stays the browser's.
+     */
+    pasteIntoRowText: (blockId: StoryBlockId, event: ClipboardEvent<HTMLDivElement>) => boolean;
     commitTextEdit: () => void;
     exitTextEdit: () => void;
     /** Enter while editing: commit and open a continuation row. */
@@ -43,6 +48,11 @@ export type StoryRowActions = {
     redoBeyondRow: () => void;
     /** Activate a non-text row: opens its inspector, or runs its card-less op. */
     openInspector: (blockId: StoryBlockId) => void;
+    /**
+     * Bring the property editor's rail on screen without taking focus. Addresses no row — the rail
+     * already follows the selection — so it takes no id.
+     */
+    revealInspectorPanel: () => void;
     updatePayload: (blockId: StoryBlockId, payload: StoryBlock["payload"]) => void;
     setDialogueCharacter: (blockId: StoryBlockId, characterId: string | undefined) => void;
     /**
@@ -58,7 +68,6 @@ export type StoryRowActions = {
     addInside: (parentId: StoryBlockId) => void;
     addBranch: (conditionId: StoryBlockId, branch: "if" | "elseIf" | "else") => void;
     playFromRow: (blockId: StoryBlockId) => void;
-    toggleLens: (blockId: StoryBlockId) => void;
 };
 
 /**
@@ -73,6 +82,7 @@ const NOOP_ACTIONS: StoryRowActions = {
     toggleCollapsed: () => {},
     startTextEdit: () => {},
     editRichChange: () => {},
+    pasteIntoRowText: () => false,
     commitTextEdit: () => {},
     exitTextEdit: () => {},
     continueRow: () => {},
@@ -82,6 +92,7 @@ const NOOP_ACTIONS: StoryRowActions = {
     undoBeyondRow: () => {},
     redoBeyondRow: () => {},
     openInspector: () => {},
+    revealInspectorPanel: () => {},
     updatePayload: () => {},
     setDialogueCharacter: () => {},
     setPosition: () => {},
@@ -92,7 +103,6 @@ const NOOP_ACTIONS: StoryRowActions = {
     addInside: () => {},
     addBranch: () => {},
     playFromRow: () => {},
-    toggleLens: () => {},
 };
 
 export const StoryRowActionsContext = createContext<StoryRowActions>(NOOP_ACTIONS);

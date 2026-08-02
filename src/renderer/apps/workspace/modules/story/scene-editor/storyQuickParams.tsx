@@ -11,6 +11,7 @@ import {
     type QuickParamValue,
 } from "@/lib/story/storyQuickParamsModel";
 import { characterRowLookup } from "./storySceneBlockUtils";
+import { useStoryMotionNames } from "./useStoryMotionNames";
 import { storyActionRowFragments, type StoryRowFragment } from "@/lib/story/storyRowProjection";
 import type { Character } from "@/lib/workspace/services/character/Character";
 
@@ -50,8 +51,9 @@ export function blockOverview(
     scene: StoryScene | undefined,
     scenes: Record<StorySceneId, StoryScene> | undefined,
     label: (key: "story.quickParam.jumpLabel" | "story.quickParam.waitLabel") => string,
+    motionName?: (animationId: string) => string | null,
 ): OverviewFragment[] {
-    return storyActionRowFragments(block, { character: characterRowLookup(characters), scene, scenes }, label);
+    return storyActionRowFragments(block, { character: characterRowLookup(characters), scene, scenes, motionName }, label);
 }
 
 /**
@@ -68,10 +70,17 @@ export function BlockOverview(props: {
     onUpdatePayload: (payload: StoryBlock["payload"]) => void;
 }) {
     const { t } = useTranslation();
-    const fragments = blockOverview(props.block, props.characters, props.scene, props.scenes, key => t(key));
+    // Resolved here rather than threaded from the rows host: the projection stays pure and the React
+    // layer, which has the service, supplies the lookup (the rule `describeBlockSubject` documents).
+    const motionName = useStoryMotionNames();
+    const fragments = blockOverview(props.block, props.characters, props.scene, props.scenes, key => t(key), motionName);
 
     return (
-        <span className="flex min-w-0 flex-1 items-center gap-1 truncate text-sm text-fg-muted" style={props.textStyle}>
+        // Italic, and no fragment brighter than `fg-muted`: an action row is a stage direction, and it
+        // sits on the same left edge as the prose it directs, so tone is the only thing left to tell
+        // the two apart. Making that tone quiet — rather than a colour that competes with the words —
+        // is what stops a screenful of rows reading as noise.
+        <span className="flex min-h-[var(--nl-story-row-box)] min-w-0 flex-1 items-center gap-1 truncate text-sm italic text-fg-muted" style={props.textStyle}>
             {fragments.map((fragment, index) =>
                 fragment.kind === "text"
                     ? <span key={`t${index}`} className="truncate">{fragment.text}</span>

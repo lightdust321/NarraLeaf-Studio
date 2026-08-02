@@ -9,12 +9,12 @@ export const launcher = {
     },
     projects: {
         title: "项目",
-        newProject: "新建项目",
+        // 是「添加」不是「新建」：这个按钮背后的向导还能解包安装包、从服务器克隆，
+        // 那两条都不创建任何东西。
+        addProject: "添加项目",
         openProject: "打开项目",
-        import: "导入",
         recentTitle: "最近项目",
         openFolder: "打开文件夹",
-        importProject: "导入项目",
         openNamed: "打开 {name}",
         search: {
             placeholder: "搜索项目",
@@ -25,17 +25,16 @@ export const launcher = {
         moreActions: "更多操作",
         moreActionsNamed: "{name} 的更多操作",
         removeNamedFromRecent: "将 {name} 从最近项目中移除",
-        errorCreate: "创建项目失败",
+        errorCreate: "添加项目失败",
         errorOpenFolder: "打开文件夹失败",
-        errorImport: "导入项目失败",
         missing: {
             reasonFolderMissing: "此项目文件夹已被删除或移动",
             reasonNotAProject: "此文件夹已不是 NarraLeaf 项目",
             dialogTitle: "找不到此项目",
-            note: "移除只会更新此列表，不会删除磁盘上的任何文件。",
+            note: "移除只会更新此列表，不会删除磁盘上的任何文件",
             relocate: "重新定位…",
             remove: "从列表移除",
-            errorNotAProject: "所选文件夹不是 NarraLeaf 项目。",
+            errorNotAProject: "所选文件夹不是 NarraLeaf 项目",
         },
     },
     // 中文只有一种复数形式，只需给出 other。
@@ -53,14 +52,14 @@ export const launcher = {
             store: "商店",
         },
         emptyList: "尚未安装插件",
-        emptyFiltered: "没有匹配“{query}”的插件。",
+        emptyFiltered: "没有匹配“{query}”的插件",
         authorize: "授权",
         uninstall: "卸载",
         builtIn: "内置",
         permissions: "权限",
         noPermissions: "无特殊权限",
         updateAvailable: "有可用更新",
-        requiresStudio: "此插件需要 Studio {range}，当前版本为 {version}。",
+        requiresStudio: "此插件需要 Studio {range}，当前版本为 {version}",
         openReleasePage: "查看发行说明",
         homepage: "主页",
         field: {
@@ -82,8 +81,8 @@ export const launcher = {
             installed: "已安装",
             update: "更新",
             needsStudio: "需要 Studio {range}",
-            emptyList: "注册表中暂无可用插件。",
-            offline: "无法连接到插件注册表。",
+            emptyList: "注册表中暂无可用插件",
+            offline: "无法连接到插件注册表",
             retry: "重试",
         },
         task: {
@@ -110,7 +109,7 @@ export const launcher = {
         },
     },
     learning: {
-        hint: "使用 NarraLeaf 创作所需的教程、示例与文档，链接会在浏览器中打开",
+        hint: "教程、示例与文档，链接会在浏览器中打开",
         openInBrowser: "在浏览器中打开 {name}",
         categories: {
             tutorials: "教程",

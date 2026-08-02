@@ -7,7 +7,7 @@ import {
     type ReactNode,
 } from "react";
 import { AnimatePresence, MotionConfig, useReducedMotion } from "motion/react";
-import { type LiveGame, type SavedGame } from "narraleaf-react";
+import { Sound, type LiveGame, type SavedGame } from "narraleaf-react";
 import type { DevModeStartStoryRequest } from "@shared/types/devMode";
 import {
     LOCALE_STORAGE_KEY,
@@ -16,6 +16,12 @@ import {
     resolveLocalizedUnitText,
 } from "@shared/types/localization";
 import { VOICE_LOCALE_STORAGE_KEY } from "@shared/types/voice";
+import {
+    isAutoSaveId,
+    normalizeAutoSaveConfiguration,
+    parseAutoSaveSlotIndex,
+    type AutoSaveEntry,
+} from "@shared/types/saves";
 import {
     GameLocalizationContext,
     type GameLocalizationRuntime,
@@ -27,10 +33,14 @@ import {
     registerCharacterAvatarAssets,
 } from "@/lib/ui-editor/runtime/characterAvatarAssets";
 import {
+    BLUEPRINT_GAME_CHARACTERS_STATE_KEY,
     BLUEPRINT_GAME_NAMETAG_STATE_KEY,
+    BLUEPRINT_GAME_SPEAKER_CHARACTER_ID_STATE_KEY,
+    BLUEPRINT_GAME_SPEAKER_COLOR_STATE_KEY,
     BLUEPRINT_GAME_TEXT_READ_STATE_KEY,
     BLUEPRINT_TEXT_READ_PERSISTENCE_KEY,
 } from "@shared/types/blueprint/hostApi";
+import { toBlueprintCharacterInfo } from "@shared/types/blueprint/characterInfo";
 import type { UIHostAdapter } from "@/lib/ui-editor/runtime/types";
 import type { ElementRendererRegistry } from "@/lib/ui-editor/runtime/ElementRendererRegistry";
 import type {
@@ -67,7 +77,14 @@ import {
     createEmptyCompiledNlrStory,
     type CompiledNlrStory,
 } from "@/lib/ui-editor/runtime/game/storyCompiler";
+import {
+    isStoryVisited,
+    STORY_VISITED_OPTIONS_KEY,
+    STORY_VISITED_SCENES_KEY,
+    type StoryVisitedKey,
+} from "@/lib/ui-editor/runtime/game/storyVisited";
 import { computeStoryStageSnapshot } from "@/lib/ui-editor/runtime/game/storyStageSnapshot";
+import { createPuppetStageHandle, loadPuppetBackends } from "@/lib/ui-editor/runtime/game/puppetBackendHost";
 import { sceneVariableDefs, savedVariableDefs } from "@shared/types/story";
 import { resolveStagePreloadTarget } from "@/lib/ui-editor/runtime/game/resolveDefaultLaunchScene";
 import { NlrStageLayer, type NlrStageSession } from "@/lib/ui-editor/runtime/game/NlrStageLayer";
@@ -91,6 +108,10 @@ import {
     fastForwardToNextChoice,
     restoreLiveGameToHistory,
 } from "./gameUiSlots";
+import { audioClipRegionToSoundConfig } from "@shared/types/audio";
+import type { ProjectAudioTrack } from "@shared/types/audioTrack";
+import { createSoundTransport } from "./soundTransport";
+import { attachAudioBusPersistence, audioTracksToBusDeclarations } from "./audioBusRuntime";
 import { applyWidgetRuntimePatch } from "./widgetRuntimePatches";
 import { clonePageProps } from "./pageProps";
 import { keyboardBlueprintPayload } from "./keyboardBlueprintPayload";
@@ -106,7 +127,14 @@ import { withDeadline } from "./frameTiming";
 import { NavigationController } from "./navigation/NavigationController";
 import { useSurfaceNavigation } from "./navigation/useSurfaceNavigation";
 import type { AppNavEntry, HostAdapterBundle, OpenSurfaceOptions, PageProps, SurfaceStateAccessors } from "./types";
-import type { GameAppFrameContext, GameAppHost, GameAppOverlayContext, GameAppStoryRuntimeBridge } from "./GameAppHost";
+import type {
+    GameAppFrameContext,
+    GameAppHost,
+    GameAppOverlayContext,
+    GameAppSaveRecord,
+    GameAppStoryRuntimeBridge,
+} from "./GameAppHost";
+import { useAutoSave } from "./useAutoSave";
 
 // Outer safety net: if the environment never comes up at all, start the surface system anyway
 // rather than sit on the loading step forever. Generous on purpose — it has to sit *outside*
@@ -263,6 +291,45 @@ export function GameApp(props: GameAppProps): ReactNode {
         const locale = typeof stored === "string" && stored ? stored : localization.sourceLocale;
         return resolveLocalizedUnitText(localization, locale, characterTranslationUnitId(character.id)) ?? name;
     }, [bundle.localization, bundle.storyLibrary, core]);
+    /**
+     * The speaking character's *id*, from the authored name NLR reports.
+     *
+     * Same match `translateCharacterName` makes, and for the same reason it is done on the source
+     * name: that is the only name the engine ever hands back. A `/temp` speaker is in no table and
+     * resolves to null.
+     */
+    const resolveSpeakerCharacterId = useCallback((sourceName: string | null): string | null => {
+        if (!sourceName) {
+            return null;
+        }
+        return bundle.storyLibrary?.characters.find(entry => entry.name === sourceName)?.id ?? null;
+    }, [bundle.storyLibrary]);
+    /**
+     * Mirror the project's character table into blueprint global state, so `Get Character` can
+     * answer without the graph reaching into the bundle.
+     *
+     * Once per bundle: the table is authoring data baked into the build, and nothing in a running
+     * game edits it. Every host that shares this scope bridge - the app surfaces and each Game UI
+     * slot surface - reads the same mirror, which is why no slot has to wire a callback of its own.
+     *
+     * `color` is additive on the summary, so a bundle built before it existed simply mirrors with no
+     * colour - `toBlueprintCharacterInfo` treats absent and empty alike.
+     */
+    useEffect(() => {
+        if (!core) {
+            return;
+        }
+        const table = (bundle.storyLibrary?.characters ?? []).flatMap(entry => {
+            const info = toBlueprintCharacterInfo({
+                id: entry.id,
+                name: entry.name,
+                color: entry.color,
+                avatarAssetId: entry.defaultAvatarAssetId,
+            });
+            return info ? [info] : [];
+        });
+        core.scopeBridge.globalSet(BLUEPRINT_GAME_CHARACTERS_STATE_KEY, table);
+    }, [bundle.storyLibrary, core]);
     const [widgetPatchesByScope, setWidgetPatchesByScope] = useState<Record<string, Record<string, DevModeWidgetRuntimePatch>>>({});
     const widgetPatchesByScopeRef = useRef(widgetPatchesByScope);
     const navigation = useMemo(() => new NavigationController(), []);
@@ -299,6 +366,10 @@ export function GameApp(props: GameAppProps): ReactNode {
     // waits on it too, for the paths that enter without going through boot.
     const pendingAssetsReadyRef = useRef(new Map<string, { resolve: () => void }>());
     const stageWarmupRef = useRef<{ sessionId: string; promise: Promise<void> } | null>(null);
+    // Disposes the previous session's bus-volume subscription. One per mounted `Game`: a relaunch
+    // builds a new mixer, and a listener left on the old one would keep writing a dead game's
+    // volumes over the live one's.
+    const audioBusPersistenceRef = useRef<(() => void) | null>(null);
     const startStoryInGameRef = useRef<
         ((request: DevModeStartStoryRequest, options?: { forceReinit?: boolean }) => Promise<void>) | null
     >(null);
@@ -324,6 +395,19 @@ export function GameApp(props: GameAppProps): ReactNode {
     const dispatchPreferenceChangeRef = useRef<
         ((key: string, value: unknown, previousValue: unknown) => void) | null
     >(null);
+    /**
+     * Host-side listeners on the preference stream, kept beside the blueprint `gamePreferenceChanged`
+     * dispatch rather than folded into it: a widget that has to re-read a volume is not an authored
+     * event and must not show up in the blueprint debug stream. Backs
+     * `hostApi.sound.subscribeMixerChanges`, which is how the video widget follows a slider drag.
+     */
+    const preferenceListenersRef = useRef<Set<() => void>>(new Set());
+    const subscribeGamePreferences = useCallback((listener: () => void) => {
+        preferenceListenersRef.current.add(listener);
+        return () => {
+            preferenceListenersRef.current.delete(listener);
+        };
+    }, []);
     const currentDialogNametagRef = useRef<string | null>(null);
     const choiceRuntimeRef = useRef<ChoiceSlotRuntime | null>(null);
     const prefersReducedMotion = useReducedMotion();
@@ -556,6 +640,10 @@ export function GameApp(props: GameAppProps): ReactNode {
     const clearCurrentDialogNametag = useCallback(() => {
         currentDialogNametagRef.current = null;
         core?.scopeBridge.globalSet(BLUEPRINT_GAME_NAMETAG_STATE_KEY, null);
+        // Who was speaking and what colour that made the nametag are part of the same fact; leaving
+        // either behind would tint a screen after the game they belonged to is gone.
+        core?.scopeBridge.globalSet(BLUEPRINT_GAME_SPEAKER_CHARACTER_ID_STATE_KEY, null);
+        core?.scopeBridge.globalSet(BLUEPRINT_GAME_SPEAKER_COLOR_STATE_KEY, null);
     }, [core]);
 
     const setChoiceRuntime = useCallback((runtime: ChoiceSlotRuntime | null): void => {
@@ -575,6 +663,16 @@ export function GameApp(props: GameAppProps): ReactNode {
         return textReadTrackerRef.current?.isCurrentTextRead() === true;
     }, []);
 
+    /**
+     * Has this specific line ever been read. Backs the voice EXTRA lock, since
+     * the read set and the voice table share one key space (the line's textId).
+     * No tracker means no game yet, which reads as "not read" rather than
+     * throwing - an EXTRA screen opened from the title menu still lays out.
+     */
+    const hasReadTextInGame = useCallback((textId: string): boolean => {
+        return textReadTrackerRef.current?.hasRead(textId) === true;
+    }, []);
+
     const clearTextReadInGame = useCallback(async (): Promise<void> => {
         const tracker = textReadTrackerRef.current;
         if (tracker) {
@@ -589,6 +687,60 @@ export function GameApp(props: GameAppProps): ReactNode {
         await core.scopeBridge.persistenceSetAsync(BLUEPRINT_TEXT_READ_PERSISTENCE_KEY, []);
         core.scopeBridge.globalSet(BLUEPRINT_GAME_TEXT_READ_STATE_KEY, false);
     }, [core]);
+
+    /**
+     * The visited record, read straight off the live `Storable` (see `runtime/game/storyVisited`).
+     *
+     * Read rather than mirrored into global state, unlike the text-read flag next door: the record
+     * only ever changes while the story runs, and a mirror would need a write beat on every scene
+     * entry and every pick just to stay honest. Both callbacks resolve the namespace through the
+     * CURRENT compile (`nlrCompiledRef`), because a recompile mints a new namespace name.
+     *
+     * No live game means no record, which reads as "not visited" rather than throwing - a title
+     * screen asking whether a route is unlocked has to render before any game exists.
+     */
+    const readVisited = useCallback((key: StoryVisitedKey, id: string): boolean => {
+        const liveGame = nlrLiveGameRef.current;
+        const namespaceName = nlrCompiledRef.current?.visitedNamespaceName;
+        if (!liveGame || !namespaceName || !id) {
+            return false;
+        }
+        try {
+            return isStoryVisited(liveGame.getStorable(), namespaceName, key, id);
+        } catch {
+            return false;
+        }
+    }, []);
+
+    const isSceneVisitedInGame = useCallback((sceneId: string): boolean => {
+        return readVisited(STORY_VISITED_SCENES_KEY, sceneId);
+    }, [readVisited]);
+
+    const isOptionPickedInGame = useCallback((optionId: string): boolean => {
+        return readVisited(STORY_VISITED_OPTIONS_KEY, optionId);
+    }, [readVisited]);
+
+    const clearVisitedInGame = useCallback((): void => {
+        const liveGame = nlrLiveGameRef.current;
+        const namespaceName = nlrCompiledRef.current?.visitedNamespaceName;
+        if (!liveGame || !namespaceName) {
+            return;
+        }
+        try {
+            const storable = liveGame.getStorable();
+            if (!storable.hasNamespace(namespaceName)) {
+                return;
+            }
+            // Emptied rather than `reset()`: reset restores the namespace's construction defaults,
+            // which happen to be the same two empty arrays today, but tying "wipe" to "whatever the
+            // defaults are" would quietly change meaning if a default were ever seeded.
+            const namespace = storable.getNamespace(namespaceName);
+            namespace.set(STORY_VISITED_SCENES_KEY, []);
+            namespace.set(STORY_VISITED_OPTIONS_KEY, []);
+        } catch {
+            // A storable that refuses the write is not worth crashing a settings page over.
+        }
+    }, []);
 
     /**
      * Surface a failed save screenshot to the Blueprint console. Capture is best-effort — the save
@@ -642,6 +794,46 @@ export function GameApp(props: GameAppProps): ReactNode {
         currentDialogNametagRef,
         dialogVirtualClickTargetRef: nlrDialogVirtualClickTargetRef,
     }), [requireActiveLiveGame]);
+
+    /**
+     * Backs the blueprint `sound` family. Built once per host and ref-backed, so
+     * its identity is stable across relaunches; it reads the live game through
+     * the ref and degrades to a warned no-op when there is none.
+     *
+     * `Sound.sound` vs the per-bus constructors: the resolved bus id is passed as
+     * `type` so the engine routes it into that bus's gain node, which is what
+     * makes the player's mixer apply. `Sound.bgm()` is deliberately not used -
+     * the engine blocks `play()` on a bgm-typed element, and the token path here
+     * is the other one.
+     */
+    const soundTransport = useMemo(() => createSoundTransport({
+        getLiveGame: () => nlrLiveGameRef.current,
+        resolveAssetUrl: (assetId, assetType) => host.resolveStoryAssetUrl(assetId, assetType),
+        // The bus and the loop default a play inherits. Absent on a bundle that predates tracks,
+        // which the transport reads as the built-ins.
+        getAudioTracks: () => bundle.audio?.tracks,
+        // The in/out points the author marked on the asset apply here exactly as they do in a story
+        // row, so a music page loops a track's body rather than the whole file.
+        createSound: ({ src, busId, loop, volume, assetId }) => new Sound({
+            src,
+            // An arbitrary bus id, not one of three enum members: the tracks declared at boot are
+            // the buses, so `voice/alice` routes here with nothing to map it through.
+            type: busId,
+            loop,
+            volume,
+            ...audioClipRegionToSoundConfig(bundle.audio?.clips?.[assetId]),
+        }),
+        log: (level, message) => host.log(level, message),
+    }), [bundle, host]);
+
+    useEffect(() => () => soundTransport.dispose(), [soundTransport]);
+
+    // Mount-scoped, not session-scoped: each mount replaces the previous subscription itself, and
+    // this is only the last one, on the way out.
+    useEffect(() => () => {
+        audioBusPersistenceRef.current?.();
+        audioBusPersistenceRef.current = null;
+    }, []);
 
     const fastForwardToNextChoiceInGame = useCallback(async (): Promise<void> => {
         const liveGame = requireActiveLiveGame("Skip To Next Choice");
@@ -865,9 +1057,67 @@ export function GameApp(props: GameAppProps): ReactNode {
         });
     }, [loadSave, pluginHost, writeSave]);
 
+    // Player slots only. Autosaves live in the same store under reserved ids and
+    // are listed by List Auto Saves instead, so an authored Save/Load screen
+    // built on this never has to filter Studio's bookkeeping out of its grid.
+    // (The plugin `saves.listIds` surface is deliberately left raw - it is
+    // documented as direct store access, not the authoring view.)
     const listSaveIds = useCallback(async (): Promise<string[]> => {
-        return host.saveStore.listIds();
+        const ids = await host.saveStore.listIds();
+        return ids.filter(id => !isAutoSaveId(id));
     }, [host.saveStore]);
+
+    const autoSaveConfig = useMemo(
+        () => normalizeAutoSaveConfiguration(bundle.autoSave),
+        [bundle.autoSave],
+    );
+
+    /** Every reserved autosave currently on disk, with its timestamps. */
+    const listAutoSaves = useCallback(async (): Promise<AutoSaveEntry[]> => {
+        const ids = (await host.saveStore.listIds()).filter(isAutoSaveId);
+        const entries = await Promise.all(ids.map(async (id): Promise<AutoSaveEntry | null> => {
+            let record: GameAppSaveRecord | null;
+            try {
+                record = await host.saveStore.read(id);
+            } catch {
+                return null; // a corrupt slot must not take the whole list down
+            }
+            if (!record) {
+                return null;
+            }
+            const updatedAt = Date.parse(record.metadata.updatedAt ?? "");
+            const createdAt = Date.parse(record.metadata.createdAt ?? "");
+            return {
+                id,
+                slot: parseAutoSaveSlotIndex(id) ?? 0,
+                timestamp: Number.isFinite(updatedAt) ? updatedAt : 0,
+                createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+                metadata: record.metadata.user ?? null,
+            };
+        }));
+        return entries.filter((entry): entry is AutoSaveEntry => entry !== null)
+            .sort((a, b) => b.timestamp - a.timestamp);
+    }, [host.saveStore]);
+
+    const autoSave = useAutoSave({
+        config: autoSaveConfig,
+        // The same gate `writeSave` itself enforces, so a true here always means
+        // the write can actually serialize something.
+        isPlaying: () => Boolean(
+            gameEnteredRef.current
+            && nlrSession?.id
+            && nlrLiveGameSessionIdRef.current === nlrSession.id
+            && nlrLiveGameRef.current,
+        ),
+        // Screenshots on: the point of an autosave ring is a screen that lists
+        // it, and a list of thumbnail-less rows is a worse feature. The cost is
+        // bounded by the scheduler's play-head gate - an idle game captures
+        // nothing.
+        write: id => writeSave(id, null, true),
+        listStored: listAutoSaves,
+        subscribeStoryAdvanced: storyRuntime.subscribeCurrentAction,
+        log: host.log,
+    });
 
     const getSaveMetadata = useCallback(async (id: string): Promise<unknown> => {
         const record = await host.saveStore.read(id);
@@ -952,7 +1202,12 @@ export function GameApp(props: GameAppProps): ReactNode {
                 }
             }
         }
-        const compiled = await compileStudioStoryToNlr({
+        // Built as a typed local rather than inline so the two audio fields travel as ordinary
+        // properties, not as excess ones on a fresh object literal: `audioTracks` is added to
+        // `CompileInput` by the story milestone, and this half has to compile before and after that
+        // lands. Once it has, the intersection below is a no-op.
+        const compileInput: Parameters<typeof compileStudioStoryToNlr>[0]
+            & { audioTracks?: readonly ProjectAudioTrack[] } = {
             document: storyDocument,
             sceneId,
             launch,
@@ -991,7 +1246,14 @@ export function GameApp(props: GameAppProps): ReactNode {
                       },
                   }
                 : undefined,
-        });
+            // The in/out/loop points the author marked and the project's audio tracks. Only the
+            // in-editor scene preview used to pass these, so every marked loop point and every
+            // track was silently dropped in Dev Mode *and* in the packaged build - the two places
+            // the feature actually has to work. Both runtimes reach the compiler through this call.
+            audioClips: bundle.audio?.clips,
+            audioTracks: bundle.audio?.tracks,
+        };
+        const compiled = await compileStudioStoryToNlr(compileInput);
         if (compiled.diagnostics.length > 0) {
             for (const diagnostic of compiled.diagnostics) {
                 host.log(diagnostic.level === "error" ? "error" : "warning", diagnostic.message);
@@ -1040,6 +1302,8 @@ export function GameApp(props: GameAppProps): ReactNode {
             listSaveIds,
             getSaveMetadata,
             getSavePreview,
+            writeAutoSaveInGame: autoSave.writeNow,
+            listAutoSaves,
             getHistoryInGame,
             restoreHistoryInGame,
             getCurrentNametag,
@@ -1060,6 +1324,12 @@ export function GameApp(props: GameAppProps): ReactNode {
             setSentenceSpeedInGame,
             getGamePreferenceInGame,
             setGamePreferenceInGame,
+            // The sound family. A slot surface builds its own host API, and it used to build one
+            // with none of these - so a button-click sound inside a dialogue box, a choice or an NVL
+            // surface did nothing at all, with no diagnostic anywhere.
+            soundTransport,
+            audioTracks: bundle.audio?.tracks,
+            subscribeGamePreferences,
             setWidgetPatchesByScope,
             widgetPatchesByScopeRef,
             widgetRuntimeStore,
@@ -1081,7 +1351,38 @@ export function GameApp(props: GameAppProps): ReactNode {
             // and offset the stage instead of letterboxing down (same override as the story
             // preview, which embeds into arbitrarily small panes).
             minStageSize: { width: 1, height: 1 },
+            // The project's mixer, declared at boot. This is the *only* moment the shape of the
+            // tree can be set: the engine realizes it into gain nodes when audio starts and never
+            // re-shapes it. A bundle with no track table declares nothing and gets the engine's
+            // three seeded buses, which is exactly the pre-bus behaviour.
+            audioBuses: audioTracksToBusDeclarations(bundle.audio?.tracks),
         });
+        // The player's own volumes, restored on top of the author's declaration and written back on
+        // every change. Deliberately here rather than after the Player mounts: setting a volume for
+        // a bus whose channel does not exist yet is normal and is applied when it is realized, so
+        // doing it now closes the window where the first clip plays at the wrong level.
+        audioBusPersistenceRef.current?.();
+        audioBusPersistenceRef.current = await attachAudioBusPersistence({
+            mixer: (game as { audioBuses?: Parameters<typeof attachAudioBusPersistence>[0]["mixer"] }).audioBuses,
+            read: key => core.scopeBridge.persistenceGetAsync(key),
+            write: (key, value) => core.scopeBridge.persistenceSetAsync(key, value),
+            onVolumeChange: () => preferenceListenersRef.current.forEach(listener => listener()),
+            log: (level, message) => host.log(level, message),
+        });
+        // Before the Player mounts, not after: a puppet looks its backend up once, when its
+        // component mounts, so anything registered later is simply not there for it. Failures are
+        // already reported by the loader and never rejected — a broken author-supplied runtime
+        // costs the stage nothing but the characters it would have drawn.
+        if (host.listPuppetBackendModules) {
+            try {
+                const sources = await host.listPuppetBackendModules();
+                if (sources.length > 0) {
+                    await loadPuppetBackends(game, sources, { log: host.log });
+                }
+            } catch (error) {
+                host.log("warning", `Puppet backends could not be discovered: ${normalizeError(error)}`);
+            }
+        }
         const environmentReady = new Promise<void>((resolve, reject) => {
             pendingEnvReadyRef.current.set(sessionId, { resolve, reject });
         });
@@ -1142,8 +1443,12 @@ export function GameApp(props: GameAppProps): ReactNode {
         getNotificationsInGame,
         getSaveMetadata,
         getSavePreview,
+        autoSave.writeNow,
+        listAutoSaves,
         hideDialogInGame,
         host.id,
+        host.log,
+        host.listPuppetBackendModules,
         host.quitApplication,
         host.getFullscreen,
         host.setFullscreen,
@@ -1275,6 +1580,8 @@ export function GameApp(props: GameAppProps): ReactNode {
             onListSaveIds: listSaveIds,
             onGetSaveMetadata: getSaveMetadata,
             onGetSavePreview: getSavePreview,
+            onWriteAutoSave: autoSave.writeNow,
+            onListAutoSaves: listAutoSaves,
             onGetHistory: getHistoryInGame,
             onRestoreHistory: restoreHistoryInGame,
             onGetNametag: getCurrentNametag,
@@ -1282,7 +1589,11 @@ export function GameApp(props: GameAppProps): ReactNode {
             onGetChoiceCount: getChoiceCountInGame,
             onIsNvlMode: isNvlModeInGame,
             onIsCurrentTextRead: isCurrentTextReadInGame,
+            onIsTextRead: hasReadTextInGame,
             onClearTextRead: clearTextReadInGame,
+            onIsSceneVisited: isSceneVisitedInGame,
+            onIsOptionPicked: isOptionPickedInGame,
+            onClearVisited: clearVisitedInGame,
             onSelectChoice: selectChoiceInGame,
             onNext: nextInGame,
             onSkip: skipInGame,
@@ -1292,6 +1603,17 @@ export function GameApp(props: GameAppProps): ReactNode {
             onSetSentenceSpeed: setSentenceSpeedInGame,
             onGetGamePreference: getGamePreferenceInGame,
             onSetGamePreference: setGamePreferenceInGame,
+            onPlaySound: soundTransport.play,
+            onStopSound: soundTransport.stop,
+            onPauseSound: soundTransport.pause,
+            onResumeSound: soundTransport.resume,
+            onSetSoundVolume: soundTransport.setVolume,
+            onSeekSound: soundTransport.seek,
+            onIsSoundPlaying: soundTransport.isPlaying,
+            onGetTrackVolume: soundTransport.getTrackVolume,
+            onSetTrackVolume: soundTransport.setTrackVolume,
+            audioTracks: bundle.audio?.tracks,
+            onSubscribeGamePreferences: subscribeGamePreferences,
             onWidgetPatch: (elementId, patch) => {
                 applyWidgetRuntimePatch({
                     setWidgetPatchesByScope,
@@ -1348,6 +1670,8 @@ export function GameApp(props: GameAppProps): ReactNode {
         getNotificationsInGame,
         getSaveMetadata,
         getSavePreview,
+        autoSave.writeNow,
+        listAutoSaves,
         hideDialogInGame,
         host.quitApplication,
         host.getFullscreen,
@@ -1512,6 +1836,8 @@ export function GameApp(props: GameAppProps): ReactNode {
                     onListSaveIds: listSaveIds,
                     onGetSaveMetadata: getSaveMetadata,
                     onGetSavePreview: getSavePreview,
+                    onWriteAutoSave: autoSave.writeNow,
+                    onListAutoSaves: listAutoSaves,
                     onGetHistory: getHistoryInGame,
                     onRestoreHistory: restoreHistoryInGame,
                     onGetNametag: getCurrentNametag,
@@ -1519,7 +1845,11 @@ export function GameApp(props: GameAppProps): ReactNode {
                     onGetChoiceCount: getChoiceCountInGame,
                     onIsNvlMode: isNvlModeInGame,
                     onIsCurrentTextRead: isCurrentTextReadInGame,
+                    onIsTextRead: hasReadTextInGame,
                     onClearTextRead: clearTextReadInGame,
+                    onIsSceneVisited: isSceneVisitedInGame,
+                    onIsOptionPicked: isOptionPickedInGame,
+                    onClearVisited: clearVisitedInGame,
                     onSelectChoice: selectChoiceInGame,
                     onNext: nextInGame,
                     onSkip: skipInGame,
@@ -1529,6 +1859,17 @@ export function GameApp(props: GameAppProps): ReactNode {
                     onSetSentenceSpeed: setSentenceSpeedInGame,
                     onGetGamePreference: getGamePreferenceInGame,
                     onSetGamePreference: setGamePreferenceInGame,
+                    onPlaySound: soundTransport.play,
+                    onStopSound: soundTransport.stop,
+                    onPauseSound: soundTransport.pause,
+                    onResumeSound: soundTransport.resume,
+                    onSetSoundVolume: soundTransport.setVolume,
+                    onSeekSound: soundTransport.seek,
+                    onIsSoundPlaying: soundTransport.isPlaying,
+                    onGetTrackVolume: soundTransport.getTrackVolume,
+                    onSetTrackVolume: soundTransport.setTrackVolume,
+                    audioTracks: bundle.audio?.tracks,
+                    onSubscribeGamePreferences: subscribeGamePreferences,
                     onWidgetPatch: (elementId, patch) => {
                         applyWidgetRuntimePatch({
                             setWidgetPatchesByScope,
@@ -1616,6 +1957,8 @@ export function GameApp(props: GameAppProps): ReactNode {
         getNotificationsInGame,
         getSaveMetadata,
         getSavePreview,
+        autoSave.writeNow,
+        listAutoSaves,
         hideDialogInGame,
         host.quitApplication,
         host.getFullscreen,
@@ -2023,15 +2366,26 @@ export function GameApp(props: GameAppProps): ReactNode {
                 }
                 nlrCharacterPromptTokenRef.current?.cancel();
                 nlrCharacterPromptTokenRef.current = liveGame.onCharacterPrompt(({ character }) => {
-                    const nametag = translateCharacterName(readNlrCharacterName(character));
+                    const sourceName = readNlrCharacterName(character);
+                    const nametag = translateCharacterName(sourceName);
                     currentDialogNametagRef.current = nametag;
                     core.scopeBridge.globalSet(BLUEPRINT_GAME_NAMETAG_STATE_KEY, nametag);
+                    // Staged, not consumed here: `DialogStateBridge` joins this against the mirrored
+                    // character table on the dialog beat. Publishing the id rather than the derived
+                    // colour is what survives a narrator line in between.
+                    core.scopeBridge.globalSet(
+                        BLUEPRINT_GAME_SPEAKER_CHARACTER_ID_STATE_KEY,
+                        resolveSpeakerCharacterId(sourceName),
+                    );
                 });
                 nlrPreferenceTokenRef.current?.cancel();
                 nlrPreferenceTokenRef.current = subscribeGamePreferenceChanges(
                     liveGame,
                     preferenceSnapshotRef,
-                    (key, value, previousValue) => dispatchPreferenceChangeRef.current?.(key, value, previousValue),
+                    (key, value, previousValue) => {
+                        dispatchPreferenceChangeRef.current?.(key, value, previousValue);
+                        preferenceListenersRef.current.forEach(listener => listener());
+                    },
                 );
                 detachTextReadTracker();
                 const dialogGameState = liveGame.getGameState();
@@ -2046,6 +2400,18 @@ export function GameApp(props: GameAppProps): ReactNode {
                 }
                 nlrLiveGameRef.current = liveGame;
                 nlrLiveGameSessionIdRef.current = sessionId;
+                // Puppets have no authoring surface yet, so the only way to put one on a stage is
+                // from a console. Published on the window rather than a panel because the audience
+                // is whoever is bringing a backend up, and what they need is to poke at a live one.
+                // Remove when a character's appearance can declare a puppet and the story compiler
+                // emits it; nothing in Studio reads this.
+                if (nlrSession?.game.listPuppetBackends().length) {
+                    const gameState = liveGame.getGameState();
+                    if (gameState) {
+                        (window as typeof window & { __NLS_PUPPETS__?: unknown }).__NLS_PUPPETS__ =
+                            createPuppetStageHandle(nlrSession.game, gameState);
+                    }
+                }
                 // Hand the new environment to the runtime plugin host. Called
                 // per session, so a relaunch or hot reload re-binds the engine
                 // events under the plugins' existing listeners.

@@ -7,16 +7,22 @@ import { SearchBox } from "../assets/components/SearchBox";
 import { FilterSystem, FilterConfig, ActiveFilter } from "../assets/components/FilterSystem";
 import { PanelComponentProps } from "../types";
 import { useWorkspace } from "../../context";
+import { freezeContextMenuRows, useFreezeGuard } from "../../components/ui/freezeGuard";
 import { Character } from "@/lib/workspace/services/character/Character";
 import { CharacterAppearanceKind, CharacterGroup } from "@/lib/workspace/services/character/types";
-import { CharacterService } from "@/lib/workspace/services/core/CharacterService";
+import { listKnownPuppetRuntimes } from "@shared/utils/puppetRuntimes";
+import { CharacterService } from "@/lib/workspace/services/core/CharacterService";
 import { useCharacterAvatarBake } from "./useCharacterAvatarBake";
 import { ServiceAssetsService } from "@/lib/workspace/services/core/ServiceAssetsService";
 import { UIService } from "@/lib/workspace/services/core/UIService";
 import { PanelStateService } from "@/lib/workspace/services/core/PanelStateService";
 import { Services } from "@/lib/workspace/services/services";
 import { FolderPlus, MoreVertical, RefreshCw, Tag, User, UserPlus, Users } from "lucide-react";
-import { useCharacterFocus } from "./state/useCharacterFocus";
+import { isReadableAccentColor } from "../story/scene-editor/storySceneBlockUtils";
+import { syncCharacterEditorTabTitle, useCharacterFocus } from "./state/useCharacterFocus";
+
+/** The one character-panel menu row that only reads: re-reading the character list off disk. */
+const FREEZE_READ_ONLY_CHARACTER_MENU_IDS: ReadonlySet<string> = new Set(["panel-refresh"]);
 
 type MenuTarget =
     | { type: "panel" }
@@ -32,6 +38,12 @@ type CharacterItem = {
     thumbnailId: string | null;
     nicknames: string[];
     tags: string[];
+    /**
+     * The editor accent, already through the readability guard — `undefined` when there is none or
+     * when the one set would vanish into one of the two themes' surfaces. Resolved here rather than
+     * at the row so the row cannot forget the guard.
+     */
+    color?: string;
     source: Character;
 };
 
@@ -41,6 +53,7 @@ interface CharacterPanelState {
 
 export function CharacterPanel({ panelId }: PanelComponentProps) {
     const { t } = useTranslation();
+    const freeze = useFreezeGuard();
     const { context, isInitialized } = useWorkspace();
     const { focusedCharacterId, handleCharacterClick, setFocusToPanel } = useCharacterFocus({ context, panelId });
 
@@ -104,6 +117,7 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
                 thumbnailId: profile.thumbnail,
                 nicknames: profile.nicknames,
                 tags: profile.tags,
+                color: profile.color && isReadableAccentColor(profile.color) ? profile.color : undefined,
                 source: character,
             };
         });
@@ -321,13 +335,16 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
     }, [characterService, inputDialog, loadCharacters, closeMenu, t]);
 
     const handleRenameCharacter = useCallback(async (item: CharacterItem) => {
-        if (!characterService || !inputDialog) return;
+        if (!characterService || !inputDialog || !context) return;
         const nextName = await inputDialog.showRenameDialog(item.name, "character");
         if (!nextName) return;
         characterService.renameCharacter(item.id, nextName);
+        // The tab's title was a snapshot taken at open time, so a rename left it on the old name
+        // until the tab was closed and reopened.
+        syncCharacterEditorTabTitle(context.services.get<UIService>(Services.UI), item.id, nextName);
         loadCharacters();
         closeMenu();
-    }, [characterService, inputDialog, loadCharacters, closeMenu]);
+    }, [characterService, context, inputDialog, loadCharacters, closeMenu]);
 
     const handleDeleteCharacter = useCallback(async (item: CharacterItem) => {
         if (!characterService || !context) return;
@@ -397,8 +414,15 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
         closeMenu();
     }, [characterService, context, loadCharacters, closeMenu, t]);
 
-    // The appearance kind is fixed when the character is created and the two kinds share no data,
-    // so it has to be asked before the name rather than switched afterwards.
+    // The appearance kind is fixed when the character is created and the kinds share no data, so it
+    // has to be asked before the name rather than switched afterwards.
+    //
+    // The runtimes Studio knows are named here rather than hidden behind one "external runtime" row.
+    // That row was the whole problem: an author looking for Live2D had no way to tell that this was
+    // where it lived, and picking it left them with an empty free-text field naming a folder they
+    // were expected to have created already. Naming the products costs nothing and ships none of
+    // their code — the row still only creates a character; installing a runtime is a separate,
+    // guided act (see PuppetRuntimeInstaller).
     const kindItems = useCallback((groupId?: string): ContextMenuItemDef[] => ([
         {
             id: "new-character-preset",
@@ -409,6 +433,17 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
             id: "new-character-layered",
             label: t("characters.editor.kind.layered"),
             onClick: () => handleCreateCharacter("layered", groupId),
+        },
+        ...listKnownPuppetRuntimes().map(runtime => ({
+            id: `new-character-${runtime.id}`,
+            label: runtime.productName,
+            onClick: () => handleCreateCharacter(runtime.id, groupId),
+        })),
+        {
+            // Last, and worded as the escape hatch it is: a runtime the author wrote themselves.
+            id: "new-character-puppet",
+            label: t("characters.editor.kind.puppet"),
+            onClick: () => handleCreateCharacter("puppet", groupId),
         },
     ]), [handleCreateCharacter, t]);
 
@@ -500,9 +535,12 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
         event.stopPropagation();
         const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
         const items = buildContextMenu(target);
-        setMenuItems(items);
+        // Every row here creates, renames, moves or deletes a character or a group - all writes - except
+        // the one that re-reads the list. Menus still open and still list what exists, so a frozen
+        // project can be browsed; the rows are simply inert.
+        setMenuItems(freezeContextMenuRows(items, freeze.frozen, FREEZE_READ_ONLY_CHARACTER_MENU_IDS, freeze.reason));
         setMenuState({ visible: true, position: { x: rect.right, y: rect.bottom } });
-    }, [buildContextMenu]);
+    }, [buildContextMenu, freeze]);
 
     const renderCharacterRow = useCallback((item: CharacterItem) => {
         const thumbnailUrl = thumbnails[item.id];
@@ -524,7 +562,11 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
                     )}
                 </div>
                 <div className="min-w-0 flex-1">
-                    <div className="text-sm text-fg truncate">{item.name}</div>
+                    {/* The accent is a real field the story editor already renders on nametags; the
+                        list was the one place a character's colour could be set and never seen. */}
+                    <div className="text-sm text-fg truncate" style={item.color ? { color: item.color } : undefined}>
+                        {item.name}
+                    </div>
                     {item.nicknames.length > 0 && (
                         <div className="text-xs text-fg-subtle truncate">{item.nicknames.join(", ")}</div>
                     )}
@@ -554,15 +596,16 @@ export function CharacterPanel({ panelId }: PanelComponentProps) {
                 <div className="flex items-center gap-2">
                     <button
                         onClick={(event) => { event.stopPropagation(); handleMenuOpen(event, { type: "new-character" }); }}
-                        className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-md border border-primary/30 bg-primary/5 text-primary hover:bg-primary/15 hover:border-primary/50 transition-colors"
+                        className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-md border border-primary/30 bg-primary/5 text-primary hover:bg-primary/15 hover:border-primary/50 transition-colors disabled:cursor-not-allowed disabled:opacity-40"
                         aria-label={t("characters.panel.addCharacter")}
+                        {...freeze.writes(false, t("characters.panel.addCharacter"))}
                     >
                         <UserPlus className="w-4 h-4" />
                     </button>
                     <button
                         onClick={(event) => { event.stopPropagation(); handleCreateGroup(); }}
-                        className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-md border border-edge-strong bg-fill-subtle text-fg hover:bg-fill transition-colors"
-                        title={t("characters.panel.addGroup")}
+                        className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-md border border-edge-strong bg-fill-subtle text-fg hover:bg-fill transition-colors disabled:cursor-not-allowed disabled:opacity-40"
+                        {...freeze.writes(false, t("characters.panel.addGroup"))}
                     >
                         <FolderPlus className="w-4 h-4" />
                     </button>

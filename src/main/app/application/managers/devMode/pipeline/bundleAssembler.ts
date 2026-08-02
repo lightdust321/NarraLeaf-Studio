@@ -15,8 +15,14 @@ import {
     normalizeLocalizationDocument,
     normalizeLocalizationKeysDocument,
 } from "@shared/types/localization";
+import type { AutoSaveConfiguration } from "@shared/types/saves";
+import { normalizeAutoSaveConfiguration } from "@shared/types/saves";
 import type { GameVoiceBundle } from "@shared/types/voice";
 import { normalizeVoiceConfiguration, normalizeVoiceDocument } from "@shared/types/voice";
+import type { AudioClipRegion, GameAudioBundle } from "@shared/types/audio";
+import { normalizeAudioClipRegion } from "@shared/types/audio";
+import type { ProjectAudioTrack } from "@shared/types/audioTrack";
+import { migrateProjectAudioTrackDocument, normalizeProjectAudioTracks } from "@shared/types/audioTrack";
 import type { StoryAnimationAsset, StoryAnimationIndex, StoryDocument, StoryLibraryEntry, StoryLibraryIndex } from "@shared/types/story";
 import type { UIDocument } from "@shared/types/ui-editor/document";
 import type { UIGraphDocument } from "@shared/types/ui-editor/graph";
@@ -46,6 +52,8 @@ export async function assembleDevModeBundleFromProjectPath(context: DevModeBundl
     const storyLibrary = await loadStoryLibrary(context.projectPath);
     const localization = await loadGameLocalization(context.projectPath);
     const voice = await loadGameVoice(context.projectPath);
+    const audio = await loadGameAudio(context.projectPath);
+    const autoSave = await loadAutoSaveConfiguration(context.projectPath);
     return {
         bundleId: context.bundleId,
         revision: context.revision,
@@ -60,6 +68,8 @@ export async function assembleDevModeBundleFromProjectPath(context: DevModeBundl
         storyLibrary,
         localization,
         voice,
+        audio,
+        autoSave,
         compiled: context.compiled,
         blueprintCompiledScripts: context.blueprintCompiledScripts,
         blueprintScriptsCompileOk: context.blueprintScriptsCompileOk ?? true,
@@ -207,7 +217,7 @@ async function loadStoryLibrary(projectPath: string): Promise<DevModeStoryLibrar
 }
 
 /** The media types a story row can name; a font or a blueprint never appears in a row's sentence. */
-const NAMED_ASSET_TYPES = ["image", "audio", "video"] as const;
+const NAMED_ASSET_TYPES = ["image", "audio", "video", "model"] as const;
 
 /**
  * `assetId → name` for the media a story row names (U4 WI-1).
@@ -238,6 +248,69 @@ async function loadAssetNames(projectPath: string): Promise<Record<string, strin
         }
     }
     return names;
+}
+
+/**
+ * The audio payload: the in/out points marked on audio assets, plus the project's audio tracks.
+ *
+ * Regions come from the same audio shard `loadAssetNames` walks; only marked clips are carried, so
+ * a project whose author never opened the audio preview contributes an empty table rather than a
+ * row per sound effect. A missing or broken shard degrades to "no regions", which plays every clip
+ * whole - exactly the behaviour before regions existed.
+ *
+ * Tracks come from `editor/audio-tracks.json`, and since v2 they are a **tree**: each one carries a
+ * `parentId` and its own live gain, and the game app hands the whole shape to the engine as
+ * `GameConfig.audioBuses` at boot. So this is not a lookup table the runtime consults per play - it
+ * is the mixer, and losing it means losing every bus the author invented.
+ *
+ * Absent or unreadable seeds the three built-ins, which is what the renderer's `AudioTrackService`
+ * does with the same file: a project that has never opened the Audio surface must play exactly as it
+ * did before tracks existed, not silently lose every play. Never returns `undefined` any more -
+ * there is always a track list to carry, and the audio bundle is the channel it travels on.
+ * Exported for tests.
+ */
+export async function loadGameAudio(projectPath: string): Promise<GameAudioBundle> {
+    const shardPath = path.join(projectPath, "assets", "assets.metadata.audio.json");
+    let record: Record<string, unknown> | undefined;
+    try {
+        record = await readOptionalJsonFile<Record<string, unknown>>(shardPath);
+    } catch {
+        record = undefined;
+    }
+    const clips: Record<string, AudioClipRegion> = {};
+    if (record && typeof record === "object") {
+        for (const [assetId, raw] of Object.entries(record)) {
+            const extras = raw && typeof raw === "object" ? (raw as { extras?: unknown }).extras : undefined;
+            const region = normalizeAudioClipRegion(extras);
+            if (region) {
+                clips[assetId] = region;
+            }
+        }
+    }
+    return { clips, tracks: await loadProjectAudioTracks(projectPath) };
+}
+
+/**
+ * `editor/audio-tracks.json`, migrated to v2 and normalized through the same reducer the renderer
+ * service uses.
+ *
+ * The normalizer is load-bearing here rather than cosmetic: the engine's `AudioBusTree.resolve`
+ * **throws** on an unknown parent, a duplicate id or a cycle, and it throws lazily - the first time
+ * something plays. Repairing the tree on the way in is what keeps a hand-edited file from becoming
+ * a game that boots and then goes silent.
+ *
+ * Every failure path lands on the seeded built-ins rather than propagating: a hand-corrupted track
+ * file must not be the reason a build cannot be produced or a Dev Mode session cannot start, and
+ * the built-ins are precisely the fallback every unresolved reference already takes.
+ */
+async function loadProjectAudioTracks(projectPath: string): Promise<ProjectAudioTrack[]> {
+    const tracksPath = path.join(projectPath, "editor", "audio-tracks.json");
+    try {
+        const raw = await readOptionalJsonFile<unknown>(tracksPath);
+        return migrateProjectAudioTrackDocument(raw ?? {}).tracks;
+    } catch {
+        return normalizeProjectAudioTracks([]);
+    }
 }
 
 export function resolveStoryDocumentPathForIndexEntry(projectPath: string, entry: Pick<StoryLibraryEntry, "id">): string | null {
@@ -422,6 +495,18 @@ export async function loadGameVoice(projectPath: string): Promise<GameVoiceBundl
         voicedLocales: voice.voicedLocales,
         tables,
     };
+}
+
+/**
+ * Load the automatic-saving configuration from `.nlproj` `app.autoSave`. Unlike
+ * localization and voice this never returns undefined: autosaving is on by
+ * default, so a project that never configured it must still get the defaults
+ * rather than nothing. Exported for tests.
+ */
+export async function loadAutoSaveConfiguration(projectPath: string): Promise<AutoSaveConfiguration> {
+    const config = await readProjectConfigRecord(projectPath);
+    const app = config?.app && typeof config.app === "object" ? config.app as Record<string, unknown> : undefined;
+    return normalizeAutoSaveConfiguration(app?.autoSave);
 }
 
 function resolveAssetContentPath(projectPath: string, assetId: string): string | null {

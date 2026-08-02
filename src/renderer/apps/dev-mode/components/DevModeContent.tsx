@@ -19,6 +19,7 @@ import type { BlueprintDebugEvent } from "@shared/types/blueprint/debug";
 import type { BlueprintPersistenceProjectRef } from "@shared/types/ipcEvents";
 import type { DevModeSaveProjectRef } from "@shared/types/devModeSave";
 import { getInterface } from "@/lib/app/bridge";
+import { AppHost, AppProtocol } from "@shared/types/constants";
 import { useTranslation } from "@/lib/i18n";
 import type { BlueprintRuntimeCore } from "@/lib/ui-editor/runtime/game/useBlueprintRuntimeCore";
 import type { WidgetRuntimeStateStore } from "@/lib/ui-editor/runtime/appearance/WidgetRuntimeStateStore";
@@ -38,6 +39,8 @@ import { RuntimePluginHostController } from "@/lib/ui-editor/runtime/plugins/run
 import { blockIdForActionId } from "./storyRuntimeDebugModel";
 import { useDevModeRuntimePlugins } from "../hooks/useDevModeRuntimePlugins";
 import { resolveDevModeViewportSize } from "./devModeViewport";
+import { createDevModePuppetHost, listDevModePuppetBackendModules } from "../devModePuppetHost";
+import { registerDevModePuppetHost } from "@/lib/ui-editor/runtime/game/surfacePuppetHosts";
 
 type DevModeContentProps = {
     bundle: DevModeBundle | null;
@@ -656,6 +659,32 @@ export function DevModeContent(props: DevModeContentProps) {
         return result.data.url;
     }, []);
 
+    /**
+     * Author-supplied puppet backends, read straight out of the open project.
+     *
+     * The reading itself lives in `devModePuppetHost.ts` because a Surface `nl.puppet` widget needs the
+     * identical lookup with no stage in sight, and two copies would drift with only this one exercised
+     * by launching a story.
+     */
+    const listPuppetBackendModules = useCallback(
+        () => listDevModePuppetBackendModules(projectPath),
+        [projectPath],
+    );
+
+    /**
+     * The same lookup, published for anything in this window that is not the stage.
+     *
+     * A Surface puppet widget is mounted deep inside a `GameApp` surface tree that knows nothing about
+     * this component, so it reads the resolver out of a module-level registry rather than receiving it
+     * — the shape `getGameRuntimeBridge()` and `resolveCharacterAvatarAssetUrl()` already use. Torn
+     * down on project change so a relaunch against a different project cannot be served by the previous
+     * one's grants.
+     */
+    useEffect(
+        () => registerDevModePuppetHost(createDevModePuppetHost(projectPath)),
+        [projectPath],
+    );
+
     const requireProjectRef = useCallback((operation: string): DevModeSaveProjectRef => {
         if (!projectRef) {
             throw new Error(`${operation}: project is not available`);
@@ -902,6 +931,7 @@ export function DevModeContent(props: DevModeContentProps) {
             log,
             resolveStoryAssetUrl,
             saveStore,
+            listPuppetBackendModules,
             quitApplication,
             getFullscreen,
             setFullscreen,
@@ -916,6 +946,7 @@ export function DevModeContent(props: DevModeContentProps) {
         onDebugEvent,
         persistenceAdapter,
         quitApplication,
+        listPuppetBackendModules,
         resolveStoryAssetUrl,
         runtimePlugins.ready,
         saveStore,

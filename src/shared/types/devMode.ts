@@ -2,7 +2,9 @@ import type { BlueprintDebugEvent } from "./blueprint/debug";
 import type { BlueprintDocument, SharedBlueprintAsset } from "./blueprint/document";
 import type { PersistentVariableRuntimeTable } from "./variables/registry";
 import type { GameLocalizationBundle } from "./localization";
+import type { AutoSaveConfiguration } from "./saves";
 import type { GameVoiceBundle } from "./voice";
+import type { GameAudioBundle } from "./audio";
 import type { UIDocument } from "./ui-editor/document";
 import type { UIGraphDocument } from "./ui-editor/graph";
 import type { UISurfaceId } from "./ui-editor/document";
@@ -78,6 +80,26 @@ export type DevModeCharacterSummary = {
     appearance: CharacterAppearanceSummary;
     /** Dialog avatar used when no differential resolves one (speaking off-stage, or nothing baked). */
     defaultAvatarAssetId?: string | null;
+    /**
+     * The audio bus this character's voice lines play on - a project audio track id, absent when the
+     * character sits on the seeded `voice` bus like every character always did.
+     *
+     * Carried unresolved, exactly as authored: which bus a dangling id degrades to is
+     * `resolveAudioTrack`'s answer and depends on the track list the compile is running against, so
+     * resolving it here would freeze one answer into the bundle.
+     */
+    voiceTrackId?: string;
+    /**
+     * The author's accent colour for this character, verbatim from the profile (a hex string, e.g.
+     * `#40A8C4`) and absent when none is set. Two very different surfaces read it, so it is carried
+     * unfiltered and each side decides for itself:
+     *
+     *  - Studio chrome (the story rows, the Dev Mode timeline) puts it through
+     *    `isReadableAccentColor` first, because that chrome renders on both themes' surfaces;
+     *  - the runtime nametag takes it as authored — the dialogue box is the author's own art, so
+     *    Studio has no standing to call a colour unreadable there.
+     */
+    color?: string;
 };
 
 /**
@@ -120,6 +142,32 @@ export type CharacterAppearanceSummary =
               options?: Record<string, string | null>;
               hidden?: boolean;
           }[];
+      }
+    | {
+          /**
+           * A box the author's own runtime draws inside. Studio ships no backend and reads none of
+           * `options` — see `PuppetAppearance` for why that is a licensing requirement rather than
+           * a simplification. No avatar table: a puppet has no authoring-time differentials to key
+           * one on, so `defaultAvatarAssetId` is its dialog avatar.
+           */
+          kind: "puppet";
+          /** The model bundle; resolved to its entry-file URL, siblings resolved off it by the engine. */
+          assetId: string | null;
+          /** Backend name, matching a folder under the project's `runtimes/puppet/`. */
+          backend: string;
+          /** A sibling of the bundle's declared entry to use instead of it; null = that entry. */
+          entry: string | null;
+          /** Stage box size in logical pixels; null = the stage size. */
+          size: { width: number; height: number } | null;
+          /** Handed to the backend verbatim. */
+          options: Record<string, unknown>;
+          /**
+           * The pose the character rests in, in the engine's own `PuppetState` vocabulary — the
+           * three values `IPuppetUserConfig` takes as a puppet's *initial* state. Absent when the
+           * author set none, and `null` on a field is the absence of a request rather than "leave
+           * whatever is there".
+           */
+          defaultState?: { motion: string | null; expression: string | null; skin: string | null };
       };
 
 export type DevModeStoryLibrary = {
@@ -182,6 +230,26 @@ export type DevModeBundle = {
      * voice set up.
      */
     voice?: GameVoiceBundle;
+    /**
+     * Audio payload: the clip regions (in/out/loop points) marked on audio
+     * assets, baked from the `assets/assets.metadata.audio.json` shard, plus the
+     * project's audio tracks from `editor/audio-tracks.json`.
+     *
+     * Carried by the bundle so Dev Mode and the packaged runtime share one
+     * channel: the story compiler folds a region into the `Sound` it builds and
+     * resolves a row's track to (bus, gain, fades), and the blueprint sound
+     * family plus the video widget resolve the same way for what a Surface
+     * plays. Optional only for bundles that predate the field; every bundle this
+     * Studio assembles carries it, with the built-in tracks when the project has
+     * no track file.
+     */
+    audio?: GameAudioBundle;
+    /**
+     * Automatic saving, baked from `.nlproj` `app.autoSave`. Always present on a
+     * freshly assembled bundle; absent only on ones that predate the feature,
+     * which the game app reads as "the defaults" (autosaving is on by default).
+     */
+    autoSave?: AutoSaveConfiguration;
     scripts?: Record<string, unknown>;
     compiled?: Record<string, unknown>;
     meta?: Record<string, unknown>;

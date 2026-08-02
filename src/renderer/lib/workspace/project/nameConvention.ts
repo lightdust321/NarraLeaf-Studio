@@ -1,6 +1,6 @@
 import { splitAssetStorageId } from "@shared/utils/assetStorageId";
 export { isValidAssetStorageId } from "@shared/utils/assetStorageId";
-import { AssetType } from "../services/assets/assetTypes";
+import { AssetCategory, AssetType } from "../services/assets/assetTypes";
 
 export const ProjectNameConvention = {
     // Project Root Files
@@ -10,12 +10,45 @@ export const ProjectNameConvention = {
     
     // Assets metadata and groups (stored in assets/)
     AssetsMetadataShard: (type: AssetType) => ["assets", `assets.metadata.${type}.json` as const],
-    AssetsGroupsShard: (type: AssetType) => ["assets", `assets.groups.${type}.json` as const],
+    /**
+     * Folders, sharded by {@link AssetCategory} rather than by type: a folder under "Media" holds
+     * audio and video alike, so it cannot belong to either type's file.
+     *
+     * `image` / `font` / `model` / `other` name the same file they always did, because those
+     * categories have exactly one member type with the same id. `media` and `data` are new files;
+     * the `audio` / `video` / `json` / `blueprint` shards they were merged from are left on disk
+     * untouched (see {@link import("../services/assets/mgr/GroupAssetsManager").GroupAssetsManager}).
+     */
+    AssetsGroupsShard: (category: AssetCategory) => ["assets", `assets.groups.${category}.json` as const],
+    /**
+     * Row order for the two shards above, which are ordered maps: the asset browser draws them in
+     * key order and shift-range selection slices that order, so canonical serialization — which
+     * sorts object keys — would silently rearrange the library.
+     *
+     * A sibling rather than a field inside those shards, because the shards are also read by the
+     * Dev Mode bundler and the runtime packer, and by every Studio ever shipped. All of them parse
+     * the file's top level as `{ id: record }`. Moving the records down a level to make room for an
+     * array would empty the asset library on any build that has not been taught the new shape, and
+     * an author who opens their project to an empty library re-imports everything. A file nobody
+     * else looks for costs those readers nothing.
+     */
+    AssetsOrderShard: (category: AssetCategory) => ["assets", `assets.order.${category}.json` as const],
 
     // Project Root Directories
     NLCache: [".nlstudio/"],
     Plugins: [".nlstudio", "plugins/"],
     EditorConfig: [".nlstudio", "editor.json"],
+    /**
+     * Service stores that hold Studio's own state rather than the author's project -
+     * panel layout, toast history, recent colours. Same flat `<namespace>.json` layout
+     * as {@link EditorServices}; which of the two a store uses is decided by one table,
+     * `@shared/vcs/serviceStores`.
+     *
+     * Under `.nlstudio/` because that is what `isVersioned` excludes, and the layout
+     * being versioned is what made freezing the workspace freeze the author's panels
+     * (plan 2026-07-28-002 §4.1).
+     */
+    StudioServices: [".nlstudio", "services/"],
 
     Assets: ["assets/"],
     ProjectResources: ["resources/"],
@@ -35,6 +68,12 @@ export const ProjectNameConvention = {
     AssetsContent: ["assets", "content/"],
     AssetsDataShard: (id: string) => ["assets", "content", ...splitId(id)],
     Scripts: ["scripts/"],
+    /**
+     * Author-supplied drawing runtimes for the engine's puppet seam — one directory per backend,
+     * each with an `index.js`. Studio ships none and is not allowed to (card 2026-07-27-002), so
+     * this is where the author puts theirs, the way Ren'Py and TyranoScript ask for an SDK.
+     */
+    PuppetRuntimes: ["runtimes", "puppet/"],
 
     // Editor Related Files
     // These files are not packaged into the product
@@ -48,12 +87,31 @@ export const ProjectNameConvention = {
         const safeId = encodePathSegmentId(id);
         return ["editor", "cache", "thumbnail", ...splitEncodedPathSegmentId(safeId), `${safeId}.png` as const];
     },
+    /**
+     * What each puppet model said about itself the last time one was mounted - its motions, skins
+     * and parameters.
+     *
+     * Derived, and therefore here rather than on the asset record: it is a reading of the model
+     * bundle and the author's runtime, and re-reading them reproduces it exactly. Each record
+     * carries the fingerprint of the inputs it was taken from, so a file that no longer matches is
+     * a miss rather than something to migrate - which is why nothing here is versioned by path.
+     *
+     * Flat rather than sharded. The id is already a fixed-width digest of the model/runtime pair, a
+     * project has as many of these as it has puppet characters, and the two-level shard the
+     * thumbnail cache uses is a no-op in practice (every encoded id starts with the same prefix).
+     */
+    EditorPuppetDescriptionCache: ["editor", "cache", "puppet/"],
+    EditorPuppetDescriptionCacheShard: (key: string) =>
+        ["editor", "cache", "puppet", `${encodePathSegmentId(key)}.json` as const],
     EditorUI: ["editor", "ui/"],
     EditorUIDocument: ["editor", "ui", "uidoc.json"],
     EditorUIGraphs: ["editor", "ui", "uigraphs.json"],
     // Project-level persistent variable registry (M-VAR). Cross-cutting (blueprint + story), so it
     // sits at editor root rather than under ui/ or story/. Not packaged into the product.
     EditorVariableRegistry: ["editor", "variables.json"],
+    // The project's audio tracks (the authoring-time mix presets story rows, blueprint sound nodes
+    // and widgets point at). Cross-cutting like the variable registry, so it sits at editor root.
+    EditorAudioTracks: ["editor", "audio-tracks.json"],
     EditorStory: ["editor", "story/"],
     EditorStoryStories: ["editor", "story", "stories/"],
     EditorStoryIndex: ["editor", "story", "index.json"],

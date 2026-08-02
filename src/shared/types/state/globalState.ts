@@ -126,6 +126,49 @@ export interface GlobalStateType extends Record<string, any> {
      * the UI editor's template store fetches the index or a template bundle.
      */
     "uiTemplates.registryUrl": string;
+    /**
+     * How long between automatic checkpoints, in minutes. **0 disables them.**
+     *
+     * A checkpoint only happens when a versioned file has actually been written since
+     * the last one - the interval is a ceiling on how often, never a schedule that
+     * fires on its own. Global rather than per-project because it describes how often
+     * the author wants Studio interrupting to record, which is a habit rather than a
+     * property of any one project.
+     */
+    "versionControl.checkpointIntervalMinutes": number;
+    /**
+     * Record a checkpoint when a workspace window is closed.
+     *
+     * A DIFFERENT question from the interval above, which is why it is its own key
+     * rather than a mode of it: the interval describes how often the author wants
+     * Studio recording *while they work*, and this one is about the moment after which
+     * nothing is watching the working tree at all. An author who edits for an hour and
+     * closes without committing has that hour recorded nowhere if both are off - so
+     * this defaults on, and turning the interval off does not turn it off.
+     *
+     * Read by the main process in `App.checkpointBeforeClose`, which is the only caller
+     * of the `project-close` checkpoint reason.
+     */
+    "versionControl.checkpointOnClose": boolean;
+    /**
+     * Name recorded as the author on commits and checkpoints; "" = unset.
+     *
+     * The interim answer to Lore's `identity` global, which is per-call rather than
+     * stored in the repository. It becomes the fallback once there is a logged-in
+     * identity to prefer; see VcsManager.resolveIdentity for what an unset value
+     * records.
+     */
+    "versionControl.authorName": string;
+    /**
+     * Email recorded alongside the author name; "" = unset.
+     *
+     * Lore's identity is ONE verbatim string, so this is not a second field it stores -
+     * `composeVcsIdentity` folds the two into the `Name <email>` form every other
+     * version-control tool writes and reads. Separate here because that is how an author
+     * thinks of it, and because a name typed with the angle brackets by hand is the kind
+     * of thing that ends up in every revision of a repository.
+     */
+    "versionControl.authorEmail": string;
 }
 
 export type GlobalStateKeys = string;
@@ -175,4 +218,8 @@ export const GLOBAL_STATE_DEFAULTS: Partial<GlobalStateType> = {
     "build.electronMirror": "",
     "plugins.registryUrl": "",
     "uiTemplates.registryUrl": "",
+    "versionControl.checkpointIntervalMinutes": 15,
+    "versionControl.checkpointOnClose": true,
+    "versionControl.authorName": "",
+    "versionControl.authorEmail": "",
 };

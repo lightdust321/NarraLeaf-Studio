@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { BlurDissolve, Darkness, DevTools, Push, Reveal, ThroughColor, Transition } from "narraleaf-react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BlurDissolve, Control, Darkness, DevTools, Push, Reveal, ThroughColor, Transition } from "narraleaf-react";
 import type { CharacterAppearanceSummary, DevModeCharacterSummary } from "@shared/types/devMode";
-import type { StoryAnimationAsset, StoryBlock, StoryDocument, StoryTransitionRef } from "@shared/types/story";
+import type { StoryActionPayload, StoryAnimationAsset, StoryBlock, StoryConditionRef, StoryDocument, StoryTransitionRef } from "@shared/types/story";
 import { STORY_DOCUMENT_SCHEMA_VERSION } from "@shared/types/story";
-import { compileStudioStoryToNlr } from "@/lib/ui-editor/runtime/game/storyCompiler";
+import { BUILTIN_AUDIO_TRACKS } from "@shared/types/audioTrack";
+import { compileStudioStoryToNlr, resolveBundleEntry, STORY_WHILE_LOOP_MAX_ITERATIONS } from "@/lib/ui-editor/runtime/game/storyCompiler";
 import { characterAvatarAssetId } from "@shared/utils/characterAvatar";
 
 /** A character with no sprites: enough to be a speaker, which is all these cases need. */
@@ -1050,6 +1051,45 @@ describe("compileStudioStoryToNlr", () => {
             expect(speakers[1].state.name).toBe("Unknown");
             expect(speakers[0]).not.toBe(speakers[1]);
         });
+
+        // `CharacterConfig.color` is what NLR's `Nametag` paints the speaker's name with.
+        // `Character.config` is `@internal` and stripped from the published types, so this reads it
+        // the way the avatar probe below does; production code only ever calls the constructor.
+        function nametagColor(speaker: unknown): unknown {
+            return (speaker as { config?: { color?: unknown } }).config?.color;
+        }
+
+        it("hands the author's accent to the runtime nametag", async () => {
+            const speaker = await compileSpeaker([
+                { id: "char-alice", name: "Alice", color: "#40A8C4", appearance: EMPTY_APPEARANCE },
+            ]);
+
+            expect(nametagColor(speaker)).toBe("#40A8C4");
+        });
+
+        // The readability band is a statement about *Studio's* two chrome surfaces, not about the
+        // author's dialogue box. A near-white name over a dark box is an ordinary choice, and
+        // dropping it here would ship a game that disagrees with the colour the author picked.
+        it("forwards an accent Studio's own chrome would refuse to draw", async () => {
+            const speaker = await compileSpeaker([
+                { id: "char-alice", name: "Alice", color: "#FFFFFF", appearance: EMPTY_APPEARANCE },
+            ]);
+
+            expect(nametagColor(speaker)).toBe("#FFFFFF");
+        });
+
+        it.each([
+            ["unset", undefined],
+            ["blank", "   "],
+            ["not a hex colour", "cornflowerblue"],
+            ["malformed", "#12345"],
+        ])("leaves the nametag untinted when the accent is %s", async (_label, color) => {
+            const speaker = await compileSpeaker([
+                { id: "char-alice", name: "Alice", ...(color === undefined ? {} : { color }), appearance: EMPTY_APPEARANCE },
+            ]);
+
+            expect(nametagColor(speaker)).toBeUndefined();
+        });
     });
 
     // A speaker the author typed that has no Studio character behind it. NLR's dialogue box only
@@ -1124,7 +1164,7 @@ describe("compileStudioStoryToNlr", () => {
         });
     });
 
-    it("compiles choice, condition, variables, and skips script-only blocks with diagnostics", async () => {
+    it("compiles choice, condition and variables", async () => {
         const optionChild = narrationBlock("option-child", "text-option-child", "Selected");
         optionChild.parentId = "option";
         const option: StoryBlock = {
@@ -1185,14 +1225,6 @@ describe("compileStudioStoryToNlr", () => {
             childrenIds: ["if-branch"],
             payload: { control: "condition" },
         };
-        const code: StoryBlock = {
-            id: "code",
-            kind: "code",
-            parentId: null,
-            childrenIds: [],
-            payload: { language: "narraleaf", source: "Script.action()", advanced: true },
-        };
-
         const compiled = await compileStudioStoryToNlr({
             document: baseDocument({
                 choice,
@@ -1201,8 +1233,7 @@ describe("compileStudioStoryToNlr", () => {
                 condition,
                 "if-branch": branch,
                 "set-var": setVariable,
-                code,
-            }, ["choice", "condition", "code"]),
+            }, ["choice", "condition"]),
             sceneId: "scene-1",
         });
 
@@ -1211,13 +1242,7 @@ describe("compileStudioStoryToNlr", () => {
             "condition",
             "set-var",
         ]));
-        expect(compiled.diagnostics).toEqual([
-            {
-                level: "warning",
-                blockId: "code",
-                message: "Code/Script blocks are not part of the NLR Story action surface and were skipped.",
-            },
-        ]);
+        expect(compiled.diagnostics).toEqual([]);
     });
 
     it("validates persistent references against the declared set (bible §3.3)", async () => {
@@ -1282,7 +1307,14 @@ describe("compileStudioStoryToNlr", () => {
             .map((action: any) => action?.type as string));
         const seedStatements = statementTypes.filter(types => types.includes("persistent:set"));
         expect(seedStatements).toHaveLength(1);
-        expect(statementTypes[0]).toContain("persistent:set");
+        // Head of the scene, but no longer index 0: the visited record's `script:action` is seeded
+        // ahead of the variable defaults (see `storyVisited.ts`). What matters is that the seed runs
+        // before any authored row, so the search is bounded by the first bound action instead of
+        // being pinned to a literal index.
+        const firstAuthoredIndex = statementTypes.findIndex(types => types.includes("character:say"));
+        const seedIndex = statementTypes.findIndex(types => types.includes("persistent:set"));
+        expect(seedIndex).toBeGreaterThanOrEqual(0);
+        expect(seedIndex).toBeLessThan(firstAuthoredIndex);
     });
 
     describe("expression assignments and conditions", () => {
@@ -1899,6 +1931,85 @@ describe("compileStudioStoryToNlr voice", () => {
         expect(propsOf("dark")).toEqual([expect.objectContaining({ filter: "brightness(0)" })]);
     });
 
+    it("compiles /camera motion into a camera Transform, and settles its end pose into the snapshot", async () => {
+        // The camera is a Displayable in the engine, so a Story Motion drives it exactly as it drives a
+        // sprite. Two things this pins: the transform reaches `story.camera` (not some other element),
+        // and the motion's settled end state is what a row-precise launch pre-poses - the pose is the
+        // shot the author left the camera in, so a launch after this row must not open on neutral.
+        const animation: StoryAnimationAsset = {
+            schemaVersion: 1,
+            id: "00000000-0000-4000-8000-000000000501",
+            name: "Camera push in",
+            targetKind: "camera",
+            sequences: [],
+            timeline: {
+                tracks: [{
+                    id: "track-zoom",
+                    property: "zoom",
+                    keyframes: [
+                        { id: "kf-zoom-0", timeMs: 0, value: 1, easing: "linear" },
+                        { id: "kf-zoom-1600", timeMs: 1600, value: 1.35, easing: "easeInOut" },
+                    ],
+                }],
+            },
+        };
+        const blocks: Record<string, StoryBlock> = {
+            shot: {
+                id: "shot",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "camera", operation: "motion", motion: { mode: "animation", animationId: animation.id } },
+            },
+            target: narrationBlock("target", "target-text", "After the push"),
+        };
+        const document = baseDocument(blocks, ["shot", "target"]);
+
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            animations: { [animation.id]: animation },
+        });
+        const transforms = getDisplayableTransforms(
+            compiled.actionIdBindings
+                .filter(binding => binding.blockId === "shot")
+                .flatMap(binding => collectActionTree(binding.action, compiled.story)),
+        );
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(transforms[0]?.sequences?.map(sequence => sequence.props)).toEqual([
+            expect.objectContaining({ zoom: 1 }),
+            expect.objectContaining({ zoom: 1.35 }),
+        ]);
+
+        const snapshot = computeStoryStageSnapshot({
+            document,
+            sceneId: "scene-1",
+            targetBlockId: "target",
+            animations: { [animation.id]: animation },
+        });
+        expect(snapshot.camera).toEqual({ props: { zoom: 1.35 }, effects: {} });
+    });
+
+    it("diagnoses a /camera motion row with nothing bound instead of emitting a broken transform", async () => {
+        const blocks: Record<string, StoryBlock> = {
+            shot: {
+                id: "shot",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "camera", operation: "motion" },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(blocks, ["shot"]),
+            sceneId: "scene-1",
+        });
+
+        expect(compiled.actionIdBindings.some(binding => binding.blockId === "shot")).toBe(false);
+        expect(compiled.diagnostics.map(diagnostic => diagnostic.level)).toEqual(["warning"]);
+    });
+
     it("pre-poses the stage camera when a row-precise launch starts after a /camera op", async () => {
         // A launch that starts after `/camera zoom 2` must open on the zoomed shot. The pose is
         // pre-posed onto story.camera through the same DevTools path the built-in layers use, and its
@@ -2148,6 +2259,32 @@ describe("dialog avatars", () => {
         };
     }
 
+    /** A line spoken by a character that never appears on stage. */
+    function sayBlock(characterId: string, id = "say"): Record<string, StoryBlock> {
+        return {
+            [id]: {
+                id,
+                kind: "nodeAction",
+                parentId: null,
+                childrenIds: [],
+                payload: {
+                    action: "dialogue",
+                    characterId,
+                    text: { textId: `text-${id}`, value: "Hello", role: "dialogue" },
+                },
+            },
+        };
+    }
+
+    /** Whether the compiler installed a *resolver* (live stage state) or a flat url. */
+    function avatarIsResolver(
+        compiled: Awaited<ReturnType<typeof compileStudioStoryToNlr>>,
+        characterId: string,
+    ): boolean {
+        const character = compiled.characters.get(characterId) as unknown as { config?: { avatar?: unknown } } | undefined;
+        return typeof character?.config?.avatar === "function";
+    }
+
     it("resolves a preset character's avatar from the pose src the engine reports", async () => {
         const alice: DevModeCharacterSummary = {
             id: "char-alice",
@@ -2238,6 +2375,110 @@ describe("dialog avatars", () => {
             .toBe("nlr://asset-avatar-default");
     });
 
+    // `defaultAvatarAssetId`'s own contract is "shown when the character is speaking from off-stage".
+    // It used to reach the runtime only through the resolver that stage rows install, so a character
+    // who spoke without ever being shown got no avatar at all - while a puppet, which never stages,
+    // got one unconditionally.
+    it("gives a character that never appears on stage its default avatar", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            defaultAvatarAssetId: "asset-avatar-default",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" }],
+                defaultPoseId: "pose-neutral",
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(sayBlock("char-alice"), ["say"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(resolveAvatar(compiled, "char-alice", {})).toBe("nlr://asset-avatar-default");
+        expect(compiled.avatarAssetIdByUrl.get("nlr://asset-avatar-default")).toBe("asset-avatar-default");
+    });
+
+    // The other half of the same fix, and the one that must not regress: a character that IS staged
+    // keeps the resolver reading the engine's live `Image`. A flat url would freeze the avatar at
+    // compile time and break undo / load / skip, which is exactly what Studio must not mirror.
+    it("does not overwrite a staged character's live resolver with the flat default", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            defaultAvatarAssetId: "asset-avatar-default",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" }],
+                defaultPoseId: "pose-neutral",
+                avatars: { "pose-neutral": { overrideAssetId: "asset-avatar-neutral" } },
+            },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({ ...enterBlock("char-alice"), ...sayBlock("char-alice") }, ["enter", "say"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(avatarIsResolver(compiled, "char-alice")).toBe(true);
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-neutral" }))
+            .toBe("nlr://asset-avatar-neutral");
+        // And off-stage the resolver still answers with the character default, as it always did.
+        expect(resolveAvatar(compiled, "char-alice", {})).toBe("nlr://asset-avatar-default");
+    });
+
+    // Scene-crossing version of the same hazard: the `Character` instances are shared across every
+    // scene of one compile, so a per-scene "was anyone staged here" answer would let scene 2 undo
+    // what scene 1 bound.
+    it("keeps the resolver for a character staged in one scene and only heard in another", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            defaultAvatarAssetId: "asset-avatar-default",
+            appearance: {
+                kind: "preset",
+                poses: [{ id: "pose-neutral", name: "Neutral", assetId: "asset-neutral" }],
+                defaultPoseId: "pose-neutral",
+                avatars: { "pose-neutral": { overrideAssetId: "asset-avatar-neutral" } },
+            },
+        };
+        const document = baseDocument(enterBlock("char-alice"), ["enter"]);
+        document.scenes["scene-2"] = {
+            ...document.scenes["scene-2"],
+            rootBlockIds: ["say"],
+            blocks: sayBlock("char-alice"),
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(avatarIsResolver(compiled, "char-alice")).toBe(true);
+        expect(resolveAvatar(compiled, "char-alice", { currentSrc: "nlr://asset-neutral" }))
+            .toBe("nlr://asset-avatar-neutral");
+    });
+
+    it("leaves a character with no default avatar alone", async () => {
+        const alice: DevModeCharacterSummary = {
+            id: "char-alice",
+            name: "Alice",
+            appearance: { kind: "preset", poses: [], defaultPoseId: null },
+        };
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(sayBlock("char-alice"), ["say"]),
+            sceneId: "scene-1",
+            characters: [alice],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(resolveAvatar(compiled, "char-alice", {})).toBeUndefined();
+    });
+
     it("resolves a baked avatar through its synthetic id", async () => {
         const alice: DevModeCharacterSummary = {
             id: "char-alice",
@@ -2323,5 +2564,851 @@ describe("dialog avatars", () => {
             ["nlr://asset-avatar-neutral", "asset-avatar-neutral"],
             ["nlr://asset-avatar-default", "asset-avatar-default"],
         ]));
+    });
+});
+
+describe("puppet characters", () => {
+    /** What Studio hands the engine. Read off the element because a puppet's config is fixed at construction. */
+    function puppetConfig(compiled: Awaited<ReturnType<typeof compileStudioStoryToNlr>>, name: string) {
+        const puppet = compiled.sceneElements?.["scene-1"]?.puppets.get(name);
+        return puppet ? (puppet as unknown as { config: Record<string, unknown> }).config : null;
+    }
+
+    const PUPPET: DevModeCharacterSummary = {
+        id: "char-doll",
+        name: "Doll",
+        appearance: {
+            kind: "puppet",
+            assetId: "asset-model",
+            backend: "some-runtime",
+            entry: null,
+            size: { width: 900, height: 1200 },
+            options: { scale: 0.5 },
+        },
+    };
+
+    function characterBlock(
+        operation: Extract<StoryActionPayload, { action: "character" }>["operation"],
+        characterId = "char-doll",
+    ): Record<string, StoryBlock> {
+        return {
+            row: {
+                id: "row",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "character", operation, characterId } as Extract<StoryActionPayload, { action: "character" }>,
+            },
+        };
+    }
+
+    it("compiles a puppet character to a Puppet element carrying the author's declaration", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(characterBlock("enter"), ["row"]),
+            sceneId: "scene-1",
+            characters: [PUPPET],
+            resolveAssetUrl: async assetId => `nlr://bundle/${assetId}/model.json`,
+        });
+
+        expect(compiled.diagnostics).toEqual([]);
+        // No Image was created for it: a puppet is a different element class, not a sourceless sprite.
+        expect(compiled.sceneElements?.["scene-1"]?.images.get("char-doll")).toBeUndefined();
+        expect(puppetConfig(compiled, "char-doll")).toMatchObject({
+            backend: "some-runtime",
+            src: "nlr://bundle/asset-model/model.json",
+            size: { width: 900, height: 1200 },
+            options: { scale: 0.5 },
+        });
+    });
+
+    it("resolves an entry override against the bundle the asset resolved to", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(characterBlock("enter"), ["row"]),
+            sceneId: "scene-1",
+            characters: [{ ...PUPPET, appearance: { ...PUPPET.appearance, entry: "alt/other.json" } as typeof PUPPET.appearance }],
+            resolveAssetUrl: async assetId => `nlr://bundle/${assetId}/model.json`,
+        });
+
+        expect(puppetConfig(compiled, "char-doll")).toMatchObject({ src: "nlr://bundle/asset-model/alt/other.json" });
+    });
+
+    it("resolves an entry the way the engine resolves a sibling", () => {
+        const entry = "nlr://bundle/a/model.json";
+        expect(resolveBundleEntry(entry, "atlas.txt")).toBe("nlr://bundle/a/atlas.txt");
+        expect(resolveBundleEntry(entry, "textures/page.png")).toBe("nlr://bundle/a/textures/page.png");
+        expect(resolveBundleEntry(entry, "../shared/eyes.png")).toBe("nlr://bundle/shared/eyes.png");
+        expect(resolveBundleEntry(entry, "windows\\path.json")).toBe("nlr://bundle/a/windows/path.json");
+        // Absolute wins outright, and an empty override is not an override.
+        expect(resolveBundleEntry(entry, "https://cdn/x.json")).toBe("https://cdn/x.json");
+        expect(resolveBundleEntry(entry, "   ")).toBe(entry);
+    });
+
+    it("reuses one element across the rows that move it, because a puppet cannot be re-sourced", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                ...characterBlock("enter"),
+                exit: {
+                    id: "exit",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: { action: "character", operation: "exit", characterId: "char-doll" },
+                },
+            }, ["row", "exit"]),
+            sceneId: "scene-1",
+            characters: [PUPPET],
+            resolveAssetUrl: async assetId => `nlr://bundle/${assetId}/model.json`,
+        });
+
+        expect(compiled.sceneElements?.["scene-1"]?.puppets.size).toBe(1);
+    });
+
+    it("reports a puppet with no model rather than emitting a sourceless element", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(characterBlock("enter"), ["row"]),
+            sceneId: "scene-1",
+            characters: [{ ...PUPPET, appearance: { ...PUPPET.appearance, assetId: null } as typeof PUPPET.appearance }],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(compiled.sceneElements?.["scene-1"]?.puppets.size).toBe(0);
+        expect(compiled.diagnostics.some(entry => /no model asset/.test(entry.message))).toBe(true);
+    });
+
+    it("reports a puppet that names no runtime", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(characterBlock("enter"), ["row"]),
+            sceneId: "scene-1",
+            characters: [{ ...PUPPET, appearance: { ...PUPPET.appearance, backend: "" } as typeof PUPPET.appearance }],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(compiled.sceneElements?.["scene-1"]?.puppets.size).toBe(0);
+        expect(compiled.diagnostics.some(entry => /names no runtime/.test(entry.message))).toBe(true);
+    });
+
+    /**
+     * The three state channels reach the engine's own puppet actions, carrying the author's name
+     * through untouched - Studio never looks up, validates or rewrites it, because the vocabulary
+     * belongs to the model.
+     */
+    it("compiles the three state channels onto the same element the stage rows use", async () => {
+        const stateRow = (id: string, operation: "expression" | "setMotion" | "setSkin", puppetName?: string): StoryBlock => ({
+            id,
+            kind: "action",
+            parentId: null,
+            childrenIds: [],
+            payload: { action: "character", operation, characterId: "char-doll", ...(puppetName !== undefined ? { puppetName } : {}) },
+        });
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                ...characterBlock("enter"),
+                motion: stateRow("motion", "setMotion", "run"),
+                face: stateRow("face", "expression", "smile"),
+                skin: stateRow("skin", "setSkin", "winter"),
+                rest: stateRow("rest", "setMotion"),
+            }, ["row", "motion", "face", "skin", "rest"]),
+            sceneId: "scene-1",
+            characters: [PUPPET],
+            resolveAssetUrl: async assetId => `nlr://bundle/${assetId}/model.json`,
+        });
+
+        const actionsOf = (blockId: string) => compiled.actionIdBindings
+            .filter(binding => binding.blockId === blockId)
+            .flatMap(binding => collectActionTree(binding.action, compiled.story));
+        const one = (blockId: string, type: string) => actionsOf(blockId).find(action => action?.type === type);
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(one("motion", "puppet:setMotion")?.contentNode?.getContent?.()).toEqual(["run"]);
+        expect(one("face", "puppet:setExpression")?.contentNode?.getContent?.()).toEqual(["smile"]);
+        expect(one("skin", "puppet:setSkin")?.contentNode?.getContent?.()).toEqual(["winter"]);
+        // Naming nothing is the engine's `null` - "no request", which visibly clears the channel.
+        expect(one("rest", "puppet:setMotion")?.contentNode?.getContent?.()).toEqual([null]);
+        // All of it lands on the ONE element the enter row created: a puppet cannot be re-sourced.
+        expect(compiled.sceneElements?.["scene-1"]?.puppets.size).toBe(1);
+        expect(one("motion", "puppet:setMotion")?.callee).toBe(compiled.sceneElements?.["scene-1"]?.puppets.get("char-doll"));
+    });
+
+    /**
+     * A parameter row is a map, and `Puppet.setParam` merges - so the row becomes one call per entry.
+     * That is what makes "turn the head" (three parameters) one row instead of three.
+     */
+    it("compiles a parameter row into one setParam per entry", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                ...characterBlock("enter"),
+                params: {
+                    id: "params",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: {
+                        action: "character",
+                        operation: "setParams",
+                        characterId: "char-doll",
+                        // A blank id and a non-finite value are both dropped rather than forwarded: the
+                        // engine would take them as real requests against ids no model has.
+                        params: { ParamAngleX: 12, ParamAngleY: -7.5, "": 1, ParamBad: Number.NaN },
+                    },
+                },
+                empty: {
+                    id: "empty",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: { action: "character", operation: "setParams", characterId: "char-doll", params: {} },
+                },
+            }, ["row", "params", "empty"]),
+            sceneId: "scene-1",
+            characters: [PUPPET],
+            resolveAssetUrl: async assetId => `nlr://bundle/${assetId}/model.json`,
+        });
+
+        const setParams = compiled.actionIdBindings
+            .filter(binding => binding.blockId === "params")
+            .flatMap(binding => collectActionTree(binding.action, compiled.story))
+            .filter(action => action?.type === "puppet:setParam");
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(setParams.map(action => action?.contentNode?.getContent?.())).toEqual([["ParamAngleX", 12], ["ParamAngleY", -7.5]]);
+        // A row asking for nothing compiles to nothing, rather than to a statement the timeline draws.
+        expect(compiled.actionIdBindings.filter(binding => binding.blockId === "empty")).toEqual([]);
+    });
+
+    it("refuses a state channel on a character Studio draws itself", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                row: {
+                    id: "row",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: { action: "character", operation: "setMotion", characterId: "char-alice", puppetName: "run" },
+                },
+            }, ["row"]),
+            sceneId: "scene-1",
+            characters: [{ id: "char-alice", name: "Alice", appearance: EMPTY_APPEARANCE }],
+        });
+
+        expect(compiled.diagnostics.some(entry => /not drawn by a runtime/.test(entry.message))).toBe(true);
+    });
+
+    it("gives a puppet speaker the character-level dialog avatar", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(characterBlock("enter"), ["row"]),
+            sceneId: "scene-1",
+            characters: [{ ...PUPPET, defaultAvatarAssetId: "asset-avatar" }],
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // A puppet has no portrait to read a differential off, so the default is set directly.
+        expect([...compiled.avatarAssetIdByUrl]).toContainEqual(["nlr://asset-avatar", "asset-avatar"]);
+    });
+});
+
+/**
+ * Audio: the scene's own track, and the in/out points an author marked on the asset.
+ *
+ * The markers only reach playback through the `audioClips` table, so "the marker did nothing" is the
+ * failure these guard - and it is the failure that shipped before this table existed.
+ */
+describe("story audio", () => {
+    function bgmRow(id: string, assetId: string, extra: Record<string, unknown> = {}): Record<string, StoryBlock> {
+        return {
+            [id]: {
+                id,
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "audio", operation: "setBgm", assetId, ...extra } as StoryActionPayload,
+            },
+        };
+    }
+
+    it("plays the scene's configured music from its own init, with the marked loop region", async () => {
+        const document = baseDocument({ say: narrationBlock("say", "text-say", "Quiet.") }, ["say"]);
+        document.scenes["scene-1"].bgm = { assetId: "asset-theme", volume: 0.5, fadeMs: 1500 };
+        const calls: string[] = [];
+
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            audioClips: { "asset-theme": { inMs: 4200, outMs: 92500 } },
+            resolveAssetUrl: async (assetId, assetType) => {
+                calls.push(`${assetType}:${assetId}`);
+                return `nlr://${assetId}`;
+            },
+        });
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(calls).toEqual(["audio:asset-theme"]);
+        // Scene *config*, not a leading statement: the engine plays it during the scene's init, so it
+        // is already going when the first row runs and it survives a load into mid-scene.
+        const music = (compiled.scene as any).state.backgroundMusic;
+        expect(music.config.src).toBe("nlr://asset-theme");
+        expect(music.config.seek).toBe(4.2);
+        expect(music.config.endTime).toBe(92.5);
+        // Loop defaults on, which is also what makes the region a loop region rather than a hard stop.
+        expect(music.config.loop).toBe(true);
+        expect(music.state.volume).toBe(0.5);
+        expect((compiled.scene as any).config.backgroundMusicFade).toBe(1500);
+    });
+
+    it("leaves a scene with no configured music alone", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({ say: narrationBlock("say", "text-say", "Quiet.") }, ["say"]),
+            sceneId: "scene-1",
+        });
+
+        // Absent means "keep whatever is playing", which is how a story that switches music with
+        // /bgm rows has always behaved.
+        expect((compiled.scene as any).state.backgroundMusic).toBeNull();
+    });
+
+    it("folds the marked region into a /bgm row", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(bgmRow("music", "asset-theme", { fadeMs: 800 }), ["music"]),
+            sceneId: "scene-1",
+            audioClips: { "asset-theme": { inMs: 1000, outMs: 60000 } },
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(compiled.diagnostics).toEqual([]);
+        const sound = compiled.sceneElements?.["scene-1"].sounds.get("bgm");
+        expect((sound as any)?.config.seek).toBe(1);
+        expect((sound as any)?.config.endTime).toBe(60);
+    });
+
+    it("plays an unmarked clip whole", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument(bgmRow("music", "asset-theme"), ["music"]),
+            sceneId: "scene-1",
+            audioClips: { "asset-other": { inMs: 1000, outMs: 60000 } },
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        const sound = compiled.sceneElements?.["scene-1"].sounds.get("bgm");
+        expect((sound as any)?.config.seek).toBe(0);
+        // Present-but-undefined would read as "there is an out point here" to the engine's region check.
+        expect((sound as any)?.config.endTime).toBeUndefined();
+    });
+
+    it("trims a sound effect with the same markers", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                se: {
+                    id: "se",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: { action: "audio", operation: "playSound", objectName: "impact", assetId: "asset-hit" },
+                },
+            }, ["se"]),
+            sceneId: "scene-1",
+            audioClips: { "asset-hit": { inMs: 120, outMs: 500 } },
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // One region per asset, applied wherever the asset is played - asking the author to mark it
+        // again per row would be a second source of truth.
+        const sound = compiled.sceneElements?.["scene-1"].sounds.get("impact");
+        expect((sound as any)?.config.seek).toBe(0.12);
+        expect((sound as any)?.config.endTime).toBe(0.5);
+    });
+
+    it("lets the sound-control family address a scene's own music", async () => {
+        const document = baseDocument({
+            quieter: {
+                id: "quieter",
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "audio", operation: "setVolume", objectName: "bgm", volume: 0.3, fadeMs: 500 },
+            },
+        }, ["quieter"]);
+        document.scenes["scene-1"].bgm = { assetId: "asset-theme" };
+
+        const compiled = await compileStudioStoryToNlr({
+            document,
+            sceneId: "scene-1",
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        // The reserved name has to be pre-registered, or `/vol 0.5` answers "no background music is
+        // set" on the one scene that definitely has some - the whole point of configuring it.
+        expect(compiled.diagnostics).toEqual([]);
+        expect(compiled.sceneElements?.["scene-1"].sounds.get("bgm")).toBe(
+            (compiled.scene as any).state.backgroundMusic,
+        );
+    });
+
+    it("still warns when a control row addresses music no scene or row set", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                quieter: {
+                    id: "quieter",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: { action: "audio", operation: "setVolume", objectName: "bgm", volume: 0.3 },
+                },
+            }, ["quieter"]),
+            sceneId: "scene-1",
+        });
+
+        expect(compiled.diagnostics.some(entry => /No background music is set/.test(entry.message))).toBe(true);
+    });
+
+    /**
+     * Audio buses: which bus a row's clip is routed to, and what the clip carries with it.
+     *
+     * The failure these guard is the one the bus tree exists to end - a track that was an
+     * authoring-time multiplier folded into the clip, so the *player* could never move it. A track
+     * is a bus now: its id travels on `Sound.config.type`, the clip carries the author's own volume
+     * and nothing else, and every gain between the clip and the master output is applied live by the
+     * engine's gain graph. So "0.8 stays 0.8" is the assertion, and the 0.6 the bus holds is
+     * deliberately nowhere in the compiled output.
+     */
+    describe("audio buses", () => {
+        const AMBIENCE = { id: "t_amb", name: "Ambience", parentId: "bgm", volume: 0.6, loop: true };
+        // A root of the author's own, under none of the three seeded buses - the case that decides
+        // which factory (and therefore which engine slot check) a bus with no seeded root answers to.
+        const FIELD = { id: "t_field", name: "Field", parentId: null, volume: 0.8, loop: false };
+        const TRACKS = [...BUILTIN_AUDIO_TRACKS, AMBIENCE, FIELD];
+
+        function soundRow(id: string, name: string, assetId: string, extra: Record<string, unknown> = {}): StoryBlock {
+            return {
+                id,
+                kind: "action",
+                parentId: null,
+                childrenIds: [],
+                payload: { action: "audio", operation: "playSound", objectName: name, assetId, ...extra } as StoryActionPayload,
+            };
+        }
+
+        it("a track routes an ordinary sound row to its own bus and leaves the volume alone", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    rain: soundRow("rain", "rain", "asset-rain", { audioTrackId: "t_amb", volume: 0.8 }),
+                }, ["rain"]),
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            expect(compiled.diagnostics).toEqual([]);
+            const sound = compiled.sceneElements?.["scene-1"].sounds.get("rain") as any;
+            // The track's id IS the bus id - not the seeded bus it hangs under. Assert the id, not
+            // "bgm": collapsing to the root is what would take the player's Ambience slider away.
+            expect(sound.config.type).toBe("t_amb");
+            // 0.8, not 0.48. The bus's own 0.6 is applied live by the gain graph, so pre-multiplying
+            // it here would apply it twice AND freeze it where no slider can reach.
+            expect(sound.state.volume).toBeCloseTo(0.8, 5);
+            // Loop comes from the track when the row does not say - Ambience loops, SFX does not.
+            expect(sound.config.loop).toBe(true);
+        });
+
+        it("with no audioTracks at all, every row compiles exactly as it did before tracks existed", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    ...bgmRow("music", "asset-theme"),
+                    hit: soundRow("hit", "impact", "asset-hit"),
+                }, ["music", "hit"]),
+                sceneId: "scene-1",
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            expect(compiled.diagnostics).toEqual([]);
+            const elements = compiled.sceneElements?.["scene-1"];
+            expect((elements?.sounds.get("bgm") as any).config.type).toBe("bgm");
+            expect((elements?.sounds.get("bgm") as any).config.loop).toBe(true);
+            expect((elements?.sounds.get("impact") as any).config.type).toBe("sound");
+            expect((elements?.sounds.get("impact") as any).config.loop).toBe(false);
+        });
+
+        it("a dangling track id falls back to the built-in for the operation's own bus", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    hit: soundRow("hit", "impact", "asset-hit", { audioTrackId: "deleted-track" }),
+                }, ["hit"]),
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            // Deleting a track must not break a story that pointed at it - references are NOT
+            // rewritten, they resolve to the bus's built-in and go on making a sound.
+            expect(compiled.diagnostics).toEqual([]);
+            expect((compiled.sceneElements?.["scene-1"].sounds.get("impact") as any).config.type).toBe("sound");
+        });
+
+        it("a bus under a root of the author's own still carries its own id", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    wind: soundRow("wind", "wind", "asset-wind", { audioTrackId: "t_field" }),
+                }, ["wind"]),
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            // `t_field` hangs off master directly, so its chain passes through none of the three
+            // seeded buses. The clip is still routed to it - only the *factory* falls back, which
+            // decides nothing but which engine slot the resulting Sound may occupy.
+            expect(compiled.diagnostics).toEqual([]);
+            expect((compiled.sceneElements?.["scene-1"].sounds.get("wind") as any).config.type).toBe("t_field");
+        });
+
+        it("reports a second row that names a different track for a handle that already has one", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    first: soundRow("first", "rain", "asset-rain", { audioTrackId: "t_amb" }),
+                    second: soundRow("second", "rain", "asset-rain", { audioTrackId: "sfx" }),
+                }, ["first", "second"]),
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            // The handle is created once and holds the first row's bus, so the second row's track
+            // cannot be honoured. Two intents, one outcome - said out loud rather than dropped.
+            expect(compiled.diagnostics.some(entry => /already playing on the "Ambience" track/.test(entry.message))).toBe(true);
+            expect((compiled.sceneElements?.["scene-1"].sounds.get("rain") as any).config.type).toBe("t_amb");
+        });
+
+        it("a control row inherits the creating row's track rather than the fallback", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    rain: soundRow("rain", "rain", "asset-rain", { audioTrackId: "t_amb" }),
+                    quieter: {
+                        id: "quieter",
+                        kind: "action",
+                        parentId: null,
+                        childrenIds: [],
+                        payload: { action: "audio", operation: "setVolume", objectName: "rain", volume: 0.5 } as StoryActionPayload,
+                    },
+                }, ["rain", "quieter"]),
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            // No conflict: the row names no track, it inherits one. Complaining here would mark every
+            // /vol line in the story.
+            expect(compiled.diagnostics).toEqual([]);
+        });
+
+        it("a second /bgm answers from its own row, never from the music it replaces", async () => {
+            const compiled = await compileStudioStoryToNlr({
+                document: baseDocument({
+                    ...bgmRow("first", "asset-theme", { audioTrackId: "t_amb" }),
+                    ...bgmRow("second", "asset-other"),
+                }, ["first", "second"]),
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            // `setBgm` builds a NEW handle each time, so inheriting would make the second row mean
+            // something different from an identical row written into an empty scene - invisibly.
+            expect(compiled.diagnostics).toEqual([]);
+            const sound = compiled.sceneElements?.["scene-1"].sounds.get("bgm") as any;
+            expect(sound.config.src).toBe("nlr://asset-other");
+            expect(sound.state.volume).toBe(1);
+        });
+
+        it("the scene's own music takes its bus and loop from its track, and its fade from itself", async () => {
+            const document = baseDocument({ say: narrationBlock("say", "text-say", "Quiet.") }, ["say"]);
+            document.scenes["scene-1"].bgm = { assetId: "asset-theme", audioTrackId: "t_amb", volume: 0.5 };
+
+            const compiled = await compileStudioStoryToNlr({
+                document,
+                sceneId: "scene-1",
+                audioTracks: TRACKS,
+                resolveAssetUrl: async assetId => `nlr://${assetId}`,
+            });
+
+            const music = (compiled.scene as any).state.backgroundMusic;
+            expect(music.config.type).toBe("t_amb");
+            expect(music.state.volume).toBeCloseTo(0.5, 5);
+            expect(music.config.loop).toBe(true);
+            // A fade belongs to the moment. The scene names none, so the music cuts in - which is
+            // what it did before a track could carry one to fill the field in unasked.
+            expect((compiled.scene as any).config.backgroundMusicFade).toBe(0);
+        });
+
+        /**
+         * Per-character voice: the case the bus tree exists for.
+         *
+         * A player turning Alice down has to reach a bus that only Alice's lines are on, so what is
+         * asserted here is the routing - `type`, on both voice paths the compiler has.
+         */
+        describe("per-character voice", () => {
+            const ALICE_BUS = { id: "t_alice", name: "Alice", parentId: "voice", volume: 1, loop: false };
+            const VOICE_TRACKS = [...BUILTIN_AUDIO_TRACKS, ALICE_BUS];
+
+            function speaker(voiceTrackId?: string): DevModeCharacterSummary {
+                return {
+                    id: "char-alice",
+                    name: "Alice",
+                    appearance: { kind: "preset", poses: [], defaultPoseId: null },
+                    ...(voiceTrackId ? { voiceTrackId } : {}),
+                };
+            }
+
+            function voiceLine(voiceAssetId?: string): Record<string, StoryBlock> {
+                return {
+                    say: {
+                        id: "say",
+                        kind: "nodeAction",
+                        parentId: null,
+                        childrenIds: [],
+                        payload: {
+                            action: "dialogue",
+                            characterId: "char-alice",
+                            text: { textId: "text-say", value: "Hello.", role: "dialogue" },
+                            ...(voiceAssetId ? { voiceAssetId } : {}),
+                        },
+                    } as StoryBlock,
+                };
+            }
+
+            const VOICE_BUNDLE = {
+                voicedLocales: [{ code: "ja", displayName: "日本語" }],
+                tables: { ja: { "text-say": "asset-ja-say" } },
+                getVoiceLocale: () => "ja",
+            };
+
+            /** The compiled say's inline voice `Sound`; its `config.type` is the bus it was routed to. */
+            function inlineVoice(compiled: Awaited<ReturnType<typeof compileStudioStoryToNlr>>): any {
+                const binding = compiled.actionIdBindings.find(entry => entry.blockId === "say");
+                const content = (binding!.action as any).contentNode?.getContent?.();
+                const sentence = Array.isArray(content) ? content.find((item: any) => item?.text) : content;
+                return sentence?.config?.voice;
+            }
+
+            it("routes an inline per-line take to the speaker's own bus", async () => {
+                const compiled = await compileStudioStoryToNlr({
+                    document: baseDocument(voiceLine("asset-voice"), ["say"]),
+                    sceneId: "scene-1",
+                    characters: [speaker("t_alice")],
+                    audioTracks: VOICE_TRACKS,
+                    resolveAssetUrl: async assetId => `nlr://${assetId}`,
+                });
+
+                expect(inlineVoice(compiled)?.config?.type).toBe("t_alice");
+            });
+
+            it("routes the voice module's id-keyed take to the same bus", async () => {
+                const compiled = await compileStudioStoryToNlr({
+                    document: baseDocument(voiceLine(), ["say"]),
+                    sceneId: "scene-1",
+                    characters: [speaker("t_alice")],
+                    audioTracks: VOICE_TRACKS,
+                    voice: VOICE_BUNDLE,
+                    resolveAssetUrl: async assetId => `nlr://${assetId}`,
+                });
+
+                // The voice module is the pipeline a voiced game actually ships, so routing that
+                // only reached the inline fallback above would be a feature nobody could use.
+                const take = (compiled.scenes["scene-1"] as any).config?.voices?.["text-say"];
+                expect(take?.config?.type).toBe("t_alice");
+            });
+
+            it("an unset character stays on `voice`, and the voice map stays a bare URL", async () => {
+                const compiled = await compileStudioStoryToNlr({
+                    document: baseDocument(voiceLine("asset-voice"), ["say"]),
+                    sceneId: "scene-1",
+                    characters: [speaker()],
+                    audioTracks: VOICE_TRACKS,
+                    voice: VOICE_BUNDLE,
+                    resolveAssetUrl: async assetId => `nlr://${assetId}`,
+                });
+
+                expect(inlineVoice(compiled)?.config?.type).toBe("voice");
+                // A string, byte-identical to the table this compiler produced before buses existed.
+                expect((compiled.scenes["scene-1"] as any).config?.voices?.["text-say"]).toBe("nlr://asset-ja-say");
+            });
+
+            it("a character pointed at a deleted bus falls back to `voice` rather than going silent", async () => {
+                const compiled = await compileStudioStoryToNlr({
+                    document: baseDocument(voiceLine("asset-voice"), ["say"]),
+                    sceneId: "scene-1",
+                    characters: [speaker("t_gone")],
+                    audioTracks: VOICE_TRACKS,
+                    resolveAssetUrl: async assetId => `nlr://${assetId}`,
+                });
+
+                expect(compiled.diagnostics).toEqual([]);
+                expect(inlineVoice(compiled)?.config?.type).toBe("voice");
+            });
+
+            it("refuses a bus that is not beneath `voice`, rather than failing the whole compile", async () => {
+                // Reachable by re-parenting a bus in Project → Audio after a character was pointed at
+                // it; the character editor offers nothing else. It matters because the engine THROWS
+                // on a voice clip outside the voice subtree, and it throws while constructing the
+                // Scene - so honouring the stale id would take the project down, not one line.
+                const strayed = [
+                    ...BUILTIN_AUDIO_TRACKS,
+                    { id: "t_alice", name: "Alice", parentId: "bgm", volume: 1, loop: false },
+                ];
+                const compiled = await compileStudioStoryToNlr({
+                    document: baseDocument(voiceLine("asset-voice"), ["say"]),
+                    sceneId: "scene-1",
+                    characters: [speaker("t_alice")],
+                    audioTracks: strayed,
+                    voice: VOICE_BUNDLE,
+                    resolveAssetUrl: async assetId => `nlr://${assetId}`,
+                });
+
+                expect(compiled.diagnostics).toEqual([]);
+                expect(inlineVoice(compiled)?.config?.type).toBe("voice");
+                expect((compiled.scenes["scene-1"] as any).config?.voices?.["text-say"]).toBe("nlr://asset-ja-say");
+            });
+        });
+    });
+
+    it("compiles /seek on a sound as a play-head move in seconds", async () => {
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                ...bgmRow("music", "asset-theme"),
+                jump: {
+                    id: "jump",
+                    kind: "action",
+                    parentId: null,
+                    childrenIds: [],
+                    payload: { action: "audio", operation: "seekSound", objectName: "bgm", timeMs: 30000 },
+                },
+            }, ["music", "jump"]),
+            sceneId: "scene-1",
+            resolveAssetUrl: async assetId => `nlr://${assetId}`,
+        });
+
+        expect(compiled.diagnostics).toEqual([]);
+        expect(compiled.actionIdBindings.map(binding => binding.blockId)).toEqual(["music", "jump"]);
+    });
+});
+
+/**
+ * `/repeat until` — the seam where a Studio word and an engine word mean opposite things.
+ *
+ * `until` is a STOP condition; `Control.whileLoop` takes a CONTINUE condition. Everything here is
+ * about the compiler doing that inversion, and about what happens when the condition never comes
+ * true — which, in a language whose conditions cannot have side effects, is a hang with no error.
+ */
+describe("repeat until", () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    /** `gold >= 100` over the scene declaration `baseDocument` already carries. */
+    const GOLD_AT_LEAST_100: StoryConditionRef = {
+        kind: "expression",
+        expression: {
+            source: "gold >= 100",
+            ast: {
+                kind: "binary",
+                op: ">=",
+                left: { kind: "var", target: { scope: "scene", variableId: "gold" }, name: "gold" },
+                right: { kind: "literal", value: 100 },
+            },
+        },
+    };
+
+    /** A ScriptCtx stub whose only job is to answer what `gold` currently is. */
+    const ctxWithGold = (gold: number) => ({
+        storable: { getNamespace: () => ({ get: () => gold }) },
+    }) as never;
+
+    async function compileLoop(until: StoryConditionRef | undefined, extra: Record<string, StoryBlock> = {}) {
+        const spy = vi.spyOn(Control, "whileLoop");
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                loop: { id: "loop", kind: "control", parentId: null, childrenIds: ["body"], payload: { control: "repeat", until } },
+                body: narrationBlock("body", "text-body", "Again"),
+                ...extra,
+            }, ["loop"]),
+            sceneId: "scene-1",
+        });
+        return { compiled, spy };
+    }
+
+    it("compiles to whileLoop with the condition NEGATED", async () => {
+        const { compiled, spy } = await compileLoop(GOLD_AT_LEAST_100);
+        expect(compiled.diagnostics).toEqual([]);
+        expect(spy).toHaveBeenCalledTimes(1);
+
+        const condition = spy.mock.calls[0][0] as (ctx: never) => boolean;
+        // The whole inversion, in two lines: `until` false means keep going, `until` true means stop.
+        expect(condition(ctxWithGold(0))).toBe(true);
+        expect(condition(ctxWithGold(100))).toBe(false);
+    });
+
+    it("stops at the iteration ceiling when the condition never becomes true", async () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        const { spy } = await compileLoop(GOLD_AT_LEAST_100);
+        const condition = spy.mock.calls[0][0] as (ctx: never) => boolean;
+
+        // `gold` never reaches 100, so nothing but the ceiling can end this.
+        for (let i = 0; i < STORY_WHILE_LOOP_MAX_ITERATIONS; i += 1) {
+            expect(condition(ctxWithGold(0))).toBe(true);
+        }
+        expect(condition(ctxWithGold(0))).toBe(false);
+        expect(warn).toHaveBeenCalledTimes(1);
+
+        // The tally resets on exit, not on entry - a loop nested inside another must not spend one
+        // shared budget across every outer pass and cut the later ones short.
+        expect(condition(ctxWithGold(0))).toBe(true);
+    });
+
+    it("refuses a loop whose condition cannot resolve, rather than emitting one that never ends", async () => {
+        const { compiled, spy } = await compileLoop({
+            kind: "expression",
+            // `nope` is not declared anywhere, so the expression is unevaluable. For an `/if` that is
+            // a branch that tests false; for a stop condition it is a loop with no way out.
+            expression: { source: "nope", ast: { kind: "var", target: { scope: "scene", variableId: "nope" }, name: "nope" } },
+        });
+        expect(spy).not.toHaveBeenCalled();
+        expect(compiled.diagnostics.some(d => d.level === "error" && d.blockId === "loop")).toBe(true);
+    });
+
+    it("keeps the counted form on a repeat with no until", async () => {
+        const spy = vi.spyOn(Control, "whileLoop");
+        const compiled = await compileStudioStoryToNlr({
+            document: baseDocument({
+                loop: { id: "loop", kind: "control", parentId: null, childrenIds: ["body"], payload: { control: "repeat", times: 3 } },
+                body: narrationBlock("body", "text-body", "Again"),
+            }, ["loop"]),
+            sceneId: "scene-1",
+        });
+        expect(compiled.diagnostics).toEqual([]);
+        expect(spy).not.toHaveBeenCalled();
+    });
+});
+
+/** `/break` — legal inside a loop, an authoring error outside one. */
+describe("break", () => {
+    it("emits inside a repeat body and faults outside one", async () => {
+        const inside = await compileStudioStoryToNlr({
+            document: baseDocument({
+                loop: { id: "loop", kind: "control", parentId: null, childrenIds: ["brk"], payload: { control: "repeat", times: 3 } },
+                brk: { id: "brk", kind: "control", parentId: "loop", childrenIds: [], payload: { control: "break" } },
+            }, ["loop"]),
+            sceneId: "scene-1",
+        });
+        expect(inside.diagnostics).toEqual([]);
+        expect(inside.actionIdBindings.map(binding => binding.blockId)).toContain("brk");
+
+        const outside = await compileStudioStoryToNlr({
+            document: baseDocument({
+                brk: { id: "brk", kind: "control", parentId: null, childrenIds: [], payload: { control: "break" } },
+            }, ["brk"]),
+            sceneId: "scene-1",
+        });
+        // An error, not a warning: the engine's own answer to a stray breakLoop arrives at play time,
+        // on the player's screen, so the production build has to refuse it here.
+        expect(outside.diagnostics).toEqual([
+            { level: "error", blockId: "brk", message: "Break is not inside a repeat group; there is no loop for it to leave." },
+        ]);
     });
 });

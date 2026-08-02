@@ -21,6 +21,7 @@ import {
     endEditorTabDrag,
 } from "@/apps/workspace/dnd/editorTabDragContract";
 import { WorkspacePanelErrorBoundary } from "../WorkspacePanelErrorBoundary";
+import { useWorkspaceReloadGeneration } from "@/lib/workspace/hooks/useWorkspaceReloadGeneration";
 import { useTranslation } from "@/lib/i18n";
 
 /** px of breathing room left beside the active tab when it is scrolled into view. */
@@ -53,6 +54,10 @@ export function EditorGroup({ group }: EditorGroupProps) {
     const activeTab = group.tabs.find((tab) => tab.id === group.focus);
 
     const maxActiveEditors = useMaxActiveEditors();
+    // Part of every mounted tab's key. A working-tree reload replaces the documents under these tabs,
+    // so a tab whose scene/graph/asset is gone has to re-resolve rather than keep rendering what it
+    // loaded before; see useWorkspaceReloadGeneration.
+    const reloadGeneration = useWorkspaceReloadGeneration(context);
 
     // Keep-alive: keep up to `maxActiveEditors` most-recently-active tabs mounted (hidden with
     // display:none) so their DOM scroll position, focus, and in-memory state survive a tab switch
@@ -373,6 +378,8 @@ export function EditorGroup({ group }: EditorGroupProps) {
     // Close shortcut: tab strip closes multi-selection (or active if none selected)
     useKeybinding({
         id: `editor-group-${group.id}-close-tabs-strip`,
+        // Registration is per group; the catalog id is what the palette and any rebind key on.
+        catalogId: "editor.close-selected-tabs",
         key: closeTabShortcut,
         description: "Close selected editor tabs",
         handler: handleCloseTabStripSelection,
@@ -383,6 +390,7 @@ export function EditorGroup({ group }: EditorGroupProps) {
     // Close shortcut: editor body closes active tab only
     useKeybinding({
         id: `editor-group-${group.id}-close-tab-editor-body`,
+        catalogId: "editor.close-active-tab",
         key: closeTabShortcut,
         description: "Close active editor tab",
         handler: handleCloseActiveTab,
@@ -493,7 +501,7 @@ export function EditorGroup({ group }: EditorGroupProps) {
                                             type="button"
                                             onClick={(e) => handleCloseTab(tab.id, e)}
                                             className={`
-                                                w-4 h-4 rounded-md flex items-center justify-center transition-colors
+                                                w-4 h-4 cursor-default rounded-md flex items-center justify-center transition-colors
                                                 ${
                                                     isActive
                                                         ? "hover:bg-fill-strong"
@@ -514,7 +522,7 @@ export function EditorGroup({ group }: EditorGroupProps) {
                                 e.stopPropagation();
                                 handleNewTab();
                             }}
-                            className="flex items-center justify-center w-9 h-9 flex-shrink-0 text-fg-subtle hover:text-fg hover:bg-surface transition-colors"
+                            className="flex cursor-default items-center justify-center w-9 h-9 flex-shrink-0 text-fg-subtle hover:text-fg hover:bg-surface transition-colors"
                             aria-label={t("workspace.shell.newTab")}
                             title={t("workspace.shell.newTab")}
                         >
@@ -548,7 +556,7 @@ export function EditorGroup({ group }: EditorGroupProps) {
                     const isActive = tab.id === group.focus;
                     return (
                         <div
-                            key={tab.id}
+                            key={`${tab.id}:${reloadGeneration}`}
                             className="h-full w-full"
                             style={{ display: isActive ? undefined : "none" }}
                             aria-hidden={isActive ? undefined : true}

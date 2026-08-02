@@ -17,6 +17,7 @@ import {
     type PluginCleanup,
     type PluginMessageBundle,
     type PluginTranslator,
+    type PluginVoiceUnitEntry,
 } from "@/plugin";
 import type { BlueprintNodeDef } from "@/lib/ui-editor/blueprint-nodes/types";
 import type {
@@ -29,12 +30,20 @@ import { isActionMenuAction, isActionMenuSeparator } from "@/apps/workspace/comp
 import type { ActionGroup, ActionMenuItem } from "@/apps/workspace/registry/types";
 import { Services, type WorkspaceContext } from "@/lib/workspace/services/services";
 import { StoryService } from "@/lib/workspace/services/story/StoryService";
+import { VoiceService } from "@/lib/workspace/services/voice/VoiceService";
+import { CharacterService } from "@/lib/workspace/services/core/CharacterService";
+import { extractVoiceableRows } from "@/lib/workspace/services/voice/voiceModel";
+import { listSceneIdsInDocumentOrder } from "@shared/types/story/order";
 import { UIService } from "@/lib/workspace/services/core/UIService";
 import { AssetsService } from "@/lib/workspace/services/core/AssetsService";
 import { ServiceAssetsService } from "@/lib/workspace/services/core/ServiceAssetsService";
+import { WorkspaceFreezeService } from "@/lib/workspace/services/core/WorkspaceFreezeService";
+import { WorkspaceReloadService } from "@/lib/workspace/services/core/WorkspaceReloadService";
 import { BlueprintNodeCatalogService } from "@/lib/workspace/services/ui-editor/BlueprintNodeCatalogService";
 import { ProjectDependencyService } from "@/lib/workspace/services/core/ProjectDependencyService";
 import { widgetModuleRegistry } from "@/lib/ui-editor/widget-modules/registryInstance";
+import { testRegistry } from "@/lib/testing/registry";
+import { TEST_PROTOCOL_VERSION } from "@/lib/testing/types";
 import type { WorkspacePluginDescriptor } from "@shared/types/plugins";
 import { FsRejectErrorCode } from "@shared/types/os";
 import { pluginStoreNamespace } from "@shared/utils/pluginStorage";
@@ -266,6 +275,22 @@ function assertDeclaredWidget(descriptor: WorkspacePluginDescriptor, type: strin
 }
 
 /**
+ * Test registrations must match `contributes.tests` for a reason the other two
+ * do not share: the manifest is the only thing that can say what a plugin checks
+ * *before its code runs*. The Launcher lists a plugin's tests from the manifest
+ * alone, so a test that exists only at registration time is one the author is
+ * never told about until they have already installed and loaded the plugin.
+ */
+function assertDeclaredTest(descriptor: WorkspacePluginDescriptor, id: string): void {
+    if (!descriptor.manifest.contributes.tests.includes(id)) {
+        throw new Error(
+            `Test id is not declared in manifest contributes.tests: ${id}. ` +
+            "Declare it so Studio can list what this plugin checks before loading it.",
+        );
+    }
+}
+
+/**
  * Build the `game` handed to a plugin node's execute while it runs in the editor.
  *
  * Studio is an environment that backs nothing. Game shells each pass the
@@ -398,6 +423,8 @@ export function createPluginApp(
     const storage = ctx.services.get<ServiceAssetsService>(Services.ServiceAssets);
     const blueprintNodes = ctx.services.get<BlueprintNodeCatalogService>(Services.BlueprintNodeCatalog);
     const story = ctx.services.get<StoryService>(Services.Story);
+    const freeze = ctx.services.get<WorkspaceFreezeService>(Services.WorkspaceFreeze);
+    const workspaceReload = ctx.services.get<WorkspaceReloadService>(Services.WorkspaceReload);
     // One per plugin, shared by every node it registers - the runtime loader
     // hands a node's execute the same `game` object `setup(app)` received.
     const nodeGame = createEditorRuntimePluginGame(descriptor);
@@ -492,6 +519,24 @@ export function createPluginApp(
                     }
                 },
             },
+            workspace: {
+                get frozen() {
+                    return freeze.isFrozen();
+                },
+                get freezeReason() {
+                    return freeze.getReason()?.kind ?? null;
+                },
+                onFreezeChange: listener => trackReturn(
+                    freeze.onChanged(reason => listener(reason !== null, reason?.kind ?? null)),
+                ),
+                // Keyed by plugin id, so a plugin that re-registers replaces its own reader rather
+                // than stacking a second one that reads into a store nobody owns any more.
+                registerReloader: reload => trackReturn(workspaceReload.registerReloader({
+                    id: `plugin:${descriptor.plugin.id}`,
+                    label: descriptor.manifest.name || descriptor.plugin.id,
+                    reload,
+                })),
+            },
             i18n: {
                 get locale() {
                     return i18nStore.getLocale();
@@ -511,6 +556,51 @@ export function createPluginApp(
                 formatDate: (value, options) => i18nStore.getTranslator().formatDate(value, options),
                 formatList: (items, options) => i18nStore.getTranslator().formatList(items, options),
                 createTranslator: bundle => createPluginTranslator(bundle),
+            },
+            tests: {
+                protocolVersion: TEST_PROTOCOL_VERSION,
+                register: definition => {
+                    assertOwnedId(descriptor.plugin.id, definition.id, "test");
+                    assertDeclaredTest(descriptor, definition.id);
+                    // `ownerPluginId` is taken from the descriptor, never from the definition:
+                    // a plugin must not be able to attribute its test to somebody else.
+                    return trackReturn(testRegistry.register(definition, {
+                        ownerPluginId: descriptor.plugin.id,
+                        replaceExisting: true,
+                    }));
+                },
+                registerMany: definitions => {
+                    // Validate the whole batch before registering any of it, so a typo in the
+                    // last definition does not leave the first half installed.
+                    for (const definition of definitions) {
+                        assertOwnedId(descriptor.plugin.id, definition.id, "test");
+                        assertDeclaredTest(descriptor, definition.id);
+                    }
+                    return combine(definitions.map(definition => trackReturn(
+                        testRegistry.register(definition, {
+                            ownerPluginId: descriptor.plugin.id,
+                            replaceExisting: true,
+                        }),
+                    )));
+                },
+            },
+            textEditor: {
+                // Purely imperative, exactly like `ui.panels`: no manifest `contributes` key
+                // backs these. Nothing outside the open editor session needs to know a preview
+                // exists, so a static declaration would be bookkeeping with no reader - and it
+                // would have to be mirrored into the out-of-repo plugin registry's schema.
+                registerLanguage: def => {
+                    assertOwnedId(descriptor.plugin.id, def.id, "text editor language");
+                    return trackReturn(ui.textEditor.registerLanguage(def));
+                },
+                registerPreview: def => {
+                    assertOwnedId(descriptor.plugin.id, def.id, "text editor preview");
+                    return trackReturn(ui.textEditor.registerPreview(def));
+                },
+                registerAction: def => {
+                    assertOwnedId(descriptor.plugin.id, def.id, "text editor action");
+                    return trackReturn(ui.textEditor.registerAction(def));
+                },
             },
             ui: {
                 panels: {
@@ -593,6 +683,25 @@ export function createPluginApp(
                 has: type => widgetModuleRegistry.has(type),
             },
             story: {
+                listStories: () => story.listStories().map(entry => ({
+                    id: entry.id,
+                    name: entry.name,
+                })),
+                listScenes: async storyId => {
+                    const id = storyId.trim();
+                    if (!id) {
+                        return [];
+                    }
+                    // A story the author has not opened yet is not in memory;
+                    // load it rather than reporting it as having no scenes.
+                    const document = await story.loadStory(id);
+                    return listSceneIdsInDocumentOrder(document).flatMap(sceneId => {
+                        const scene = document.scenes[sceneId];
+                        return scene
+                            ? [{ id: scene.id, name: scene.name || scene.runtimeName || scene.id, storyId: id }]
+                            : [];
+                    });
+                },
                 actions: {
                     register: registration => {
                         assertOwnedId(descriptor.plugin.id, registration.id ?? "", "story action");
@@ -602,6 +711,64 @@ export function createPluginApp(
                         assertOwnedId(descriptor.plugin.id, registration.id ?? "", "story action");
                         return trackReturn(story.registerPluginAction(registration));
                     })),
+                },
+            },
+            voice: {
+                /**
+                 * Every recorded take, joined to the line it voices so the
+                 * author recognises it by text rather than by unit id.
+                 *
+                 * A project with no voice configured yields an empty list, not
+                 * an error: "no voice yet" is a normal state for a plugin panel
+                 * offering to curate it.
+                 */
+                listUnits: async localeCode => {
+                    const voice = ctx.services.get<VoiceService>(Services.Voice);
+                    const locales = voice.getConfiguration().voicedLocales;
+                    const wanted = localeCode?.trim()
+                        ? locales.filter(entry => entry.code === localeCode.trim())
+                        : locales;
+                    if (wanted.length === 0) {
+                        return [];
+                    }
+                    // Line text lives in the story documents, keyed by the same
+                    // unit id the voice table uses.
+                    const characters = ctx.services.get<CharacterService>(Services.Character);
+                    // The row carries a character *id*; a plugin panel showing a
+                    // UUID where a speaker's name belongs is unusable, so it is
+                    // resolved here and falls back to the id only if the
+                    // character was deleted.
+                    const speakerName = (characterId: string | undefined): string | null => {
+                        if (!characterId) {
+                            return null;
+                        }
+                        return characters.getCharacter(characterId)?.profile.getName() || characterId;
+                    };
+                    const rowsByUnitId = new Map<string, { text: string; character: string | null }>();
+                    for (const entry of story.listStories()) {
+                        const document = await story.loadStory(entry.id);
+                        for (const row of extractVoiceableRows(document)) {
+                            rowsByUnitId.set(row.unitId, {
+                                text: row.sourceText,
+                                character: speakerName(row.characterId),
+                            });
+                        }
+                    }
+                    const units: PluginVoiceUnitEntry[] = [];
+                    for (const locale of wanted) {
+                        const document = await voice.loadDocument(locale.code);
+                        for (const [unitId, unit] of Object.entries(document.units)) {
+                            const line = rowsByUnitId.get(unitId);
+                            units.push({
+                                unitId,
+                                locale: locale.code,
+                                text: line?.text ?? "",
+                                character: line?.character ?? null,
+                                durationSec: unit.duration ?? null,
+                            });
+                        }
+                    }
+                    return units;
                 },
             },
             blueprintNodes: {

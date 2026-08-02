@@ -1,4 +1,4 @@
-import type { StoryCommandStageObjectKind, StoryCommandTargetKind } from "./storyCommandValues";
+import type { StoryCommandStageObjectKind, StoryCommandTargetKind, StoryPuppetChannel } from "./storyCommandValues";
 
 /**
  * The grammar vocabulary of the story editor's slash command line: what a param IS, independent of
@@ -44,7 +44,43 @@ export type StoryCommandParamType =
      * The dependency may resolve to a `character` value or to a `target` value of character type.
      */
     | { kind: "characterForm"; dependsOn: string }
+    /**
+     * One state channel of a puppet-kind character, named by the model its backend loaded:
+     * `/motion Doll run`, `/skin Doll winter`, `/face Doll smile`.
+     *
+     * Free text by construction, not by concession. A puppet has no authoring-time differentials —
+     * what it can do is decided by a file Studio does not parse — so there is nothing in the project
+     * to resolve a name against and nothing that renaming could invalidate. `dependsOn` still names
+     * the owner param, because *whether* this branch applies is a property of the character: it
+     * declines any character Studio draws itself, which is what lets `/face` carry the same slot for
+     * all three appearance kinds.
+     *
+     * `channel` exists so the candidate list can be fed later from the live model
+     * (`PuppetInstance.describe` enumerates motions, expressions and skins separately) without the
+     * spec, the payload or the stored row changing shape.
+     */
+    | { kind: "puppetName"; channel: StoryPuppetChannel; dependsOn: string }
+    /**
+     * One numeric parameter of a puppet-kind character's model, by id: `/param Doll ParamAngleX 12`.
+     *
+     * The fourth thing `PuppetInstance.describe()` reports, and the only free channel with a *shape* -
+     * an id plus bounds plus a default. That shape is why this has a type of its own rather than being
+     * free text: the ids can be listed, and a value can be checked against the range the model gave.
+     *
+     * Still free-valued, for the same reason `puppetName` is: a model nobody could ask reports no ids,
+     * and a project written where the runtime is installed must stay editable where it is not.
+     */
+    | { kind: "puppetParam"; dependsOn: string }
     | { kind: "scene" }
+    /**
+     * A project audio track, by name: the `Ambience` in `/sound rain track=Ambience`.
+     *
+     * Must resolve. A name matching no track would compile - `resolveAudioTrack` always answers - but
+     * it would answer with the built-in for the row's bus, i.e. a *different mix* from the one the
+     * author wrote down, and silently. Nothing else in this grammar tolerates that, and the failure
+     * mode here is exactly the invisible multiplication the track model exists to end.
+     */
+    | { kind: "audioTrack" }
     /**
      * A `label` row declared in the CURRENT scene - what `/goto` addresses. Scene-scoped by
      * construction (the engine matches within a scene), so the candidates come from the same scan
@@ -209,7 +245,7 @@ export function freeTargetKind(type: Extract<StoryCommandParamType, { kind: "tar
 
 /** Whether a param's candidates can only be listed once another param has resolved, and which one. */
 export function dependsOnParam(type: StoryCommandParamType): string | null {
-    if (type.kind === "characterForm" || type.kind === "content") {
+    if (type.kind === "characterForm" || type.kind === "content" || type.kind === "puppetName" || type.kind === "puppetParam") {
         return type.dependsOn;
     }
     return null;
@@ -240,6 +276,12 @@ export function allowsFreeValue(type: StoryCommandParamType): boolean {
         case "literal":
         // A constant is whatever scalar the author types; nothing to fail to resolve against.
         case "constant":
+        // A model's own vocabulary is not in the project, so a name here can only ever be free text.
+        // What CAN fail is the character: `/motion Alice run` is reported on the character slot by the
+        // spec's `validate`, which is where a cross-param fact belongs.
+        case "puppetName":
+        // A param id is the model's too, and a model nobody could ask lists none of them.
+        case "puppetParam":
         case "text":
             return true;
         // A free-typed name can only stand where the kind is knowable without the stage answering -
@@ -249,6 +291,7 @@ export function allowsFreeValue(type: StoryCommandParamType): boolean {
             return freeTargetKind(type) !== null;
         case "asset":
         case "scene":
+        case "audioTrack":
         case "variable":
         case "label":
         case "characterForm":

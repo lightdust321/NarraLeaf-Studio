@@ -8,7 +8,7 @@ import {
     type ReactNode,
 } from "react";
 import { Handle, Position, useReactFlow, type NodeProps } from "@xyflow/react";
-import { Image as ImageIcon, Keyboard as KeyboardIcon, Link2, Minus, Plus, X } from "lucide-react";
+import { Image as ImageIcon, Keyboard as KeyboardIcon, Link2, Minus, Music, Plus, X } from "lucide-react";
 import type { BlueprintNodeEditorCatalogEntry } from "@/lib/ui-editor/behavior-graph/nodeEditorCatalog";
 import {
     BLUEPRINT_NODE_PARAM_DISPLAYABLE_ANIMATION_FROM_EXPLICIT,
@@ -44,6 +44,7 @@ import {
     normalizeBlueprintImageAssetValue,
     type BlueprintImageAsset,
 } from "@shared/types/blueprint/valueTypes";
+import { normalizeAudioClipRegion } from "@shared/types/audio";
 import { AssetSelector } from "@/apps/workspace/modules/assets/components/AssetSelector";
 import { AssetType } from "@/lib/workspace/services/assets/assetTypes";
 import type { Asset } from "@/lib/workspace/services/assets/types";
@@ -53,6 +54,7 @@ import { AssetsService } from "@/lib/workspace/services/core/AssetsService";
 import { Services } from "@/lib/workspace/services/services";
 import { ButtonCursorSelect } from "@/lib/ui-editor/widget-modules/shared/appearance/editors/ButtonCursorSelect";
 import { useTranslation, type UseTranslation } from "@/lib/i18n";
+import { useFreezeGuard } from "@/apps/workspace/components/ui/freezeGuard";
 import {
     resolveBlueprintCategoryLabel,
     resolveBlueprintLabel,
@@ -167,6 +169,100 @@ function useImageAssetDisplayName(assetId: string | null): string | null {
         const assetsService = context.services.get<AssetsService>(Services.Assets);
         return assetsService.getAssets()[AssetType.Image]?.[assetId]?.name ?? null;
     }, [assetId, context]);
+}
+
+/**
+ * Audio has no thumbnail, so its picker is a name row rather than the image
+ * card below. Stores a bare asset-id string: unlike images there is no existing
+ * envelope wire format for audio to match.
+ */
+function AudioAssetPickerRow({
+    value,
+    onChange,
+    disabled = false,
+}: {
+    value: unknown;
+    onChange?: (assetId: string | null) => void;
+    disabled?: boolean;
+}) {
+    const { t } = useTranslation();
+    const assetId = typeof value === "string" && value.trim() ? value.trim() : null;
+    const [selectorOpen, setSelectorOpen] = useState(false);
+    const anchorRef = useRef<HTMLButtonElement | null>(null);
+    let context: ReturnType<typeof useWorkspace>["context"] | null = null;
+    try {
+        context = useWorkspace().context;
+    } catch {
+        context = null;
+    }
+    const asset = useMemo(() => {
+        if (!assetId || !context) {
+            return null;
+        }
+        return context.services.get<AssetsService>(Services.Assets).getAssets()[AssetType.Audio]?.[assetId] ?? null;
+    }, [assetId, context]);
+    const assetName = asset?.name ?? null;
+    // Whether the author marked in/out points on this clip decides whether Loop loops the body or
+    // the whole file - and it is decided somewhere else entirely (the asset manager's audio preview),
+    // so the node has to say which it is.
+    const marked = normalizeAudioClipRegion(asset?.extras) !== null;
+
+    return (
+        <div
+            className="nodrag min-w-0"
+            onMouseDown={stopFlowNodePointerBubble}
+            onPointerDown={stopFlowNodePointerBubble}
+        >
+            <button
+                ref={anchorRef}
+                type="button"
+                disabled={disabled}
+                title={assetName ?? undefined}
+                className={`flex w-full min-w-0 items-center gap-1.5 rounded-md border border-edge bg-surface px-2 py-1 text-left text-2xs ${
+                    disabled ? "cursor-default opacity-80" : "hover:border-primary/35 hover:bg-fill-subtle"
+                }`}
+                onClick={() => setSelectorOpen(true)}
+            >
+                <Music size={11} className="shrink-0 text-fg-subtle" />
+                <span className={`min-w-0 flex-1 truncate ${assetId ? "text-fg" : "text-fg-subtle"}`}>
+                    {assetId
+                        ? assetName ?? t("blueprint.image.missing")
+                        : t("blueprint.image.select")}
+                </span>
+                {marked && (
+                    <span className="shrink-0 rounded-md bg-fill-subtle px-1 text-2xs text-fg-subtle">
+                        {t("blueprint.audio.marked")}
+                    </span>
+                )}
+                {assetId && !disabled && (
+                    <span
+                        role="button"
+                        tabIndex={-1}
+                        aria-label={t("common.clear")}
+                        className="shrink-0 text-fg-subtle hover:text-danger"
+                        onClick={event => {
+                            event.stopPropagation();
+                            onChange?.(null);
+                        }}
+                    >
+                        <X size={10} />
+                    </span>
+                )}
+            </button>
+            <AssetSelector
+                visible={selectorOpen}
+                assetType={AssetType.Audio}
+                multiple={false}
+                anchorRef={anchorRef}
+                selectedIds={assetId ? [assetId] : []}
+                onClose={() => setSelectorOpen(false)}
+                onConfirm={assets => {
+                    onChange?.(assets[0]?.id ?? null);
+                    setSelectorOpen(false);
+                }}
+            />
+        </div>
+    );
 }
 
 function ImageAssetPickerCard({
@@ -1263,6 +1359,8 @@ function InspectorParamOnCard({
                 <BlueprintColorValueControl value={raw} onChange={v => onPatchNodeParam(nodeId, spec.key, v)} />
             ) : spec.kind === "imageAsset" ? (
                 <ImageAssetPickerCard value={raw} onChange={v => onPatchNodeParam(nodeId, spec.key, v)} />
+            ) : spec.kind === "audioAsset" ? (
+                <AudioAssetPickerRow value={raw} onChange={v => onPatchNodeParam(nodeId, spec.key, v)} />
             ) : spec.kind === "keyboardBinding" ? (
                 <KeyboardBindingCardControl value={raw} onChange={v => onPatchNodeParam(nodeId, spec.key, v)} />
             ) : spec.kind === "buttonCursor" ? (
@@ -1943,6 +2041,9 @@ function BlueprintCommentNodeCard({
     onPatchNodeParam?: BlueprintNodeParamPatch;
 }) {
     const { t } = useTranslation();
+    // The resize corner IS the gesture affordance, so while frozen it is not drawn at all - a grab
+    // handle that refuses to move is the half-gesture that reads as a broken editor.
+    const freeze = useFreezeGuard();
     const { getZoom } = useReactFlow();
     const colorKey = typeof params.color === "string" && COMMENT_COLORS[params.color] ? params.color : "amber";
     const color = COMMENT_COLORS[colorKey] ?? COMMENT_COLORS.amber;
@@ -2076,13 +2177,15 @@ function BlueprintCommentNodeCard({
                 onPointerDown={stopFlowNodePointerBubble}
                 onChange={e => onPatchNodeParam?.(nodeId, "text", e.target.value)}
             />
-            <div
-                className="nodrag absolute bottom-1 right-1 h-4 w-4 cursor-nwse-resize rounded-sm border border-edge-strong bg-fill-subtle"
-                title={t("blueprint.comment.resize")}
-                onPointerDown={startResize}
-            >
-                <div className="absolute bottom-1 right-1 h-2 w-2 border-b border-r border-edge-strong" />
-            </div>
+            {freeze.frozen ? null : (
+                <div
+                    className="nodrag absolute bottom-1 right-1 h-4 w-4 cursor-nwse-resize rounded-sm border border-edge-strong bg-fill-subtle"
+                    title={t("blueprint.comment.resize")}
+                    onPointerDown={startResize}
+                >
+                    <div className="absolute bottom-1 right-1 h-2 w-2 border-b border-r border-edge-strong" />
+                </div>
+            )}
         </div>
     );
 }
@@ -2215,7 +2318,39 @@ function BlueprintImageAssetLiteralNodeCard({
     );
 }
 
-export function BlueprintFlowNode({ data, selected }: NodeProps) {
+/**
+ * One node on the graph, plus the read-only clamp a frozen workspace needs it to wear.
+ *
+ * **The clamp is here rather than on each control**, and it is the same instrument the properties
+ * framework uses (`FieldRenderer`): a `disabled` `<fieldset>` with `display: contents`, so it takes
+ * no part in layout and React Flow measures the card exactly as before. Per HTML every form control
+ * beneath it is disabled without knowing this code exists - which is the whole reason to prefer it
+ * here. A node card carries thirteen `Select`s, the on-card number and text inputs, the pin literal
+ * editors, the keyboard-binding capture, the asset pickers and the element binder, and they are
+ * written across two thousand lines by whoever added a node type; a per-control `freeze.writes()`
+ * would have to be remembered by each of them, and measured on a frozen project it had not been:
+ * every dropdown on every node still accepted a change and threw it away on thaw.
+ *
+ * **Nothing on a card is inspection-only**, which is what makes the blanket safe here and would not
+ * be in the inspector. Reading a frozen graph is selection, panning and zooming - none of them form
+ * controls, none of them touched by this - and the canvas switches off the gestures that write
+ * (`BlueprintFlowCanvas`: dragging, connecting, the pane menu, delete). Even the pin's "edit value"
+ * toggle writes: which pins are open is stored in the node's params.
+ */
+export function BlueprintFlowNode(props: NodeProps) {
+    const freeze = useFreezeGuard();
+    const card = <BlueprintFlowNodeCard {...props} />;
+    if (!freeze.frozen) {
+        return card;
+    }
+    return (
+        <fieldset disabled aria-readonly style={{ display: "contents" }}>
+            {card}
+        </fieldset>
+    );
+}
+
+function BlueprintFlowNodeCard({ data, selected }: NodeProps) {
     const { t } = useTranslation();
     const {
         catalog,

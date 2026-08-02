@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent, type MouseEvent as ReactMouseEvent } from "react";
-import { AlignLeft, BookOpen, Camera, Check, ChevronDown, ChevronRight, FileText, Image as ImageIcon, ListPlus, MonitorPlay, Plus, StretchVertical, Trash2, Variable } from "lucide-react";
+import { AlignLeft, BookOpen, Camera, Check, ChevronDown, ChevronRight, FileText, Image as ImageIcon, ListPlus, MonitorPlay, Plus, Rows3, Trash2, Variable } from "lucide-react";
 import { closestCenter, DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { useKeybindings, whenEditorFocused, type KeybindingDefinition } from "@/apps/workspace/hooks";
+import { useFreezeGuard } from "@/apps/workspace/components/ui/freezeGuard";
 import { useTranslation } from "@/lib/i18n";
 import type { EditorComponentProps } from "../../types";
 import { PanelPosition } from "../../../registry/types";
@@ -31,6 +32,7 @@ import { StorySnapshotPanel, STORY_SNAPSHOT_PANEL_ID, getSelectedSnapshotId, set
 import { InsertRow, StoryBlockRow } from "./StorySceneEditorRows";
 import { ContextMenu, useContextMenu, type ContextMenuDef } from "@/lib/components/elements/ContextMenu";
 import { publishStoryInspectorState } from "./storyInspectorBridge";
+import { registerStorySceneUndoRecorder } from "./storySceneUndoBridge";
 import {
     isSameStoryBlockSelection,
     isStoryBlockSelectionData,
@@ -38,8 +40,10 @@ import {
     type StoryBlockSelection,
 } from "./storySelection";
 import { stopVoiceAudition } from "./voiceAudition";
-import { STORY_DENSITY_METRICS, StoryEditorTextStyleProvider, storyEditorRootStyle } from "./storyEditorTextStyle";
+import { STORY_DENSITY_METRICS, STORY_NAME_MIN_PX, StoryEditorTextStyleProvider, StoryNameColumnProbe, storyEditorRootStyle } from "./storyEditorTextStyle";
 import { StoryRowActionsContext, type StoryRowActions } from "./storyRowActions";
+import { StoryPasteWizardModal } from "./StoryPasteWizardModal";
+import { toReadOnlyStoryKeybindings, toReadOnlyStoryRowActions } from "./storySceneReadOnly";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { TranslationKey } from "@shared/i18n";
 import { getCharacterName, getContainerHeaderInfo, getTextSegment } from "./storySceneBlockUtils";
@@ -388,6 +392,10 @@ function StorySceneOverviewBlock(props: {
 
 export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentProps<StorySceneEditorTabPayload | undefined>) {
     const { t } = useTranslation();
+    // Adding, duplicating, reordering and deleting rows write the scene. Reading it, playing from a row,
+    // opening the inspector, changing the row density and using Find all stay live while frozen -
+    // density is editor state, not project data, and Find without Replace only navigates.
+    const freeze = useFreezeGuard();
     const editor = useStorySceneEditorController(tabId, payload);
     // The command reference overlay (WI-2), opened from the header. Local state, not a panel — it is a
     // read-only reference the author dips into, not a docked surface, so it mirrors the cheat sheet.
@@ -577,8 +585,15 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
         t,
     ]);
 
+    // Frozen: the editing bindings stay registered and do nothing. See `storySceneReadOnly` for why
+    // they are not simply unregistered.
+    const effectiveKeybindings = useMemo(
+        () => toReadOnlyStoryKeybindings(keybindings, freeze.frozen),
+        [freeze.frozen, keybindings],
+    );
+
     useKeybindings({
-        keybindings,
+        keybindings: effectiveKeybindings,
         enabled: editor.isInitialized && Boolean(editor.context && payload?.storyId && payload.sceneId),
         when: whenEditorFocused(tabId),
         idPrefix: `story-scene-editor-${tabId}`,
@@ -735,6 +750,20 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
     const editorRef = useRef(editor);
     editorRef.current = editor;
 
+    // Offer this tab's undo stack to whole-scene writes that arrive from elsewhere (a script import,
+    // run from the story panel or the palette). Deliberately NOT gated on `active`: a kept-alive
+    // background tab still holds the history the author would press Ctrl+Z in.
+    useEffect(() => {
+        if (!payload?.storyId || !payload.sceneId) {
+            return;
+        }
+        return registerStorySceneUndoRecorder(tabId, {
+            storyId: payload.storyId,
+            sceneId: payload.sceneId,
+            record: () => editorRef.current.recordHistory(),
+        });
+    }, [payload?.sceneId, payload?.storyId, tabId]);
+
     const sortableRowIds = useMemo(() => editor.visibleRows.map(row => row.block.id), [editor.visibleRows]);
 
     /**
@@ -752,6 +781,37 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
      */
     const rowListRef = useRef<HTMLDivElement | null>(null);
     const [rowListMargin, setRowListMargin] = useState(0);
+
+    /**
+     * Every name that can appear in this scene's name column, read from `scene.blocks` rather than from
+     * the rows on screen.
+     *
+     * The distinction matters: `visibleRows` drops the children of a collapsed container and holds only
+     * what the projection kept, so measuring it would make the column — and therefore every line of the
+     * document's left edge — twitch when a container is folded or a filter is toggled. The cast is a
+     * property of the scene; so is the column.
+     */
+    const speakerLabels = useMemo(() => {
+        const labels = new Set<string>();
+        for (const block of Object.values(editor.scene?.blocks ?? {})) {
+            if (block.kind !== "nodeAction" || block.payload.action !== "dialogue") {
+                continue;
+            }
+            const label = block.payload.characterId
+                ? getCharacterName(editor.characters, block.payload.characterId)
+                : block.payload.speakerName;
+            if (label) {
+                labels.add(label);
+            }
+        }
+        return [...labels];
+    }, [editor.scene?.blocks, editor.characters]);
+    const [nameWidth, setNameWidth] = useState(STORY_NAME_MIN_PX);
+    // Updater form, and only on a real change: the probe reports after every layout it is part of, and
+    // setting the same number back would re-render the whole scene on each of them.
+    const handleNameMeasure = useCallback((width: number) => {
+        setNameWidth(previous => (previous === width ? previous : width));
+    }, []);
     const estimatedRowHeight = STORY_DENSITY_METRICS[editor.density].rowBox + ROW_VERTICAL_PADDING_PX;
     const rowVirtualizer = useVirtualizer({
         count: editor.visibleRows.length,
@@ -786,10 +846,13 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
      * The per-element ResizeObserver does not save it either: it re-measures whatever is mounted, and
      * a windowed list has a screenful. Dropping the cache outright is the honest answer — every row
      * re-measures as it comes into view, which is what happens on first open anyway.
+     *
+     * The name column is the same failure with a different trigger: widening it narrows the words, so
+     * lines re-wrap and rows change height — again without one id changing.
      */
     useLayoutEffect(() => {
         rowVirtualizer.measure();
-    }, [editor.density, rowVirtualizer]);
+    }, [editor.density, nameWidth, rowVirtualizer]);
 
     /**
      * The row whose wrapper currently holds the insert slot, or null when no slot is inside one.
@@ -927,11 +990,21 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
         // snapshot (and so `editor.scene`/`editor.document` identity) every keystroke, so gating on the
         // selected block's payload keeps the panel from re-rendering on unrelated typing. The panel also
         // draws the speaker dropdown from `characters`, the jump-target dropdown from the scene list, and
-        // — with no row selected — the scene's own name/description/background, so all four are in the
-        // signature. `characters` re-identifies only on a character edit, and the two string signatures
-        // read ids/names only, so they stay stable under row typing while catching real edits.
+        // — with no row selected — the scene's own name/description/background/music, so all four are in
+        // the signature. `characters` re-identifies only on a character edit, and the two string
+        // signatures read ids/names only, so they stay stable under row typing while catching real edits.
+        //
+        // EVERY scene field the rail renders has to appear in `sceneMeta`, and the music record is why
+        // that is load-bearing rather than an optimisation: its control patches one field at a time on
+        // top of the record it was rendered with, so a scene field missing here does not merely render
+        // stale - the next edit to a sibling field writes the stale value back and drops the first edit.
         const sceneList = Object.values(storyDocument.scenes).map(entry => `${entry.id}:${entry.name}`).join("|");
-        const sceneMeta = JSON.stringify([scene.name, scene.description ?? "", scene.defaultBackgroundAssetId ?? ""]);
+        const sceneMeta = JSON.stringify([
+            scene.name,
+            scene.description ?? "",
+            scene.defaultBackgroundAssetId ?? "",
+            scene.bgm ?? null,
+        ]);
         // A block's payload is a fresh object on every edit to it (updateBlockPayload reassigns) and is
         // untouched by edits to other rows, so its reference is a cheap version token.
         const sig = { blockId, payload: block?.payload ?? null, characters: editor.characters, sceneList, sceneMeta };
@@ -1549,6 +1622,7 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                     ? { ...mode, value, rich }
                     : mode);
             },
+            pasteIntoRowText: (_blockId, event) => latest().editor.handleRowTextPaste(event),
             commitTextEdit: () => latest().editor.commitTextEdit(),
             exitTextEdit: () => {
                 const { editor: current } = latest();
@@ -1575,6 +1649,7 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                 current.redoEdit();
             },
             openInspector: blockId => latest().editor.activateBlockForInspectorOrOp(blockId),
+            revealInspectorPanel: () => latest().editor.revealInspectorPanel(),
             updatePayload: (blockId, payload) => latest().editor.updateBlockPayloadFor(blockId, payload),
             setDialogueCharacter: (blockId, characterId) => {
                 const block = blockOf(blockId);
@@ -1605,9 +1680,16 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
             addInside: parentId => latest().editor.addInsideContainer(parentId),
             addBranch: (conditionId, branch) => latest().editor.addConditionBranch(conditionId, branch),
             playFromRow: blockId => latest().playFromRow(blockId),
-            toggleLens: blockId => latest().editor.toggleContainerLens(blockId),
         };
     }, []);
+
+    // Frozen: every editing action becomes a no-op while selection, folding, the row menu and the
+    // inspector stay live. Identity changes only when the freeze flips, so the `memo` on the row - and
+    // with it the cost of typing on a long scene - is unaffected in between.
+    const effectiveRowActions = useMemo(
+        () => toReadOnlyStoryRowActions(rowActions, freeze.frozen),
+        [freeze.frozen, rowActions],
+    );
 
     if (!editor.isInitialized || !editor.context || !payload?.storyId || !payload.sceneId) {
         return (
@@ -1670,32 +1752,36 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
     const menuRoots = editor.selectionRootIds();
     const menuAllDisabled = menuRoots.length > 0 && menuRoots.every(id => scene.blocks[id]?.disabled);
     const rowMenuItems: ContextMenuDef = menuTarget ? [
-        { id: "insert-above", label: t("story.rowMenu.insertAbove"), onClick: () => editor.startInsertBefore(menuTarget) },
-        { id: "insert-below", label: t("story.rowMenu.insertBelow"), onClick: () => editor.startInsertAfter(menuTarget, true) },
+        { id: "insert-above", label: t("story.rowMenu.insertAbove"), ...freeze.menuRow(), onClick: () => editor.startInsertBefore(menuTarget) },
+        { id: "insert-below", label: t("story.rowMenu.insertBelow"), ...freeze.menuRow(), onClick: () => editor.startInsertAfter(menuTarget, true) },
         { id: "sep-insert", separator: true },
-        { id: "duplicate", label: t("story.rowMenu.duplicate"), onClick: () => editor.duplicateSelection() },
-        { id: "disable", label: menuAllDisabled ? t("story.rowMenu.enable") : t("story.rowMenu.disable"), onClick: () => editor.toggleDisableSelection() },
+        { id: "duplicate", label: t("story.rowMenu.duplicate"), ...freeze.menuRow(), onClick: () => editor.duplicateSelection() },
+        { id: "disable", label: menuAllDisabled ? t("story.rowMenu.enable") : t("story.rowMenu.disable"), ...freeze.menuRow(), onClick: () => editor.toggleDisableSelection() },
         { id: "sep-op", separator: true },
         { id: "play", label: t("story.rowMenu.playFromHere"), onClick: () => playFromRow(menuTarget) },
         { id: "inspector", label: t("story.rowMenu.openInspector"), onClick: () => editor.activateBlockForInspectorOrOp(menuTarget) },
         { id: "sep-del", separator: true },
-        { id: "delete", label: t("story.rowMenu.delete"), onClick: () => void editor.deleteRows(editor.selectedBlockIds.size > 0 ? [...editor.selectedBlockIds] : [menuTarget]) },
+        { id: "delete", label: t("story.rowMenu.delete"), ...freeze.menuRow(), onClick: () => void editor.deleteRows(editor.selectedBlockIds.size > 0 ? [...editor.selectedBlockIds] : [menuTarget]) },
     ] : [];
 
     return (
         <StoryEditorTextStyleProvider density={editor.density}>
-        <StoryRowActionsContext.Provider value={rowActions}>
+        <StoryRowActionsContext.Provider value={effectiveRowActions}>
         <div
             ref={editor.rootRef}
             tabIndex={0}
             data-story-density={editor.density}
-            style={storyEditorRootStyle(editor.density, editor.visibleRows.length)}
+            style={storyEditorRootStyle(editor.density, editor.visibleRows.length, nameWidth)}
             className="flex h-full min-h-0 flex-col bg-surface text-fg outline-none"
             onFocus={editor.focusWorkspace}
             onFocusCapture={handleEditorFocusCapture}
-            onKeyDown={editor.handleKeyDown}
+            // Freeze-wrapped for the same reason the paste is: this handler's one job is to arm the
+            // plain-paste flag for the paste that follows. While frozen that paste never runs, so the
+            // flag was never consumed and never reset - it sat here and turned the first paste after
+            // the thaw into a plain one the author never asked for.
+            onKeyDown={freeze.run(editor.handleKeyDown)}
             onCopy={editor.copySelectionToClipboard}
-            onPaste={editor.handlePaste}
+            onPaste={freeze.run(editor.handlePaste)}
         >
             <div className="flex min-h-[44px] items-center gap-3 border-b border-edge px-3">
                 <div className="flex min-w-0 items-center gap-2">
@@ -1718,7 +1804,9 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                     </button>
                     {/* Three densities, so a two-state toggle can no longer say which one is on. The
                         menu names them and ticks the current one; the button still reads as "not the
-                        default" at a glance. */}
+                        default" at a glance. `StretchVertical` used to sit here and it is two vertical
+                        bars — a pause glyph, in an editor that also has a playback control. Rows is
+                        the ordinary idiom for list density and cannot be misread as transport. */}
                     <button
                         type="button"
                         onClick={event => densityMenu.showMenu(event)}
@@ -1728,7 +1816,7 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                         aria-pressed={editor.density !== "compact"}
                         className={["rounded-md p-1.5 transition-colors", editor.density !== "compact" ? "bg-primary/15 text-primary" : "text-fg-muted hover:bg-fill hover:text-fg"].join(" ")}
                     >
-                        <StretchVertical className="h-4 w-4" />
+                        <Rows3 className="h-4 w-4" />
                     </button>
                     {/* The manual used to be a modal, which meant closing what you were reading before
                         you could use it. It is the right-hand panel now, so the documentation and the
@@ -1741,6 +1829,22 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                         className="rounded-md p-1.5 text-fg-muted transition-colors hover:bg-fill hover:text-fg"
                     >
                         <BookOpen className="h-4 w-4" />
+                    </button>
+                    {/* The preview toggle used to float over the bottom-right corner of the prose,
+                        where it covered the last rows and read as part of the text surface. It
+                        belongs with the other editor controls — the divider keeps it legible as an
+                        action that opens a pane rather than a fourth view toggle, and it keeps its
+                        label because it is the one control here worth naming. */}
+                    <span aria-hidden className="mx-1 h-4 w-px shrink-0 bg-edge" />
+                    <button
+                        type="button"
+                        onClick={togglePreview}
+                        title={previewOpen ? t("story.preview.closePreview") : t("story.preview.openPreview")}
+                        aria-pressed={previewOpen}
+                        className={["flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors", previewOpen ? "bg-primary/15 text-primary" : "text-fg-muted hover:bg-fill hover:text-fg"].join(" ")}
+                    >
+                        <MonitorPlay className="h-4 w-4" />
+                        {t("story.preview.label")}
                     </button>
                 </div>
             </div>
@@ -1790,6 +1894,7 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                         something different from what the document says. */}
                     <SortableContext items={sortableRowIds} strategy={verticalListSortingStrategy}>
                     <div ref={rowListRef} style={{ height: rowVirtualizer.getTotalSize(), position: "relative" }}>
+                        <StoryNameColumnProbe labels={speakerLabels} onMeasure={handleNameMeasure} />
                         {rowVirtualizer.getVirtualItems().map(virtualRow => {
                             const row = editor.visibleRows[virtualRow.index];
                             if (!row) {
@@ -1867,7 +1972,6 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                                     editInitialCaret={editor.editorMode.kind === "text" && editor.editorMode.blockId === row.block.id ? (editor.editorMode.caret ?? "end") : undefined}
                                     textInputRef={editor.textInputRef}
                                     tempSpeakers={editor.tempSpeakers}
-                                    lensActive={editor.lensContainerIds.has(row.block.id)}
                                     density={editor.density}
                                 />
                                 )}
@@ -1927,14 +2031,22 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                         // Down off the last row lands the keyboard cursor here; the ring is how the
                         // author sees that Enter will open a new row (see moveActiveRowSelection).
                         className={[
-                            "mt-1 flex min-h-[32px] w-full items-center gap-2 pl-[calc(var(--nl-story-gutter)+var(--nl-story-handle,20px))] pr-3 text-left text-sm italic",
+                            "mt-1 flex min-h-[32px] w-full items-center gap-2 pl-[var(--nl-story-gutter)] pr-3 text-left text-sm italic",
                             editor.addRowFocused
                                 ? "bg-primary/10 text-fg-muted ring-1 ring-inset ring-primary/50"
                                 : "text-fg-subtle hover:bg-fill-subtle hover:text-fg-muted",
+                            "disabled:cursor-not-allowed disabled:opacity-40",
                         ].join(" ")}
                         onClick={() => editor.startInsertAfter(null, true)}
+                        {...freeze.writes()}
                     >
-                        <Plus className="h-4 w-4 text-primary" />
+                        {/* Mirrors a row: the "+" takes the plate box, the name column stays empty, and
+                            the words land on the body edge — so the tail of the list does not step out
+                            of the one column the whole document reads down. */}
+                        <span className="flex w-[var(--nl-story-avatar,28px)] shrink-0 items-center">
+                            <Plus className="h-4 w-4 text-primary" />
+                        </span>
+                        <span className="w-[var(--nl-story-name,56px)] shrink-0" aria-hidden />
                         {t("story.sceneEditor.addRow")}
                     </button>
                 )}
@@ -1991,15 +2103,6 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                 visible={densityMenu.menuState.visible}
                 onClose={densityMenu.hideMenu}
             />
-            <button
-                type="button"
-                className={`absolute bottom-3 right-3 z-[5] flex items-center gap-1.5 rounded-lg border border-edge px-2.5 py-1.5 text-xs shadow-lg transition-colors ${previewOpen ? "bg-primary/20 text-primary" : "bg-surface-overlay text-fg-muted hover:bg-fill"}`}
-                onClick={togglePreview}
-                title={previewOpen ? t("story.preview.closePreview") : t("story.preview.openPreview")}
-            >
-                <MonitorPlay className="h-4 w-4" />
-                {t("story.preview.label")}
-            </button>
             </div>
             {previewOpen && previewMode === "dock" ? (
                 <>
@@ -2029,6 +2132,21 @@ export function StorySceneEditorTab({ tabId, payload, active }: EditorComponentP
                 />
             ) : null}
             </div>
+            {/* Opens already parsed, writes nothing until it is confirmed, and leaves the document
+                (and the cast) untouched on cancel. It is a paste affordance and has no menu entry. */}
+            {editor.pasteWizard ? (
+                <StoryPasteWizardModal
+                    open
+                    text={editor.pasteWizard.text}
+                    inferred={editor.pasteWizard.inferred}
+                    characters={editor.characters}
+                    memory={editor.pasteMemory}
+                    onSaveSeparator={editor.savePasteSeparator}
+                    onForgetSeparator={editor.forgetPasteSeparator}
+                    onCancel={editor.cancelPasteWizard}
+                    onConfirm={editor.confirmPasteWizard}
+                />
+            ) : null}
         </div>
         </StoryRowActionsContext.Provider>
         </StoryEditorTextStyleProvider>

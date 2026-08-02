@@ -3,6 +3,7 @@ import { RendererError } from "@shared/utils/error";
 import {
     StoryAnimationAsset,
     StoryAnimationAssetId,
+    StoryAnimationConfig,
     StoryAnimationIndex,
     StoryAnimationIndexEntry,
     StoryAnimationSequence,
@@ -38,6 +39,7 @@ import { AssetsService } from "../core/AssetsService";
 import { AssetLockReason } from "../assets/AssetLockManager";
 import { EventEmitter } from "../ui/EventEmitter";
 import { findDeclarationBlock } from "@shared/types/story/declarations";
+import { listSceneIdsInDocumentOrder } from "@shared/types/story/order";
 import { assertValidStoryId } from "@shared/utils/storyId";
 import {
     createChapter as createStoryChapterModel,
@@ -281,6 +283,61 @@ export class StoryService extends Service<StoryService> implements IStoryService
         return this.loadStory(storyId);
     }
 
+    /**
+     * Throw away every story held in memory and read the library back off the disk.
+     *
+     * A participant of `WorkspaceReloadService`; see it for why this exists at all. The case that
+     * forces it: a story or scene created while the workspace was frozen never reached the disk (the
+     * write was refused), but this service kept it, and the next successful save wrote it there.
+     *
+     * Written read-first: the index is re-read before anything is dropped, so an index that cannot
+     * be read leaves the workspace showing the stories it already had - stale but coherent, which
+     * half a library is not.
+     */
+    public async reloadFromDisk(): Promise<void> {
+        const previouslyLoaded = [...this.documents.keys()];
+
+        await this.loadLibrary();
+        await this.loadAnimationIndex();
+
+        this.documents.clear();
+        this.animationAssets.clear();
+        this.revision = 0;
+        this.lastSavedRevision = 0;
+        this.setDirty(false);
+
+        // A story the re-read index no longer lists took its asset locks with it, and nothing else
+        // releases them: `syncLibraryAssetLocks` only visits stories the index still names.
+        for (const storyId of [...this.storyAssetLocks.keys()]) {
+            if (!this.getStoryEntry(storyId)) {
+                this.releaseStoryAssetLocks(storyId);
+            }
+        }
+
+        // Re-open what was open, one document at a time. One that cannot be read is left *not
+        // loaded* - the state `getStoryDocument` already reports and `flush` already skips over -
+        // rather than half-parsed, and it does not stop the other stories coming back.
+        const failures: string[] = [];
+        for (const storyId of previouslyLoaded) {
+            if (!this.getStoryEntry(storyId)) {
+                // Never reached the index on disk, so from here on it does not exist. Its editor tab
+                // re-resolves to "scene not found"; see `WorkspaceReloadService`.
+                continue;
+            }
+            try {
+                await this.loadStory(storyId);
+            } catch (error) {
+                failures.push(`${storyId} (${error instanceof Error ? error.message : String(error)})`);
+            }
+        }
+
+        await this.syncLibraryAssetLocks();
+
+        if (failures.length > 0) {
+            throw new RendererError(`Could not re-read ${failures.length} story document(s): ${failures.join("; ")}`);
+        }
+    }
+
     public async loadLibrary(): Promise<StoryLibraryIndex> {
         const fs = this.getFileSystem();
         const indexPath = this.getIndexPath();
@@ -408,6 +465,7 @@ export class StoryService extends Service<StoryService> implements IStoryService
         targetKind?: StoryAnimationIndexEntry["targetKind"];
         timeline?: StoryAnimationTimeline;
         sequences?: StoryAnimationSequence[];
+        config?: StoryAnimationConfig;
     }): Promise<StoryAnimationAsset> {
         const now = new Date().toISOString();
         const animationId = this.generateUniqueAnimationId();
@@ -418,6 +476,7 @@ export class StoryService extends Service<StoryService> implements IStoryService
             targetKind,
             timeline: input.timeline,
             sequences: input.sequences,
+            config: input.config,
             now,
         });
         const entry = createStoryAnimationIndexEntry({
@@ -697,9 +756,12 @@ export class StoryService extends Service<StoryService> implements IStoryService
         input: { name: string; valueType: StoryVariableValueType; defaultValue?: StoryLiteralValue },
     ): StorySavedVariableDefinition | null {
         const document = this.getStoryDocument(storyId);
+        // Where a saved variable's declaration row lands. Falling back to key order would move a new
+        // variable's row into an arbitrary scene once the record is rewritten, so it follows the
+        // author's scene order instead.
         const homeSceneId = document.entrySceneId && document.scenes[document.entrySceneId]
             ? document.entrySceneId
-            : Object.keys(document.scenes)[0];
+            : listSceneIdsInDocumentOrder(document)[0];
         return homeSceneId ? this.createDeclaration(storyId, homeSceneId, "saved", input) : null;
     }
 
@@ -882,11 +944,18 @@ export class StoryService extends Service<StoryService> implements IStoryService
             ? this.cleanOptionalString(patch.defaultBackgroundAssetId ?? "")
             : current.defaultBackgroundAssetId;
         const currentBackgroundAssetId = current.defaultBackgroundAssetId ?? undefined;
+        // The whole record is replaced, never merged: a partial merge would make "clear the volume"
+        // unexpressible, and the caller already holds the record it is editing.
+        const nextBgm = patch.bgm !== undefined
+            ? (patch.bgm && this.cleanOptionalString(patch.bgm.assetId) ? patch.bgm : undefined)
+            : current.bgm;
 
         const hasNameChange = patch.name !== undefined && nextName !== current.name;
         const hasDescriptionChange = patch.description !== undefined && nextDescription !== (current.description ?? "");
         const hasBackgroundChange = patch.defaultBackgroundAssetId !== undefined && nextBackgroundAssetId !== currentBackgroundAssetId;
-        if (!hasNameChange && !hasDescriptionChange && !hasBackgroundChange) {
+        const hasBgmChange = patch.bgm !== undefined
+            && JSON.stringify(nextBgm ?? null) !== JSON.stringify(current.bgm ?? null);
+        if (!hasNameChange && !hasDescriptionChange && !hasBackgroundChange && !hasBgmChange) {
             return false;
         }
 
@@ -907,6 +976,13 @@ export class StoryService extends Service<StoryService> implements IStoryService
                     scene.defaultBackgroundAssetId = nextBackgroundAssetId;
                 } else {
                     delete scene.defaultBackgroundAssetId;
+                }
+            }
+            if (hasBgmChange) {
+                if (nextBgm) {
+                    scene.bgm = nextBgm;
+                } else {
+                    delete scene.bgm;
                 }
             }
             scene.meta = { ...scene.meta, updatedAt: new Date().toISOString() };

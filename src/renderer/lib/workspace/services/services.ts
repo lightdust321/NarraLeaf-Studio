@@ -82,6 +82,17 @@ import type {
 } from "@shared/types/blueprint/document";
 import type { VariableRegistry, VariableRegistryEntry, VariableRegistryScope } from "@shared/types/variables/registry";
 import type { AudioTrackChannel, ProjectAudioTrack, ProjectAudioTrackDocument } from "@shared/types/audioTrack";
+import type {
+    AppTagBaseIdentity,
+    AppTagIdentity,
+    AppTagOverrideKey,
+    AppTagPluginConfig,
+    AppTagResolvedExternalLinks,
+    AppTagResolvedValue,
+    ProjectAppTag,
+    ProjectAppTagDocument,
+} from "@shared/types/appTag";
+import type { PluginBuildConfigField } from "@shared/types/plugins";
 import type { BrandColor, ProjectBrandDocument } from "@shared/types/brand";
 import type { BrandPalette } from "@shared/brand/brandRegistry";
 import type {
@@ -101,7 +112,12 @@ import type { ActiveSnapGuides, SmartSnapDetailSettings } from "../../ui-editor/
 import type { SelectionState } from "./ui/UIStore";
 import type { DevModeEntry, DevModeStatus } from "@shared/types/devMode";
 import type { GameRuntimeLaunchEntry, PreviewStatus } from "@shared/types/gameRuntime";
-import type { GameBuildRequest, GameBuildStateSnapshot, GameBuildStatus } from "@shared/types/gameBuild";
+import type {
+    GameBuildPlatform,
+    GameBuildRequest,
+    GameBuildStateSnapshot,
+    GameBuildStatus,
+} from "@shared/types/gameBuild";
 import type {
     ConsoleAppendInput,
     ConsoleChannelDefinition,
@@ -202,6 +218,8 @@ enum Services {
     VariableRegistry = "variableRegistry",
     /** Project-level audio tracks: the authoring-time mix presets every audio surface points at */
     AudioTracks = "audioTracks",
+    /** The build variants the project ships as, and what each one says differently from the project */
+    AppTags = "appTags",
     /** The project's own palette: the colours every `nlbrand:` link in the project resolves through */
     Brand = "brand",
     /** Aggregate "is my work on disk?" state: auto-saver states + the table of files that failed */
@@ -515,6 +533,77 @@ interface IAudioTrackService extends IService {
     /** Refuses the three seeded buses; promotes the children of whatever it does delete. */
     deleteTrack(id: string): boolean;
     moveTrack(id: string, beforeId: string | null): void;
+}
+
+/**
+ * The project's build variants - what the same project can be shipped as, and what each variant says
+ * differently from the project itself. See `@shared/types/appTag` for the model.
+ *
+ * Every read answers: the release tag is prepended rather than stored, so a project with no document
+ * still has one tag and an unknown id still resolves.
+ */
+interface IAppTagService extends IService {
+    load(): Promise<ProjectAppTag[]>;
+    save(document: ProjectAppTagDocument): Promise<void>;
+    getDocument(): ProjectAppTagDocument;
+    /** Release first, then the author's own. */
+    listTags(): ProjectAppTag[];
+    listAuthoredTags(): ProjectAppTag[];
+    getTag(id: string): ProjectAppTag | undefined;
+    /** Whether the project has a tag under this id. Always true for the release tag. */
+    hasTag(id: string | null | undefined): boolean;
+    /** Total: an unknown or blank id answers the release tag. */
+    resolveTag(id: string | null | undefined): ProjectAppTag;
+    resolveIdentity(id: string | null | undefined, base: AppTagBaseIdentity): AppTagIdentity;
+    onTagsChanged(handler: (tags: ProjectAppTag[]) => void): () => void;
+    onDirtyChanged(handler: (dirty: boolean) => void): () => void;
+    isDirty(): boolean;
+    getRevision(): number;
+    applyTagMutation(mutator: (tags: ProjectAppTag[]) => ProjectAppTag[]): void;
+    createTag(input?: { name?: string }): ProjectAppTag;
+    /** Refuses the release tag and a blank name. Stored references hold the id, so they follow. */
+    renameTag(id: string, name: string): boolean;
+    /** A blank value clears the key instead of storing it. */
+    setOverride(id: string, key: AppTagOverrideKey, value: string): boolean;
+    /** Restore one key to the inherited value by removing it. */
+    clearOverride(id: string, key: AppTagOverrideKey): boolean;
+    clearAllOverrides(id: string): boolean;
+    listOverriddenKeys(id: string): AppTagOverrideKey[];
+    /** The project's own plugin build values - what a variant states nothing against. */
+    getProjectPluginConfig(): AppTagPluginConfig;
+    /** Only what this variant states. Empty for the release tag, which stores nothing. */
+    getVariantPluginConfig(id: string | null | undefined): AppTagPluginConfig;
+    resolvePluginConfigValue(
+        id: string | null | undefined,
+        field: PluginBuildConfigField,
+        platform?: GameBuildPlatform,
+    ): AppTagResolvedValue;
+    /** Routed by the field's scope; a blank value clears it. */
+    setPluginConfigValue(
+        id: string | null | undefined,
+        field: PluginBuildConfigField,
+        value: string,
+        platform?: GameBuildPlatform,
+    ): boolean;
+    /** Restore one field to the inherited value by removing it. */
+    clearPluginConfigValue(
+        id: string | null | undefined,
+        field: PluginBuildConfigField,
+        platform?: GameBuildPlatform,
+    ): boolean;
+    clearAllPluginConfig(id: string): boolean;
+    /** The project's own declared web addresses - what a variant that states none opens. */
+    getProjectExternalLinks(): string[];
+    /** What this variant may open, and whether it is the reason. */
+    resolveExternalLinks(id: string | null | undefined): AppTagResolvedExternalLinks;
+    /** States the list; on the release tag it states the project's. Non-web entries are dropped. */
+    setExternalLinks(id: string | null | undefined, links: readonly string[]): boolean;
+    /** Restore a variant to the project's list by removing its own. Refuses the release tag. */
+    clearExternalLinks(id: string): boolean;
+    /** Every address any build of this project could open, project and variants together. */
+    listDeclaredExternalLinks(): string[];
+    /** Refuses the release tag. References are not rewritten; they resolve to release. */
+    deleteTag(id: string): boolean;
 }
 
 /**
@@ -1207,6 +1296,8 @@ interface IVersionControlService extends IService {
     /** `includeDetails` costs one backend call per revision; leave it off unless they are shown. */
     getHistory(limit?: number, options?: { includeDetails?: boolean }): Promise<VcsHistoryEntry[]>;
     readBlob(revision: RevisionId, path: string): Promise<Uint8Array>;
+    /** The same file on disk now; `null` = it is there and too large to hand over. */
+    readWorkingFile(path: string): Promise<Uint8Array | null>;
     /** Every document at one revision in one round trip; `null` = absent at that revision. */
     readRevisionDocuments(revision: RevisionId, paths?: readonly string[]): Promise<Map<string, string | null>>;
     /** Show a past revision in the real editors. Freezes first; awaitable because it may go to the network. */
@@ -1321,7 +1412,8 @@ export {
     IWorkspaceReloadService, IVideoService,
     ICharacterService, IHistoryService, IUIDocumentService, IUIEditorHistoryService, IUIGraphService, ILocalBlueprintService, IUIBlueprintLifecycleCoordinator,
     IUIRuntimeBridgeService, IUIEditorFontFaceService, IUIEditorStateService, IDevModeService, IConsoleService, UIEditorStateEvents,
-    IProjectDependencyService, IVoiceService, IVariableRegistryService, IAudioTrackService, IBrandService,
+    IProjectDependencyService, IVoiceService, IVariableRegistryService, IAudioTrackService, IAppTagService,
+    IBrandService,
     IPuppetDescriptionService,
     IMediaSupportService,
     ITestRunService, IRecoveryService,

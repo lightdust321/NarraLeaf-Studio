@@ -90,6 +90,10 @@ export const settings = {
                 slate: "Slate",
             },
         },
+        tooltipDelay: {
+            label: "Tooltip delay",
+            description: "How long the pointer rests on a control before its tooltip appears. Within a toolbar the wait applies to the first tooltip only.",
+        },
         reduceMotion: {
             label: "Reduce motion",
             description: "Turn off animated transitions in the Studio interface. The game's own animations are unaffected.",
@@ -157,6 +161,14 @@ export const settings = {
                 command: "Highlight commands",
             },
         },
+        detachedEditorOnClose: {
+            label: "When a detached editor window closes",
+            description: "An editor opened in its own window either returns to the workspace or closes with the window.",
+            options: {
+                restoreTab: "Return it to the workspace",
+                close: "Close the editor",
+            },
+        },
         editorLineNumbers: {
             label: "Show line numbers",
             description: "In the built-in text editor, for files opened from the asset library.",
@@ -201,6 +213,10 @@ export const settings = {
         versionControlAuthor: {
             label: "Author name",
             description: "Recorded on commits and checkpoints. Leave empty to record NarraLeaf Studio instead.",
+            // Replaces the description above while the field is closed, so the row says why
+            // rather than merely refusing to be typed in. Shown on both author fields.
+            fromServer:
+                "Comes from the server this installation is signed in to. Sign out to record a name of your own again.",
         },
         versionControlAuthorEmail: {
             label: "Author email",

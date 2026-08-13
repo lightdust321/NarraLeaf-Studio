@@ -5,6 +5,12 @@ import { EditMenuRole, MenuActionId, NativeMenuModel } from "@shared/types/menu"
 import type { FsTextEncoding } from "@shared/types/textEncoding";
 import type { BlueprintPersistenceProjectRef, WorkspaceCloseStage, WorkspaceFreezeKind } from "@shared/types/ipcEvents";
 import type { BlueprintNetworkFetchRequest, BlueprintNetworkFetchResult } from "@shared/types/blueprint/network";
+import type { BlueprintOpenExternalRequest, BlueprintOpenExternalResult } from "@shared/types/blueprint/externalLink";
+import type {
+    GameProgressExportRequest,
+    GameProgressExportResult,
+    GameProgressImportResult,
+} from "@shared/types/gameProgress";
 import { GlobalStateKeys, GlobalStateValue } from "@shared/types/state/globalState";
 import type { MissingRecentProject } from "@shared/types/state/appStateTypes";
 import { WindowAppType, WindowControlAbility, WindowProps, WindowCloseResults, WorkspaceViewRequest } from "@shared/types/window";
@@ -27,7 +33,7 @@ import type { PrivilegedActor } from "@shared/types/privileged";
 import type { RemoteAssetValidators } from "@shared/types/remoteAsset";
 import type { AssetExportEntry } from "@shared/types/assetExport";
 import type { UpdateState } from "@shared/constants/update";
-import type { RevisionId, VcsAvailability, VcsCheckpointReason, VcsCommitOptions, VcsCommitResult, VcsConflictChoice, VcsHistoryEntry, VcsInitOptions, VcsMergeCompletion, VcsMergeDecision, VcsMergeDocument, VcsMergeResolveResult, VcsMergeState, VcsRepositoryInfo, VcsPushResult, VcsRestoreOptions, VcsRestoreResult, VcsRevisionDiffResult, VcsStatus, VcsSyncResult, VcsSyncState, VcsThreeWayResult, VcsWorkingTreeDiffResult } from "@shared/types/vcs";
+import type { RevisionId, VcsAvailability, VcsCheckpointReason, VcsCommitOptions, VcsCommitResult, VcsConflictChoice, VcsHistoryEntry, VcsInitOptions, VcsMergeCompletion, VcsMergeDecision, VcsMergeDocument, VcsMergeResolveResult, VcsMergeState, VcsRepositoryInfo, VcsPushResult, VcsRestoreOptions, VcsRestoreResult, VcsRevisionDiffResult, VcsServerSession, VcsSignInOutcome, VcsStatus, VcsSyncResult, VcsSyncState, VcsThreeWayResult, VcsWorkingFileRead, VcsWorkingTreeDiffResult } from "@shared/types/vcs";
 import type { RendererPrivilegedBootstrapInterface, RendererPrivilegedInterface } from "@shared/types/renderer";
 import { IPCClient } from "./ipcClient";
 import { webUtils } from "electron";
@@ -159,6 +165,13 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
             onFullscreenChanged: (handler: (payload: { isFullscreen: boolean }) => void) =>
                 ipcClient.onMessage(IPCEventType.appWindowFullscreenChanged, handler),
         },
+        /**
+         * The same controls, for a window this one detached part of itself into. Named rather than
+         * implicit: a detached popup sends IPC through its opener, so `control.close()` from the
+         * buttons drawn in it would close this window instead.
+         */
+        detachedControl: (key: string, control: "status" | "minimize" | "toggleMaximize" | "close") =>
+            ipcClient.invoke(IPCEventType.appDetachedWindowControl, { key, control }),
     },
     fs: {
         stat: (path: string) => ipcClient.invoke(IPCEventType.fsStat, { path }),
@@ -445,6 +458,9 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
             ipcClient.invoke(IPCEventType.vcsGetHistory, { projectPath, limit, includeDetails }) as Promise<RequestStatus<{ entries: VcsHistoryEntry[] }>>,
         readBlob: (projectPath: string, revision: RevisionId, path: string) =>
             ipcClient.invoke(IPCEventType.vcsReadBlob, { projectPath, revision, path }) as Promise<RequestStatus<{ contentBase64: string }>>,
+        /** The same file on disk now. `refusal` = it is real and too large to hand over. */
+        readWorkingFile: (projectPath: string, path: string) =>
+            ipcClient.invoke(IPCEventType.vcsReadWorkingFile, { projectPath, path }) as Promise<RequestStatus<VcsWorkingFileRead>>,
         /** Every document at one revision in one round trip; `contentBase64: null` = absent there. */
         readRevisionDocuments: (projectPath: string, revision: RevisionId, paths?: string[]) =>
             ipcClient.invoke(IPCEventType.vcsReadRevisionDocuments, { projectPath, revision, paths }) as Promise<RequestStatus<{ documents: { path: string; contentBase64: string | null }[] }>>,
@@ -495,6 +511,17 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
         /** Goes to the network; ~2s when nothing answers. On demand only, never on a timer. */
         getSyncState: (projectPath: string) =>
             ipcClient.invoke(IPCEventType.vcsGetSyncState, { projectPath }) as Promise<RequestStatus<VcsSyncState>>,
+        /** Local read - no socket. Null means nobody has signed in to this project's server. */
+        getServerSession: (projectPath: string) =>
+            ipcClient.invoke(IPCEventType.vcsGetServerSession, { projectPath }) as Promise<RequestStatus<{ session: VcsServerSession | null }>>,
+        /** Goes to the network. The token is not stored here and does not come back. */
+        signIn: (projectPath: string, authUrl: string, token: string) =>
+            ipcClient.invoke(IPCEventType.vcsSignIn, { projectPath, authUrl, token }) as Promise<RequestStatus<VcsSignInOutcome>>,
+        /** Changes the machine's trust store. Only a certificate Studio wrote is eligible. */
+        trustAuthority: (projectPath: string, certificatePath: string) =>
+            ipcClient.invoke(IPCEventType.vcsTrustAuthority, { projectPath, certificatePath }) as Promise<RequestStatus<{ installed: boolean; output: string }>>,
+        signOut: (projectPath: string) =>
+            ipcClient.invoke(IPCEventType.vcsSignOut, { projectPath }) as Promise<RequestStatus<{ session: null }>>,
         push: (projectPath: string) =>
             ipcClient.invoke(IPCEventType.vcsPush, { projectPath }) as Promise<RequestStatus<VcsPushResult>>,
         /** Writes the working tree: re-read every document once this resolves. */
@@ -541,6 +568,23 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
             ipcClient.invoke(IPCEventType.signingMacIdentities, {}) as Promise<RequestStatus<{ identities: MacSigningIdentity[] }>>,
     },
 
+    /**
+     * Plugin build-config secrets, in the same machine vault. The value goes up
+     * once and a handle comes back; there is no way to read a value back out.
+     */
+    pluginBuildSecret: {
+        /** `value` is plain text. Do not log it or keep it after the call. */
+        set: (value: string, handle?: string) =>
+            ipcClient.invoke(IPCEventType.pluginBuildSecretSet, { value, handle }) as Promise<
+                RequestStatus<{ handle: string; available: boolean }>
+            >,
+        /** False means "set, but not on this machine" as well as "never set". */
+        available: (handle: string) =>
+            ipcClient.invoke(IPCEventType.pluginBuildSecretAvailable, { handle }) as Promise<
+                RequestStatus<{ available: boolean }>
+            >,
+    },
+
     blueprintPersistence: {
         getAll: (projectRef: BlueprintPersistenceProjectRef) =>
             ipcClient.invoke(IPCEventType.blueprintPersistenceGetAll, { projectRef }) as Promise<RequestStatus<{ values: Record<string, unknown> }>>,
@@ -556,6 +600,28 @@ export const IPCInterface: Window[typeof RendererInterfaceKey] = {
         fetch: (projectPath: string, request: BlueprintNetworkFetchRequest) =>
             ipcClient.invoke(IPCEventType.blueprintNetworkFetch, { projectPath, request }) as Promise<
                 RequestStatus<{ result: BlueprintNetworkFetchResult }>
+            >,
+    },
+
+    blueprintExternalLink: {
+        open: (projectPath: string, request: BlueprintOpenExternalRequest) =>
+            ipcClient.invoke(IPCEventType.blueprintExternalLinkOpen, { projectPath, request }) as Promise<
+                RequestStatus<{ result: BlueprintOpenExternalResult }>
+            >,
+        openForPlugin: (pluginId: string, request: BlueprintOpenExternalRequest) =>
+            ipcClient.invoke(IPCEventType.blueprintExternalLinkOpenForPlugin, { pluginId, request }) as Promise<
+                RequestStatus<{ result: BlueprintOpenExternalResult }>
+            >,
+    },
+
+    blueprintProgress: {
+        write: (projectPath: string, request: GameProgressExportRequest) =>
+            ipcClient.invoke(IPCEventType.blueprintProgressWrite, { projectPath, request }) as Promise<
+                RequestStatus<{ result: GameProgressExportResult }>
+            >,
+        read: (projectPath: string) =>
+            ipcClient.invoke(IPCEventType.blueprintProgressRead, { projectPath }) as Promise<
+                RequestStatus<{ result: GameProgressImportResult }>
             >,
     },
 

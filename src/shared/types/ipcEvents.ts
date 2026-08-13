@@ -11,6 +11,12 @@ import type { GameRuntimeLaunchEntry, PreviewStatus } from "./gameRuntime";
 import type { GameTestEventPayload, GameTestLaunchRequest, GameTestLaunchResult } from "./gameTest";
 import type { BuildPreflightFinding, GameBuildRequest, GameBuildStateSnapshot } from "./gameBuild";
 import type { BlueprintDebugEvent } from "./blueprint/debug";
+import type { BlueprintOpenExternalRequest, BlueprintOpenExternalResult } from "./blueprint/externalLink";
+import type {
+    GameProgressExportRequest,
+    GameProgressExportResult,
+    GameProgressImportResult,
+} from "./gameProgress";
 import type { BlueprintNetworkFetchRequest, BlueprintNetworkFetchResult } from "./blueprint/network";
 import type { DevModeSaveProjectRef, DevModeSaveRecord } from "./devModeSave";
 import type { PreviewStudioBlueprintOpenPayload } from "./previewStudioBlueprintOpen";
@@ -72,11 +78,15 @@ import type {
     VcsRestoreOptions,
     VcsRestoreResult,
     VcsPushResult,
+    VcsServerSession,
     VcsRevisionDiffResult,
     VcsStatus,
     VcsSyncResult,
+    VcsSignInOutcome,
     VcsSyncState,
     VcsThreeWayResult,
+    VcsWorkingFileRead,
+    VcsWorkingFileRequest,
     VcsWorkingTreeDiffResult,
 } from "./vcs";
 
@@ -84,6 +94,7 @@ export enum IPCEventType {
     getPlatform = "getPlatform",
     appTerminate = "app.terminate",
     appWindowControl = "app.window.setControl",
+    appDetachedWindowControl = "app.window.detachedControl",
     appWindowEditCommand = "app.window.editCommand",
     appWindowClose = "app.window.close",
     appWindowCloseWith = "app.window.closeWith",
@@ -228,11 +239,18 @@ export enum IPCEventType {
     signingKeystoreAliases = "signing.keystoreAliases",
     signingMacIdentities = "signing.macIdentities",
 
+    pluginBuildSecretSet = "pluginBuildSecret.set",
+    pluginBuildSecretAvailable = "pluginBuildSecret.available",
+
     blueprintPersistenceGetAll = "blueprintPersistence.getAll",
     blueprintPersistenceGetValue = "blueprintPersistence.getValue",
     blueprintPersistenceSetValue = "blueprintPersistence.setValue",
     blueprintPersistenceRemoveValue = "blueprintPersistence.removeValue",
     blueprintNetworkFetch = "blueprintNetwork.fetch",
+    blueprintExternalLinkOpen = "blueprintExternalLink.open",
+    blueprintExternalLinkOpenForPlugin = "blueprintExternalLink.openForPlugin",
+    blueprintProgressWrite = "blueprintProgress.write",
+    blueprintProgressRead = "blueprintProgress.read",
 
     pluginPermissionPromptLaunch = "plugin.permissionPrompt.launch",
     pluginPermissionGrant = "plugin.permission.grant",
@@ -284,6 +302,7 @@ export enum IPCEventType {
     vcsGetStatus = "vcs.getStatus",
     vcsGetHistory = "vcs.getHistory",
     vcsReadBlob = "vcs.readBlob",
+    vcsReadWorkingFile = "vcs.readWorkingFile",
     vcsReadRevisionDocuments = "vcs.readRevisionDocuments",
     vcsGetChangedPaths = "vcs.getChangedPaths",
     vcsDiffRevisions = "vcs.diffRevisions",
@@ -300,6 +319,10 @@ export enum IPCEventType {
     vcsGetRemote = "vcs.getRemote",
     vcsSetRemote = "vcs.setRemote",
     vcsGetSyncState = "vcs.getSyncState",
+    vcsGetServerSession = "vcs.getServerSession",
+    vcsSignIn = "vcs.signIn",
+    vcsSignOut = "vcs.signOut",
+    vcsTrustAuthority = "vcs.trustAuthority",
     vcsPush = "vcs.push",
     vcsSync = "vcs.sync",
     vcsClone = "vcs.clone",
@@ -374,6 +397,29 @@ export type IPCEvents = {
      * Used by the renderer when a native Edit-menu command routed to a surface action should
      * fall back to normal text editing because the user is in a text field.
      */
+    /**
+     * Drive one of the sending window's DETACHED windows (see `detachedWindowGuard`).
+     *
+     * A detached window is frameless and wears the editor's own title row as its title bar, so its
+     * minimise / maximise / close buttons are drawn by the renderer - but that renderer is the
+     * opener's, and every other window-control call resolves to "the window that sent this IPC".
+     * Sent blind, those buttons would drive the workspace window instead of the one they are drawn
+     * in. Hence the key: the popup names itself, and the main process looks it up among the
+     * children of the sender, which is also what stops a window from reaching another's.
+     */
+    [IPCEventType.appDetachedWindowControl]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            /** The detached window's key, as given to `window.open`'s frame name. */
+            key: string,
+            /** `status` only reads; the rest act and then report where the window ended up. */
+            control: "status" | "minimize" | "toggleMaximize" | "close",
+        },
+        response: {
+            status: WindowVisibilityStatus,
+        };
+    };
     [IPCEventType.appWindowEditCommand]: {
         type: IPCMessageType.message,
         consumer: IPCType.Host,
@@ -734,7 +780,7 @@ export type IPCEvents = {
         data: Record<string, never>;
         response: { canceled: boolean; filePath?: string; content?: string };
     };
-} & IPCMenuEvents & IPCFsEvents & IPCEditorEvents & IPCProjectWizardEvents & IPCWorkspaceEvents & IPCDevModeEvents & IPCPreviewEvents & IPCGameTestEvents & IPCGameBuildEvents & IPCSigningEvents & IPCBlueprintPersistenceEvents & IPCPluginPermissionEvents & IPCPluginManagerEvents & IPCUITemplateEvents & IPCAssetEvents & IPCPrivilegedEvents & IPCVcsEvents;
+} & IPCMenuEvents & IPCFsEvents & IPCEditorEvents & IPCProjectWizardEvents & IPCWorkspaceEvents & IPCDevModeEvents & IPCPreviewEvents & IPCGameTestEvents & IPCGameBuildEvents & IPCSigningEvents & IPCPluginBuildSecretEvents & IPCBlueprintPersistenceEvents & IPCPluginPermissionEvents & IPCPluginManagerEvents & IPCUITemplateEvents & IPCAssetEvents & IPCPrivilegedEvents & IPCVcsEvents;
 
 /**
  * Version control. Every event carries `projectPath`: Studio is
@@ -859,6 +905,19 @@ export type IPCVcsEvents = {
         consumer: IPCType.Host,
         data: VcsBlobRequest,
         response: { contentBase64: string };
+    };
+    /**
+     * The same file as the working tree holds it now - the other side of a comparison.
+     *
+     * Narrow on purpose: one versioned path, under a size ceiling, and nothing else. See
+     * `managers/vcs/workingFile.ts` for what it refuses and why each refusal is a refusal
+     * rather than an empty answer.
+     */
+    [IPCEventType.vcsReadWorkingFile]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: VcsWorkingFileRequest,
+        response: VcsWorkingFileRead;
     };
     /**
      * Every document at one revision, in one round trip.
@@ -1013,6 +1072,46 @@ export type IPCVcsEvents = {
         consumer: IPCType.Host,
         data: { projectPath: string },
         response: VcsSyncState;
+    };
+    /** Local read: who this installation is signed in to this project's server as. */
+    [IPCEventType.vcsGetServerSession]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { projectPath: string },
+        response: { session: VcsServerSession | null };
+    };
+    /**
+     * **Goes to the network**, twice: the sign-in endpoint and then the server itself.
+     *
+     * The token travels one way only. It is handed to the backend's own store and is never
+     * written to Studio's state, logged, or returned in the response.
+     */
+    [IPCEventType.vcsSignIn]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { projectPath: string; authUrl: string; token: string },
+        response: VcsSignInOutcome;
+    };
+    /**
+     * **Changes a setting of the operating system**, and is the only event here that does.
+     *
+     * Puts a server's certificate authority into this account's trust store, having been
+     * asked to by somebody who was shown its fingerprint. Only a certificate this process
+     * wrote is eligible - the path is checked against Studio's own directory, because a
+     * renderer names it and a renderer is where untrusted content ends up.
+     */
+    [IPCEventType.vcsTrustAuthority]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { projectPath: string; certificatePath: string },
+        response: { installed: boolean; output: string };
+    };
+    /** Local: clears the stored token as well as Studio's record of whose it was. */
+    [IPCEventType.vcsSignOut]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { projectPath: string },
+        response: { session: null };
     };
     [IPCEventType.vcsPush]: {
         type: IPCMessageType.request,
@@ -2065,6 +2164,57 @@ export type IPCSigningEvents = {
     };
 };
 
+/**
+ * Plugin build-config secrets, sealed in the same machine vault the signing
+ * passwords live in.
+ *
+ * Two events, and there is deliberately no third. The value goes up once, when
+ * the author types it, and what comes back is a handle - the project file stores
+ * that. Nothing here reads a secret back: unsealing happens in the main process
+ * alone, when a build needs the value, and a "read it" event would be the whole
+ * point of the vault undone.
+ */
+export type IPCPluginBuildSecretEvents = {
+    /**
+     * Seal a value and answer the handle to store. The payload is plaintext - do
+     * not log it, do not keep it, do not send it anywhere else.
+     */
+    [IPCEventType.pluginBuildSecretSet]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            /** Plain text, one way only. */
+            value: string;
+            /**
+             * The handle to fill in, when the project already refers to one and
+             * the author is supplying the value on this machine. Omit to mint one.
+             */
+            handle?: string;
+        },
+        response: {
+            /** What the project stores in place of the value. */
+            handle: string;
+            /** False when the OS keyring refused; the handle exists, the value was not stored. */
+            available: boolean;
+        };
+    };
+    /**
+     * Whether the secret behind a handle is on this machine and can be unsealed.
+     * False is the ordinary answer for a project a collaborator configured, and
+     * means "set, not available here" rather than "empty".
+     */
+    [IPCEventType.pluginBuildSecretAvailable]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            handle: string;
+        },
+        response: {
+            available: boolean;
+        };
+    };
+};
+
 export type IPCBlueprintPersistenceEvents = {
     [IPCEventType.blueprintPersistenceGetAll]: {
         type: IPCMessageType.request,
@@ -2125,6 +2275,85 @@ export type IPCBlueprintPersistenceEvents = {
         },
         response: {
             result: BlueprintNetworkFetchResult;
+        };
+    };
+    /**
+     * One Open Link node request, decided and performed by the main process on the Dev Mode
+     * preview's behalf.
+     *
+     * The renderer sends the address and never the permission: the handler reads the project's own
+     * declared addresses off disk and refuses anything else, which is what makes Dev Mode behave
+     * like the shipped game rather than like a window with Studio's privileges behind it.
+     *
+     * The project path, not a window handle, identifies whose declaration applies - the same shape
+     * the Fetch channel above uses.
+     */
+    [IPCEventType.blueprintExternalLinkOpen]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            projectPath: string;
+            request: BlueprintOpenExternalRequest;
+        },
+        response: {
+            result: BlueprintOpenExternalResult;
+        };
+    };
+    /**
+     * One runtime plugin's request to open an address, decided by the main process against that
+     * plugin's own declared patterns.
+     *
+     * A channel of its own rather than a flag on the one above, because the two consult different
+     * declarations and neither must be able to reach the other's. This one never looks at the
+     * project's variant list, and the Open Link node never looks at a plugin's manifest.
+     *
+     * `pluginId` selects whose declaration applies; the handler reads it from the installed
+     * plugin's manifest rather than taking any patterns from the renderer, which is what keeps this
+     * a way to honour the declaration instead of a way around it.
+     */
+    [IPCEventType.blueprintExternalLinkOpenForPlugin]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            pluginId: string;
+            request: BlueprintOpenExternalRequest;
+        },
+        response: {
+            result: BlueprintOpenExternalResult;
+        };
+    };
+    /**
+     * The Export Progress node's request, in a Dev Mode preview.
+     *
+     * Dev Mode has to behave like the packaged game, so the write is made where the packaged game
+     * makes it - in the process that owns the filesystem - and the file it writes is the very same
+     * one, named by the key the build would carry. The renderer sends what the playthrough holds
+     * and never which file: the handler derives the key from the project's own identity, exactly as
+     * the pack compiler does, so a preview cannot be talked into writing another title's document.
+     *
+     * The project path, not a window handle, identifies whose progress this is - the same shape the
+     * external-link channels above use.
+     */
+    [IPCEventType.blueprintProgressWrite]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            projectPath: string;
+            request: GameProgressExportRequest;
+        },
+        response: {
+            result: GameProgressExportResult;
+        };
+    };
+    /** The Import Progress node's request, read by the same process and keyed the same way. */
+    [IPCEventType.blueprintProgressRead]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            projectPath: string;
+        },
+        response: {
+            result: GameProgressImportResult;
         };
     };
 };

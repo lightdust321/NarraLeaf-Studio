@@ -103,6 +103,13 @@ import {
     BLUEPRINT_NODE_TYPE_FLOW_FOR_EACH,
     BLUEPRINT_NODE_TYPE_FLOW_FOR_LOOP,
     BLUEPRINT_NODE_TYPE_APP_GET_FULLSCREEN,
+    BLUEPRINT_NODE_TYPE_LAYER_CONFIRM,
+    BLUEPRINT_NODE_TYPE_LAYER_IS_MOUNTED,
+    BLUEPRINT_NODE_TYPE_LAYER_SHOW,
+    BLUEPRINT_NODE_TYPE_LAYER_WAIT,
+    BLUEPRINT_NODE_TYPE_APP_OPEN_EXTERNAL,
+    BLUEPRINT_NODE_TYPE_GAME_EXPORT_PROGRESS,
+    BLUEPRINT_NODE_TYPE_GAME_IMPORT_PROGRESS,
     BLUEPRINT_NODE_TYPE_SOUND_IS_PLAYING,
     BLUEPRINT_NODE_TYPE_NETWORK_FETCH,
     BLUEPRINT_NODE_TYPE_NETWORK_READ_RESPONSE_JSON,
@@ -133,6 +140,7 @@ import {
     BLUEPRINT_NODE_TYPE_GAME_AUTO_SAVE_LIST,
     BLUEPRINT_NODE_TYPE_GAME_HISTORY_GET,
     BLUEPRINT_NODE_TYPE_GAME_IS_GAME_OVERLAY,
+    BLUEPRINT_NODE_TYPE_GAME_GET_APP_TAG,
     BLUEPRINT_NODE_TYPE_GAME_IS_IN_GAME,
     BLUEPRINT_NODE_TYPE_GAME_IS_NVL_MODE,
     BLUEPRINT_NODE_TYPE_GAME_IS_OPTION_PICKED,
@@ -263,6 +271,8 @@ import {
     normalizeBlueprintVector2D,
 } from "@shared/types/blueprint/valueTypes";
 import { blueprintCharacterColorOrDefault } from "@shared/types/blueprint/characterInfo";
+import { RELEASE_APP_TAG } from "@shared/types/appTag";
+import { BLUEPRINT_APP_TAG_OUTPUT_PIN_ID } from "./appTagNodes";
 import type { BehaviorGraphValueExecution } from "../../behavior-graph/BehaviorNodeRegistry";
 import type { UIListItemScope } from "@shared/types/ui-editor/list";
 import type { UIHostAdapter } from "@/lib/ui-editor/runtime/types";
@@ -1570,6 +1580,59 @@ function resolveVisitedNodeOutput(
 }
 
 /**
+ * `Is Layer Mounted` - the layer family's one pure reader.
+ *
+ * Its own resolver because a pure node's `execute()` is never run: the executor only walks exec flow,
+ * so the value exists here or nowhere, and a pure node nobody registered resolves to `undefined`
+ * downstream with no error and no diagnostic. The handle arrives on a data pin rather than in
+ * `params`, so this recurses through {@link resolveDataPinValue} to read whatever `Show Layer` put
+ * there.
+ *
+ * No handle, or no host, reads as false rather than `undefined`: the pin is a non-nullable boolean,
+ * and "no such layer" is the honest answer for one that was never shown.
+ */
+function resolveLayerMountedNodeOutput(
+    graph: DataPinGraph,
+    nodeId: string,
+    nodeType: string,
+    portId: string,
+    params: Record<string, unknown>,
+    blueprintLocals: Record<string, unknown> | undefined,
+    depth: number,
+    runtime?: DataPinResolveRuntime,
+): unknown {
+    if (nodeType !== BLUEPRINT_NODE_TYPE_LAYER_IS_MOUNTED || portId !== "mounted") {
+        return undefined;
+    }
+    const handle = String(
+        resolveDataPinValue(graph, nodeId, "layer", params, blueprintLocals, depth + 1, runtime) ?? "",
+    ).trim();
+    if (!handle) {
+        return false;
+    }
+    return runtime?.hostAdapter?.blueprintRuntime?.hostApi?.layers?.isMounted(handle) === true;
+}
+
+/**
+ * `Get App Tag` - the build variant's name.
+ *
+ * Constant by construction, and the constant is the release name. The fold
+ * (`@shared/blueprint/appTagGraphFold`) substitutes the variant being packaged and deletes this node
+ * on the way into every bundle, and a graph it cannot reduce is refused at the build gate - so a
+ * node that survives to be read here belongs to a graph only Dev Mode or the preview is running,
+ * and neither of those ever assembles a bundle as anything but the release edition.
+ *
+ * Registered rather than left out because a pure node nobody registers here resolves to `undefined`
+ * downstream with no error and no diagnostic, which would read on screen as an empty variant name.
+ */
+function resolveAppTagNodeOutput(nodeType: string, portId: string): unknown {
+    if (nodeType !== BLUEPRINT_NODE_TYPE_GAME_GET_APP_TAG || portId !== BLUEPRINT_APP_TAG_OUTPUT_PIN_ID) {
+        return undefined;
+    }
+    return RELEASE_APP_TAG.name;
+}
+
+/**
  * `Get Character` - the addressable one. Kept out of {@link resolveGameNodeOutput} and dispatched
  * ahead of it because that function matches on bare port ids across the whole game family, and this
  * node's outputs would otherwise be captured by the speaker-scoped branches.
@@ -2659,6 +2722,23 @@ function resolveSelfOutput(
     if (selfNode.type === BLUEPRINT_NODE_TYPE_SOUND_PLAY && portId === "handle") {
         return readBlueprintNodeOutputValue(blueprintLocals, nodeId, portId);
     }
+    // Open Link publishes why it failed. Kept out of the cross-product list for the reason the
+    // network family below is: `error` is not a port name that list carries, and joining it would
+    // hand `error` to every node type in it.
+    if (selfNode.type === BLUEPRINT_NODE_TYPE_APP_OPEN_EXTERNAL && portId === "error") {
+        return readBlueprintNodeOutputValue(blueprintLocals, nodeId, portId);
+    }
+    // The progress pair, kept out of the cross-product list for the reason Open Link is: `error` is
+    // not a port name that list carries, and `sceneId` is the whole point of Import Progress - it
+    // hands the scene out as data for a later `Start Game`, so unregistered it would read as
+    // `undefined` there with nothing said about it.
+    if (
+        (selfNode.type === BLUEPRINT_NODE_TYPE_GAME_EXPORT_PROGRESS && portId === "error") ||
+        (selfNode.type === BLUEPRINT_NODE_TYPE_GAME_IMPORT_PROGRESS
+            && (portId === "sceneId" || portId === "error"))
+    ) {
+        return readBlueprintNodeOutputValue(blueprintLocals, nodeId, portId);
+    }
     // The network family, kept out of the cross-product list above on purpose: `response`, `text`
     // and `status` are new port names there, and joining that list would hand them to every node
     // type it covers while handing these three every port name in it.
@@ -2667,6 +2747,19 @@ function resolveSelfOutput(
             selfNode.type === BLUEPRINT_NODE_TYPE_NETWORK_READ_RESPONSE_TEXT ||
             selfNode.type === BLUEPRINT_NODE_TYPE_NETWORK_READ_RESPONSE_JSON) &&
         (portId === "response" || portId === "status" || portId === "error" || portId === "text" || portId === "value")
+    ) {
+        return readBlueprintNodeOutputValue(blueprintLocals, nodeId, portId);
+    }
+    // The layer family, kept out of the cross-product list above for the same reason the network one
+    // is: `layer` is an INPUT pin name on three of these nodes and an output on exactly one, and
+    // joining that list would hand the name to every node type in it. `Show Layer` publishes the
+    // handle every other layer node takes, `Wait For Layer` publishes what the layer closed with, and
+    // `Show Confirm` publishes which button was pressed and what it read; unregistered, all of them
+    // would read as `undefined` downstream with nothing said about it.
+    if (
+        (selfNode.type === BLUEPRINT_NODE_TYPE_LAYER_SHOW && portId === "layer") ||
+        (selfNode.type === BLUEPRINT_NODE_TYPE_LAYER_WAIT && portId === "result") ||
+        (selfNode.type === BLUEPRINT_NODE_TYPE_LAYER_CONFIRM && (portId === "index" || portId === "label"))
     ) {
         return readBlueprintNodeOutputValue(blueprintLocals, nodeId, portId);
     }
@@ -2751,6 +2844,23 @@ function resolveSelfOutput(
     );
     if (visitedOutput !== undefined) {
         return visitedOutput;
+    }
+    const layerMountedOutput = resolveLayerMountedNodeOutput(
+        graph,
+        nodeId,
+        selfNode.type,
+        portId,
+        selfNode.params ?? {},
+        blueprintLocals,
+        depth,
+        runtime,
+    );
+    if (layerMountedOutput !== undefined) {
+        return layerMountedOutput;
+    }
+    const appTagOutput = resolveAppTagNodeOutput(selfNode.type, portId);
+    if (appTagOutput !== undefined) {
+        return appTagOutput;
     }
     const getCharacterOutput = resolveGetCharacterNodeOutput(
         selfNode.type,

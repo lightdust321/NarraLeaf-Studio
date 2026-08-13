@@ -796,8 +796,8 @@ export const BLUEPRINT_NODE_TYPE_PAGE_GO = "blueprint.page.go" as const;
  * Pop the page opened last and reveal whatever it covered - the other half of Go Page.
  *
  * Every page a game opens over a running story (save, load, config, backlog) needs a way out, and
- * Go Page is not it: navigation is a stack, so "go to the page I came from" pushes a third layer
- * over the two already there and the game is still buried. The host has had `navigation.closeLayer`
+ * Go Page is not it: navigation is a stack, so "go to the page I came from" pushes a third page
+ * over the two already there and the game is still buried. The host has had `navigation.pageBack`
  * since the stack existed; until this node there was no way for an author to reach it.
  */
 export const BLUEPRINT_NODE_TYPE_PAGE_BACK = "blueprint.page.back" as const;
@@ -812,10 +812,57 @@ export const BLUEPRINT_NODE_TYPE_PAGE_IS_SURFACE_EXITING = "blueprint.page.isSur
 export const BLUEPRINT_NODE_TYPE_PAGE_IS_SURFACE_ENTERING = "blueprint.page.isSurfaceEntering" as const;
 export const BLUEPRINT_NODE_TYPE_PAGE_IS_SURFACE_TRANSITIONING = "blueprint.page.isSurfaceTransitioning" as const;
 export const BLUEPRINT_NODE_TYPE_PAGE_QUIT = "blueprint.page.quit" as const;
+/**
+ * Put a page on screen over whatever is already there, and hand back the handle that names it.
+ *
+ * The other half of `Go Page`, for the case that is not navigation at all: a confirm, a tooltip, a
+ * pause sheet. Go Page replaces the screen and Go back reveals what it covered, which is the wrong
+ * shape for something that has to appear *over* a page and give it back untouched - an author who
+ * built one out of the page stack had to remember to pop exactly as many pages as they pushed, and
+ * the story underneath was hidden the whole time.
+ */
+export const BLUEPRINT_NODE_TYPE_LAYER_SHOW = "blueprint.layer.show" as const;
+export const BLUEPRINT_NODE_TYPE_LAYER_HIDE = "blueprint.layer.hide" as const;
+/** Wait here until that layer closes, and read whatever it closed with. */
+export const BLUEPRINT_NODE_TYPE_LAYER_WAIT = "blueprint.layer.wait" as const;
+/**
+ * Close the layer this graph is running in, with a value for whoever is waiting on it.
+ *
+ * The page a layer shows never learns its own handle - it is a page like any other, and could be
+ * opened as one - so this is how the inside of a layer closes itself. On a page that is not a
+ * layer it does nothing.
+ */
+export const BLUEPRINT_NODE_TYPE_LAYER_CLOSE_SELF = "blueprint.layer.closeSelf" as const;
+export const BLUEPRINT_NODE_TYPE_LAYER_IS_MOUNTED = "blueprint.layer.isMounted" as const;
+/**
+ * Ask a question over the page that is already on screen, and continue on the answer.
+ *
+ * `Show Layer` and `Wait For Layer` fused, with one exec output per button, because that is the
+ * shape a question has: every answer leads somewhere different. Assembled out of the two nodes it
+ * stands for, the same graph is a handle, a wait, and a switch over an index whose meaning lives
+ * nowhere on the canvas - three rows of bookkeeping between the question and the branches that
+ * answer it.
+ */
+export const BLUEPRINT_NODE_TYPE_LAYER_CONFIRM = "blueprint.layer.confirm" as const;
 // App window nodes. The older node types in this group keep their `blueprint.page.*`
 // ids from when the category was named "Page"; only the palette label changed.
 export const BLUEPRINT_NODE_TYPE_APP_GET_FULLSCREEN = "blueprint.app.getFullscreen" as const;
 export const BLUEPRINT_NODE_TYPE_APP_SET_FULLSCREEN = "blueprint.app.setFullscreen" as const;
+/**
+ * Hand one web address to the player's browser.
+ *
+ * Only the addresses the build's variant declares are opened, and the shell that opens the page is
+ * what enforces that - not this node and not the graph. The `url` pin may be wired: the declaration
+ * is the boundary, so a computed address is as safe as a picked one, and one that is not declared
+ * leaves by `Failed` wherever it came from.
+ */
+export const BLUEPRINT_NODE_TYPE_APP_OPEN_EXTERNAL = "blueprint.app.openExternal" as const;
+
+/** Inspector param holding the picked address; read only when the `url` pin is unwired. */
+export const BLUEPRINT_EXTERNAL_LINK_PARAM_URL = "url";
+
+/** `dynamicOptionsSource` id for the addresses the project and its variants declare. */
+export const BLUEPRINT_EXTERNAL_LINK_OPTIONS_SOURCE = "externalLinks";
 export const BLUEPRINT_NODE_TYPE_GAME_START_STORY = "blueprint.game.startStory" as const;
 export const BLUEPRINT_NODE_TYPE_GAME_IS_IN_GAME = "blueprint.game.isInGame" as const;
 export const BLUEPRINT_NODE_TYPE_GAME_IS_GAME_OVERLAY = "blueprint.game.isGameOverlay" as const;
@@ -870,6 +917,32 @@ export const BLUEPRINT_NODE_TYPE_GAME_IS_SCENE_VISITED = "blueprint.game.isScene
 export const BLUEPRINT_NODE_TYPE_GAME_IS_OPTION_PICKED = "blueprint.game.isOptionPicked" as const;
 /** Wipe the running game's visited record. The `Clear Text Read` of this family. */
 export const BLUEPRINT_NODE_TYPE_GAME_CLEAR_VISITED = "blueprint.game.clearVisited" as const;
+/**
+ * The build variant this package is, as its name - the blueprint spelling of the story language's
+ * `AppTag`.
+ *
+ * Unlike every other reader in this family it has no play-time value at all. The name is decided
+ * when the package is produced, so `@shared/blueprint/appTagGraphFold` substitutes it and removes
+ * this node before the graph reaches a pack; a graph the fold cannot reduce to a decided branch is
+ * refused rather than shipped. A node that reaches the running game is therefore one only Dev Mode
+ * or the preview is executing, and both of those are always the release edition.
+ */
+export const BLUEPRINT_NODE_TYPE_GAME_GET_APP_TAG = "blueprint.game.getAppTag" as const;
+/**
+ * Hand this playthrough to another edition of the same title, and take one back.
+ *
+ * A demo and the full game are separate packages with separate app ids, so they keep separate
+ * user-data directories and their asset protection keys differ on purpose - the release build
+ * cannot read the demo's save files and must not try. These two nodes are the channel that does
+ * cross: one plain JSON document per title, holding the project-level variables, where the player
+ * had got to, and which scenes they had seen. See `@shared/types/gameProgress`.
+ *
+ * `Import Progress` deliberately does NOT jump anywhere. It hands the scene id out as data, and the
+ * author wires it into `Start Game` - which is the node that already knows how to start a story, in
+ * the graph that already knows what else should happen first.
+ */
+export const BLUEPRINT_NODE_TYPE_GAME_EXPORT_PROGRESS = "blueprint.game.progress.export" as const;
+export const BLUEPRINT_NODE_TYPE_GAME_IMPORT_PROGRESS = "blueprint.game.progress.import" as const;
 export const BLUEPRINT_NODE_TYPE_GAME_CHOOSE = "blueprint.game.choose" as const;
 export const BLUEPRINT_NODE_TYPE_GAME_NEXT = "blueprint.game.next" as const;
 export const BLUEPRINT_NODE_TYPE_GAME_SKIP = "blueprint.game.skip" as const;

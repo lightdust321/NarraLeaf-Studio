@@ -1,6 +1,6 @@
 import { IPCEventType } from "@shared/types/ipcEvents";
 import { IPCHandler } from "./handlers/IPCHandler";
-import { AppGlobalStateGetAllHandler, AppGlobalStateGetHandler, AppGlobalStateSetHandler, AppAddRecentProjectHandler, AppRemoveRecentProjectHandler, AppRevealRecentProjectHandler, AppCheckRecentProjectsHandler, AppInfoHandler, AppOpenExternalHandler, AppPickBackgroundImageHandler, AppPlatformInfoHandler, AppReadBackgroundImageHandler, AppTerminateHandler, AppWindowControlHandler, AppWindowCloseHandler, AppWindowCloseWithHandler, AppWindowEditCommandHandler, AppWindowGetControlHandler, AppWindowGetFullscreenHandler, AppWindowReadyHandler, AppWindowControlAbilityHandler, AppPropsHandler, AppSystemPathHandler, AppExportDiagnosticsHandler, AppProbeDownloadSourceHandler, AppCacheInventoryHandler, AppCacheClearHandler, AppGlobalStateDeleteHandler, AppExportSettingsHandler, AppImportSettingsHandler } from "./handlers/appAction";
+import { AppGlobalStateGetAllHandler, AppGlobalStateGetHandler, AppGlobalStateSetHandler, AppAddRecentProjectHandler, AppRemoveRecentProjectHandler, AppRevealRecentProjectHandler, AppCheckRecentProjectsHandler, AppInfoHandler, AppOpenExternalHandler, AppPickBackgroundImageHandler, AppPlatformInfoHandler, AppReadBackgroundImageHandler, AppTerminateHandler, AppWindowControlHandler, AppDetachedWindowControlHandler, AppWindowCloseHandler, AppWindowCloseWithHandler, AppWindowEditCommandHandler, AppWindowGetControlHandler, AppWindowGetFullscreenHandler, AppWindowReadyHandler, AppWindowControlAbilityHandler, AppPropsHandler, AppSystemPathHandler, AppExportDiagnosticsHandler, AppProbeDownloadSourceHandler, AppCacheInventoryHandler, AppCacheClearHandler, AppGlobalStateDeleteHandler, AppExportSettingsHandler, AppImportSettingsHandler } from "./handlers/appAction";
 import { AppCountWorkspaceWindowsHandler, AppRequestWorkspaceViewHandler, AppSettingsWindowLaunchHandler } from "./handlers/settingAction";
 import { AppUpdateCheckHandler, AppUpdateDownloadHandler, AppUpdateGetStateHandler, AppUpdateInstallHandler } from "./handlers/updateAction";
 import {
@@ -12,11 +12,13 @@ import {
 } from "./handlers/fsAction";
 import {
     VcsGetAvailabilityHandler, VcsIsRepositoryHandler, VcsGetInfoHandler, VcsGetHistoryHandler, VcsReadBlobHandler,
+    VcsReadWorkingFileHandler,
     VcsReadRevisionDocumentsHandler, VcsGetChangedPathsHandler, VcsGetThreeWayHandler, VcsGetMergeBaseHandler,
     VcsDiffRevisionsHandler, VcsDiffWorkingTreeHandler,
     VcsInitRepositoryHandler,
     VcsGetStatusHandler, VcsCommitHandler, VcsCheckpointHandler, VcsRestoreRevisionHandler,
     VcsGetRemoteHandler, VcsSetRemoteHandler, VcsGetSyncStateHandler, VcsPushHandler, VcsSyncHandler, VcsCloneHandler,
+    VcsGetServerSessionHandler, VcsSignInHandler, VcsSignOutHandler, VcsTrustAuthorityHandler,
     VcsGetMergeStateHandler, VcsGetMergeDocumentHandler, VcsResolveConflictsHandler, VcsCompleteMergeHandler, VcsUnresolveConflictsHandler,
     VcsRestartConflictsHandler, VcsAbortMergeHandler,
 } from "./handlers/vcsAction";
@@ -73,6 +75,8 @@ import {
     GameBuildStartHandler,
 } from "./handlers/gameBuildAction";
 import {
+    PluginBuildSecretAvailableHandler,
+    PluginBuildSecretSetHandler,
     SigningImportHandler,
     SigningInspectHandler,
     SigningKeystoreAliasesHandler,
@@ -116,6 +120,14 @@ import {
 } from "./handlers/blueprintPersistenceAction";
 import { BlueprintNetworkFetchHandler } from "./handlers/blueprintNetworkAction";
 import {
+    BlueprintExternalLinkOpenForPluginHandler,
+    BlueprintExternalLinkOpenHandler,
+} from "./handlers/blueprintExternalLinkAction";
+import {
+    BlueprintProgressReadHandler,
+    BlueprintProgressWriteHandler,
+} from "./handlers/blueprintProgressAction";
+import {
     PrivilegedBashExecuteHandler,
     PrivilegedFsCallHandler,
     PrivilegedPermissionRevokePluginHandler,
@@ -134,6 +146,7 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
 
         new AppPropsHandler(),
         new AppWindowControlHandler(),
+        new AppDetachedWindowControlHandler(),
         new AppWindowCloseHandler(),
         new AppWindowEditCommandHandler(),
         new AppWindowCloseWithHandler(),
@@ -239,6 +252,10 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new SigningKeystoreAliasesHandler(),
         new SigningMacIdentitiesHandler(),
 
+        // Plugin build-config secrets (same vault; the value goes up, a handle comes back)
+        new PluginBuildSecretSetHandler(),
+        new PluginBuildSecretAvailableHandler(),
+
         // Blueprint persistent variable storage handlers
         new BlueprintPersistenceGetAllHandler(),
         new BlueprintPersistenceGetValueHandler(),
@@ -247,6 +264,14 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
 
         // Blueprint network handler (the Fetch node)
         new BlueprintNetworkFetchHandler(),
+
+        // Blueprint external link handler (the Open Link node)
+        new BlueprintExternalLinkOpenHandler(),
+        new BlueprintExternalLinkOpenForPluginHandler(),
+
+        // Blueprint progress handlers (the Export/Import Progress nodes)
+        new BlueprintProgressWriteHandler(),
+        new BlueprintProgressReadHandler(),
 
         // Plugin permission handlers
         new PluginPermissionPromptLaunchHandler(),
@@ -320,6 +345,7 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new VcsGetStatusHandler(),
         new VcsGetHistoryHandler(),
         new VcsReadBlobHandler(),
+        new VcsReadWorkingFileHandler(),
         new VcsReadRevisionDocumentsHandler(),
         new VcsGetChangedPathsHandler(),
         new VcsDiffRevisionsHandler(),
@@ -335,6 +361,10 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new VcsAbortMergeHandler(),
         new VcsGetRemoteHandler(),
         new VcsSetRemoteHandler(),
+        new VcsGetServerSessionHandler(),
+        new VcsSignInHandler(),
+        new VcsSignOutHandler(),
+        new VcsTrustAuthorityHandler(),
         new VcsGetSyncStateHandler(),
         new VcsPushHandler(),
         new VcsSyncHandler(),

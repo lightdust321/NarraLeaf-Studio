@@ -34,6 +34,8 @@ export const project = {
     // 区分子页里各块内容的小标题。标题只用名词，不写成句子：底下的行自己会说做什么。
     group: {
         details: "详情",
+        appTags: "构建版本",
+        userData: "玩家文件",
         icons: "图标",
         dependencies: "依赖",
         saving: "存档",
@@ -46,6 +48,7 @@ export const project = {
         security: "安全",
         signing: "签名",
         optimization: "优化",
+        crash: "崩溃",
         mobile: "移动端",
     },
     home: {
@@ -73,6 +76,71 @@ export const project = {
         copyrightTextHelper: "随游戏一起发布为 COPYRIGHT.txt；留空则不生成该文件",
         descriptionPlaceholder: "描述你的项目…",
         required: "必填",
+    },
+    // 发布出去的游戏把属于玩家的东西写在哪里。只陈述，不提供开关：这一部分没有任何设置，也不点名
+    // 任何平台，把这些交给谁是作者自己的判断。描述只说这些路径是什么，到此为止。
+    userData: {
+        description: "发布后的游戏把玩家的存档与进度存放在这里。目录名取自标识符，所以改应用名称不会挪动它。",
+        copy: "复制位置",
+        copied: "位置已复制",
+        copyFailed: "无法复制位置",
+        platform: {
+            windows: "Windows",
+            macos: "macOS",
+            linux: "Linux",
+        },
+        content: {
+            saves: "存档槽",
+            persistence: "持久变量、已解锁内容与插件数据",
+        },
+    },
+    // 构建版本：同一个工程能发布出的几个版本。什么是构建版本、继承是什么意思，都在标题旁 `?` 打开的
+    // `appTags` 帮助主题里；这里的文案只命名控件，并说明按下去会发生什么。
+    appTags: {
+        add: "新增版本",
+        newTagName: "新版本",
+        nameTitle: "名称",
+        fields: {
+            displayName: "应用名称",
+            identifier: "标识符",
+            version: "版本",
+        },
+        // 只在该字段自己填了值时出现在它旁边，所以它既是「此处被覆盖」的标记，也是取消覆盖的入口。
+        restore: "恢复继承",
+        reachableTitle: "可以开始的场景",
+        // 该版本的构建可以交给玩家浏览器打开的地址。按这份清单决定什么来命名，而不是按机制；整份
+        // 清单一起覆盖：一个版本要么有自己的清单，要么读工程的。
+        links: {
+            title: "游戏可以打开的链接",
+            add: "新增链接",
+            remove: "移除链接",
+            placeholder: "https://example.com/store",
+            invalid: "只有以 http:// 或 https:// 开头的地址可以打开",
+        },
+        // 该版本的构建在剧本走完之后显示的页面。按作者看到的结果命名，而不是按背后的引擎事件。
+        ending: {
+            title: "剧本结束后显示的页面",
+            // 这是一个真正的选项，不是「没填」：画面停在最后一帧，也就是这个字段出现之前每个构建的行为。
+            none: "不显示任何页面",
+        },
+        // 在打开的版本里紧挨删除按钮：确认框接下来要说的就是这个数字。
+        usedBy: {
+            one: "被 {count} 处引用",
+            other: "被 {count} 处引用",
+        },
+        delete: "删除",
+        deleteConfirm: "删除「{name}」？",
+        // 如实说明后果：指向该版本的引用不会被改写，从此按发布版本的值读取。`{name}` 是发布版本的
+        // 名称，插值而不是写死在这里，将来改名时这句会跟着改。
+        deleteDetail: {
+            one: "{count} 处引用将回落到 {name}",
+            other: "{count} 处引用将回落到 {name}",
+        },
+        // 后果的另一半，说的是那些写在剧本里的引用：截断点会保留下来，而不指向任何版本的截断点不再截断
+        deleteDetailCuts: {
+            one: "剧本中的 {count} 处截断点将保留，并不再生效",
+            other: "剧本中的 {count} 处截断点将保留，并不再生效",
+        },
     },
     assets: {
         master: "选择应用图标",
@@ -220,6 +288,13 @@ export const project = {
         },
     },
     settings: {
+        crashPolicyTitle: "游戏停止工作时",
+        crashPolicyDescription: "三种方式都会把错误写入游戏日志",
+        crashPolicy: {
+            details: "显示错误内容",
+            log: "只说明已停止",
+            restart: "重新启动游戏",
+        },
         allowHttpTitle: "允许 HTTP",
         allowHttpDescription: "关闭时，游戏将被限制在应用协议内，所有 HTTP/HTTPS 请求均会被阻止",
         allowHttpWebHint: "Web 导出不受此项限制，该构建本身通过 HTTP 提供；网络节点在 Web 导出中仍会运行",
@@ -247,6 +322,26 @@ export const project = {
             landscape: "横屏",
             portrait: "竖屏",
             auto: "跟随设备",
+        },
+        stageFitTitle: "屏幕适配",
+        stageFitDescription: "对移动端构建与开发模式生效；桌面与 Web 始终留黑边",
+        stageFit: {
+            contain: "留黑边",
+            cover: "填满并裁剪",
+        },
+        cropAnchorYTitle: "垂直保留",
+        cropAnchorYDescription: "屏幕比舞台更宽时保留哪一部分",
+        cropAnchorY: {
+            top: "顶部",
+            center: "居中",
+            bottom: "底部",
+        },
+        cropAnchorXTitle: "水平保留",
+        cropAnchorXDescription: "屏幕比舞台更窄时保留哪一部分",
+        cropAnchorX: {
+            left: "左侧",
+            center: "居中",
+            right: "右侧",
         },
     },
     dependencies: {

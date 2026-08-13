@@ -43,6 +43,8 @@ import { staticSurfaceHostAdapter, type OpenSurfaceOptions, type PageProps, type
  */
 export type GameUiSlotHostOptions = {
     sessionId: string;
+    /** The player asked for less motion: the widgets on a slot surface stay put. */
+    reducedMotion?: boolean;
     core: BlueprintRuntimeCore | null;
     bundle: DevModeBundle;
     rendererRegistry: ElementRendererRegistry;
@@ -53,7 +55,7 @@ export type GameUiSlotHostOptions = {
         props?: PageProps,
         options?: OpenSurfaceOptions,
     ) => Promise<void>;
-    closeLayerWithTransition: () => Promise<void>;
+    goBackWithTransition: () => Promise<void>;
     quitApplication: () => Promise<void>;
     /** Hosts without a real application window (story preview) leave these unset. */
     getFullscreen?: () => Promise<boolean>;
@@ -188,7 +190,7 @@ export function useStageSlotSurfaceRuntime(input: {
             pageProps: {},
             emit: event => core.debug.emit(event),
             onOpenSurface: options.openSurfaceWithTransition,
-            onCloseLayer: options.closeLayerWithTransition,
+            onPageBack: options.goBackWithTransition,
             onQuitApplication: options.quitApplication,
             onGetFullscreen: options.getFullscreen,
             onSetFullscreen: options.setFullscreen,
@@ -404,6 +406,10 @@ export function StageSlotSurfaceBody(props: {
                     onRuntimeSubscriptionsReady={handleRuntimeSubscriptionsReady}
                     surfacePointerEvents={surfacePointerEvents}
                     passive={passive}
+                    // A Game UI slot has no page animation of its own - it appears when the scene
+                    // says so - but the widgets on it can still arrive and leave on their own terms.
+                    elementAnimations
+                    reducedMotion={options.reducedMotion === true}
                     // The uidoc here is the compiled bundle's; nothing edits it in place.
                     staticDocument
                 />

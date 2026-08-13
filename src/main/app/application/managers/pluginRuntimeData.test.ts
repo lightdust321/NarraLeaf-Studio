@@ -23,6 +23,8 @@ function manifest(runtimeData: string[]): NormalizedPluginManifestV2 {
             runtimeCapabilities: [],
             sidecars: [],
             buildDependencies: [],
+            buildConfig: [],
+            externalLinks: [],
         },
         permissions: [],
     };

@@ -20,6 +20,8 @@ function manifest(id: string, version: string, blueprintNodes: string[] = [], wi
             runtimeCapabilities: [],
             sidecars: [],
             buildDependencies: [],
+            buildConfig: [],
+            externalLinks: [],
         },
         permissions: [],
     };

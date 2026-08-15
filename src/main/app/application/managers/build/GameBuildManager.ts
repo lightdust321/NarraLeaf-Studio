@@ -73,6 +73,7 @@ import {
     signingPlatformForTarget,
     signingReachesNetwork,
 } from "./preflight";
+import { formatArtifactSizeReport, measureBuildArtifacts } from "./artifactSize";
 import { optimizeWebExportImages } from "./optimizeWebExport";
 import { openWebImageCodec, type WebImageCodec } from "./webImageCodec";
 import { findMacSigningIdentities, macIdentityPresent } from "./macSigningIdentity";
@@ -93,7 +94,7 @@ import type { ShippedContentAuditReport } from "@/buildWorker/compileWorkerProto
 // vitest, so a value import through it fails only under test.
 import { asarUnpackedPath } from "../../../../buildWorker/asarUnpackedPath";
 import { readProjectConfigFromDir } from "../../utils/projectConfigFile";
-import { getMainLocale } from "../../i18n";
+import { getMainLocale, getMainTranslator } from "../../i18n";
 import { readProjectAppTagDocumentFromDir, readProjectAppTagsFromDir } from "../../utils/appTagsFile";
 import {
     createEmptyAppTagDocument,
@@ -131,6 +132,7 @@ import type {
 } from "@/buildWorker/protocol";
 import { currentDownloadRewrites } from "../downloadRewrites";
 import { collectVariantContentFindings } from "./variantContentPreflight";
+import { collectProgressCarryFindings } from "./progressCarryPreflight";
 
 type BuildSession = {
     id: string;
@@ -707,6 +709,10 @@ export class GameBuildManager {
         if (targets.some(target => target.platform === "web") && this.encryptAssetsEnabled(projectConfig)) {
             findings.push({ code: "web-unprotected", severity: "warning", section: "content" });
         }
+        findings.push(...await collectProgressCarryFindings({
+            projectPath: normalizedProjectPath,
+            platforms: targets.map(target => target.platform),
+        }));
         // The one step in the optimization pipeline that changes what the player
         // sees. It is opt-in, but a setting turned on months ago is a setting
         // nobody remembers, and this is the last moment before it is applied.
@@ -979,12 +985,21 @@ export class GameBuildManager {
                 // it: the desktop pack and the web/mobile one are the same game under one variant.
                 appTag: { id: appTag.id, name: appTag.name },
                 declaredScenes,
+                // The one compile that produces something a player receives, so the one that plans a
+                // scene drop and refuses a graph it cannot fold.
+                packaging: true,
                 // The compile can refuse this build (a blueprint whose variant test does not come out
                 // a constant), and that sentence is the author's to read.
                 locale: getMainLocale(this.app),
                 encryptionKey,
                 appId: identity.appId,
+                productName: identity.productName,
+                ...(identity.identifier ? { identifier: identity.identifier } : {}),
                 ...(sidecarPlatformKey ? { sidecarPlatformKey } : {}),
+                // Every desktop target this one pack serves. A plugin's platform-scoped build config
+                // resolves against it: one platform selected is one answer, several are an answer
+                // only when the author gave them all the same value.
+                platforms: [...new Set(desktopTargets.map(target => target.platform))],
                 // The compile runs in a utility process, so the build dependency
                 // cache root travels with the input rather than being read from
                 // Electron on the far side.
@@ -1019,7 +1034,16 @@ export class GameBuildManager {
                 mode: "production",
                 appTag: { id: appTag.id, name: appTag.name },
                 declaredScenes,
+                packaging: true,
                 locale: getMainLocale(this.app),
+                // The browser export and both mobile repacks read this one compile, so all three are
+                // what a platform-scoped plugin field has to agree across.
+                platforms: [
+                    ...new Set([
+                        ...(webTarget ? ["web" as const] : []),
+                        ...mobileTargets.map(target => target.platform),
+                    ]),
+                ],
                 shell: "web",
             }, {
                 onStart: worker => { session.worker = worker; },
@@ -1136,19 +1160,25 @@ export class GameBuildManager {
         const artifacts = await this.runWorker(session, workerConfig);
         // A cancel that raced the worker's completion must win over "done".
         this.ensureNotCancelled(session);
+        // Measured before the snapshot is published so the console line below and anything else
+        // reading the finished build report the same numbers off one walk of the output. Sizing is
+        // best-effort and cannot reject, so a build that packaged successfully still finishes here.
+        const artifactSizes = await measureBuildArtifacts(artifacts);
         session.snapshot = {
             status: "done",
             startedAt: session.snapshot.startedAt,
             finishedAt: Date.now(),
             platforms: session.snapshot.platforms,
             artifacts,
+            artifactSizes,
             outputDir,
         };
         this.emit(session, {
             level: "success",
             source: "Build",
             message: artifacts.length > 0
-                ? `build finished:\n${artifacts.map(a => path.relative(session.projectPath, a)).join("\n")}`
+                ? "build finished:\n"
+                    + formatArtifactSizeReport(artifactSizes, session.projectPath, getMainTranslator(this.app))
                 : `build finished: ${path.relative(session.projectPath, outputDir)}`,
         });
         // Absent (older stored selections, non-UI callers) keeps the pre-setting
@@ -2031,7 +2061,14 @@ export class GameBuildManager {
         projectConfig: ProjectConfigData | null,
         projectPath: string,
         variant: ProjectAppTag,
-    ): { appId: string; productName: string; artifactBaseName: string; version: string; copyright?: string } {
+    ): {
+        appId: string;
+        productName: string;
+        identifier?: string;
+        artifactBaseName: string;
+        version: string;
+        copyright?: string;
+    } {
         const overrides = variant.overrides;
         // What the project itself is called. Kept apart from the product name below, because the
         // artifacts are named from this and the edition, never from a variant's renamed application.
@@ -2072,6 +2109,7 @@ export class GameBuildManager {
         return {
             appId,
             productName,
+            ...(identifier ? { identifier } : {}),
             artifactBaseName: gameBuildArtifactBaseName(
                 projectName,
                 isBuiltinAppTagId(variant.id) ? null : variant.name,

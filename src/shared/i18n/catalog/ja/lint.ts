@@ -59,9 +59,14 @@ export const lint = {
             description: "選んだビルド対象の一部が再生できないコーデック",
             message: "{asset} は {platform} で再生できない",
         },
+        networkFetchNotAllowlisted: {
+            title: "許可一覧にないアドレス",
+            description: "このプロジェクトが許可していないアドレスを指す Fetch ノード",
+            message: "{url} はこのプロジェクトのネットワーク要求許可一覧にない",
+        },
         networkFetchDisallowed: {
             title: "ネットワークを使えないのにネットワークノードがある",
-            description: "HTTP を許可していないプロジェクトの中のネットワークノード",
+            description: "ネットワークポリシーが「使わない」のプロジェクトにあるネットワークノード",
             message: "{blueprint} はネットワーク要求を行うが、このプロジェクトはそれを許可していない",
         },
         storyInvalidCommand: {
@@ -150,10 +155,25 @@ export const lint = {
             description: "実行するものが何もつながっていないイベントレイヤー",
             message: "このイベントは何も実行しない",
         },
-        blueprintExternalLinkUndeclared: {
-            title: "宣言されていないリンク",
-            description: "どのビルドバリアントも宣言していないアドレスを持つリンクを開くノード",
-            message: "{url} はどのビルドバリアントも宣言していないので、どのビルドもこれを開かない",
+        uiUnlocalizedText: {
+            title: "ローカライズされていないテキスト",
+            description: "第二の言語がある工程で、ウィジェットに直接書かれた文",
+            message: "{text} はローカライズキーにつながっていない",
+        },
+        uiPageUnreachable: {
+            title: "たどり着けないページ",
+            description: "どこからも開かれず、埋め込まれてもいない、開始ページでもないページ",
+            message: "このページを開くものがどこにもない",
+        },
+        uiEmptyBehavior: {
+            title: "処理のないボタン",
+            description: "押せるのに、聞いているものが何もないウィジェット",
+            message: "押しても何も動かない",
+        },
+        blueprintSaveFieldEmpty: {
+            title: "セーブ項目が空",
+            description: "実行される Save Game ノードで、宣言済みのセーブ項目が空のまま",
+            message: "{field} が空なので、このセーブには既定値が書き込まれる",
         },
         variablesUndeclared: {
             title: "宣言のない変数",
@@ -237,6 +257,8 @@ export const lint = {
         network: "ネットワーク",
         story: "ストーリー",
         blueprint: "ブループリント",
+        // 内部の「Surface」ではなく、作者が目にする言葉で呼ぶ。ここはページとその上の部品の話。
+        ui: "ページ",
         variables: "変数",
         text: "テキスト",
         localization: "ローカライズ",

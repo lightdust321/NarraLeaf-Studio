@@ -495,6 +495,22 @@ export const BLUEPRINT_HOST_API_M1_CAPABILITIES: BlueprintHostApiContract = {
             input: { id: "" },
             output: null,
         },
+        getSaveTimes: {
+            capabilityId: "game.getSaveTimes",
+            purity: "effectful",
+            callableFromBinding: false,
+            async: true,
+            input: { id: "" },
+            output: null,
+        },
+        getSaveLine: {
+            capabilityId: "game.getSaveLine",
+            purity: "effectful",
+            callableFromBinding: false,
+            async: true,
+            input: { id: "" },
+            output: null,
+        },
         getSavePreview: {
             capabilityId: "game.getSavePreview",
             purity: "effectful",

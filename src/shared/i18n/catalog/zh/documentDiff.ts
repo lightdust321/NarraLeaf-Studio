@@ -50,13 +50,15 @@ export const documentDiff = {
         root: "文档本身",
     },
     count: {
-        appTags: "构建版本",
+        appTags: "变体",
         assets: "素材",
         audioTracks: "音轨",
         brandColors: "配色",
         characterGroups: "角色分组",
         characters: "角色",
+        dictionaryWords: "词典词条",
         localizationKeys: "本地化键",
+        saveFields: "存档字段",
         storyBlocks: "故事行",
         storyChapters: "章节",
         storyScenes: "场景",
@@ -339,7 +341,11 @@ export const documentDiff = {
      * 是在跟同伴的改动对齐，不是在做三路合并。
      *
      * `notSaved` 是这整个界面之所以诚实的那一句——哪些冲突已经决定过，没有任何地方读得出来，
-     * 所以这份记录只属于这个窗口；说出来，好过暗示一份关掉标签页就没了的进度。
+     * 所以这份记录属于 Studio 而不属于仓库；说出来，好过暗示工程自己知道这份进度。
+     *
+     * 它原本还写着「仅在本窗口打开期间有效」，那句当时是真的，现在不是了：选择存在工程旁边的
+     * 一份草稿里（`mergeDecisionDraft`）。没变的是要紧的那一半——按下完成之前一个文件都不动，
+     * 所以现在只说这一句。草稿存在哪里不该由这行文案解释。
      */
     resolve: {
         tab: "合并",
@@ -366,7 +372,7 @@ export const documentDiff = {
             one: "还有 {count} 个文件没选边",
             other: "还有 {count} 个文件没选边",
         },
-        notSaved: "这些选择仅在本窗口打开期间有效；按下完成之前不会写入任何文件",
+        notSaved: "完成合并之前不会写入任何文件",
         abandon: "放弃合并",
         abandonConfirm: "放弃这次合并？",
         abandonConfirmDetail:

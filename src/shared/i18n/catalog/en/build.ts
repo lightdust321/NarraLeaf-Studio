@@ -63,7 +63,7 @@ export const build = {
         inherited: "From the project",
         // Where this variant's story stops. Counted from the cut points naming it, so the release
         // variant - which no cut point can name - always reads as the whole story.
-        boundary: "Content",
+        boundary: "Story end",
         endsNever: "Plays to the end of the story.",
         endsAt: {
             one: "Ends at {count} cut point. Nothing after it is in this build.",
@@ -106,8 +106,16 @@ export const build = {
         localesNone: "No localization is set up. The game ships in one language.",
         localeSource: "{name} (source)",
         network: "Network policy",
-        networkAllowHttp: "Plain HTTP is allowed.",
-        networkStrict: "Plain HTTP is blocked.",
+        networkPolicyName: {
+            off: "No network",
+            allowlist: "Allowlist",
+            any: "Any address",
+        },
+        networkPolicy: {
+            off: "The packaged game refuses every HTTP and HTTPS request.",
+            allowlist: "The packaged game reaches only the addresses on the project allowlist.",
+            any: "The packaged game can reach any address over HTTP or HTTPS.",
+        },
     },
     /**
      * The plugins page. Field labels and descriptions come from the plugin's manifest, so the only
@@ -201,6 +209,25 @@ export const build = {
         compressionNormal: "Normal",
         compressionStore: "None (fastest)",
     },
+    /**
+     * What a finished build came to on disk, printed under the list of artifacts in the console.
+     *
+     * The numbers themselves are not translated - the shared byte formatting is the same three
+     * letters in every locale Studio ships - so only the words around them live here.
+     */
+    size: {
+        /**
+         * Stands where a size would be for an artifact that could not be measured. Never "0 B":
+         * an author who reads that believes the build wrote nothing.
+         */
+        unknown: "size unknown",
+        /**
+         * The one total line. It counts the artifacts it managed to measure rather than all of
+         * them, so the sentence stays true when one of them could not be read.
+         */
+        totalOne: "Total size: {size} in 1 artifact.",
+        totalMany: "Total size: {size} in {count} artifacts.",
+    },
     mirror: {
         official: "official source",
         change: "Change",
@@ -237,7 +264,7 @@ export const build = {
         // or every platform of the build where one value covers them all. Never empty, so the
         // sentence reads the same either way.
         "plugin-config-missing": "{plugin} needs a value for {field} to build {platforms}.",
-        "plugin-secret-unavailable": "{plugin}'s {field} is set, but its value is not on this machine; secrets never travel with a project. Enter it again here to build {platforms}.",
+        "plugin-secret-unavailable": "{plugin}'s {field} was set on another machine and its value is not here. Enter it again to build {platforms}.",
         // Carries the cache path so an author on an offline machine still has a
         // way through: download the file elsewhere and save it there.
         "build-dependency-unavailable":
@@ -252,6 +279,9 @@ export const build = {
             + "a file executable. Build the {targetPlatform} target on a {targetPlatform} machine.",
         "encryption-key-unavailable": "Asset protection is on, but its key could not be read.",
         "web-unprotected": "Asset protection does not apply to the web export; its files ship unprotected.",
+        "progress-carry-unsupported":
+            "{blueprints} carries progress between editions, and a {platform} build refuses it: a page has no shared "
+            + "file to write, so both nodes take their failure branch.",
         "web-lossy-images": "Lossy image recompression is on, so the exported images are re-encoded at quality {quality} and lose detail permanently.",
         "mobile-template-missing": "The mobile shell templates are unavailable: {reason}",
         "mobile-payload-too-large": "This project's assets ({size}) exceed what a mobile package can hold.",
@@ -339,8 +369,8 @@ export const build = {
     contentBlockedScript: "The blueprint {location} is written in TypeScript and can start any scene. List the scenes it can start in the {variant} variant.",
     contentBlockedPlugin: "The {location} plugin can start any scene. List the scenes it can start in the {variant} variant.",
     contentBlockedSummary: {
-        one: "Build stopped: {count} thing can start a scene the {variant} build cannot read. See the console.",
-        other: "Build stopped: {count} things can start a scene the {variant} build cannot read. See the console.",
+        one: "Build stopped: {count} place can start a scene the {variant} build cannot read. See the console.",
+        other: "Build stopped: {count} places can start a scene the {variant} build cannot read. See the console.",
     },
     /** A listed scene that has since been deleted. A warning, not a stop: the answer still stands. */
     contentStaleDeclaration: "A scene listed for {location} in the {variant} variant is no longer in the project.",
@@ -386,8 +416,13 @@ export const build = {
      */
     networkNodeDisallowed: "{blueprint} makes a network request, which this project does not allow.",
     networkSummary: {
-        one: "Build stopped: {count} network node cannot run. Turn on Allow HTTP in project settings, or remove the node.",
-        other: "Build stopped: {count} network nodes cannot run. Turn on Allow HTTP in project settings, or remove the nodes.",
+        one: "Build stopped: {count} network node cannot run. Change the network policy in project settings, or remove the node.",
+        other: "Build stopped: {count} network nodes cannot run. Change the network policy in project settings, or remove the nodes.",
+    },
+    networkAddressNotAllowlisted: "{blueprint} requests {url}, which is not on this project's network request allowlist.",
+    networkAllowlistSummary: {
+        one: "Build stopped: {count} address is not on the network request allowlist. Add the address in project settings, or change the node.",
+        other: "Build stopped: {count} addresses are not on the network request allowlist. Add the addresses in project settings, or change the nodes.",
     },
     /** Printed when this computer has no converter, so the check could not be made at all. */
     mediaUnchecked: {

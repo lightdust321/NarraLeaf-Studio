@@ -1,7 +1,18 @@
 import { IPCEventType } from "@shared/types/ipcEvents";
 import { IPCHandler } from "./handlers/IPCHandler";
-import { AppGlobalStateGetAllHandler, AppGlobalStateGetHandler, AppGlobalStateSetHandler, AppAddRecentProjectHandler, AppRemoveRecentProjectHandler, AppRevealRecentProjectHandler, AppCheckRecentProjectsHandler, AppInfoHandler, AppOpenExternalHandler, AppPickBackgroundImageHandler, AppPlatformInfoHandler, AppReadBackgroundImageHandler, AppTerminateHandler, AppWindowControlHandler, AppDetachedWindowControlHandler, AppWindowCloseHandler, AppWindowCloseWithHandler, AppWindowEditCommandHandler, AppWindowGetControlHandler, AppWindowGetFullscreenHandler, AppWindowReadyHandler, AppWindowControlAbilityHandler, AppPropsHandler, AppSystemPathHandler, AppExportDiagnosticsHandler, AppProbeDownloadSourceHandler, AppCacheInventoryHandler, AppCacheClearHandler, AppGlobalStateDeleteHandler, AppExportSettingsHandler, AppImportSettingsHandler } from "./handlers/appAction";
+import { AppGlobalStateGetAllHandler, AppGlobalStateGetHandler, AppGlobalStateSetHandler, AppAddRecentProjectHandler, AppRemoveRecentProjectHandler, AppRevealRecentProjectHandler, AppCheckRecentProjectsHandler, AppInfoHandler, AppOpenExternalHandler, AppPickBackgroundImageHandler, AppPlatformInfoHandler, AppReadBackgroundImageHandler, AppReportRendererErrorHandler, AppTerminateHandler, AppWindowControlHandler, AppDetachedWindowControlHandler, AppWindowCloseHandler, AppWindowCloseWithHandler, AppWindowEditCommandHandler, AppWindowGetControlHandler, AppWindowGetFullscreenHandler, AppWindowReadyHandler, AppWindowControlAbilityHandler, AppPropsHandler, AppSystemPathHandler, AppExportDiagnosticsHandler, AppProbeDownloadSourceHandler, AppCacheInventoryHandler, AppCacheClearHandler, AppGlobalStateDeleteHandler, AppExportSettingsHandler, AppImportSettingsHandler } from "./handlers/appAction";
 import { AppCountWorkspaceWindowsHandler, AppRequestWorkspaceViewHandler, AppSettingsWindowLaunchHandler } from "./handlers/settingAction";
+import {
+    SpellcheckCheckHandler,
+    SpellcheckClearHandler,
+    SpellcheckConfigureHandler,
+    SpellcheckDownloadHandler,
+    SpellcheckListAvailableHandler,
+    SpellcheckListInstalledHandler,
+    SpellcheckRemoveHandler,
+    SpellcheckStatusHandler,
+    SpellcheckSuggestHandler,
+} from "./handlers/spellcheckAction";
 import { AppUpdateCheckHandler, AppUpdateDownloadHandler, AppUpdateGetStateHandler, AppUpdateInstallHandler } from "./handlers/updateAction";
 import {
     FsStatHandler, FsListHandler, FsDetailsHandler, FsDirectorySizeHandler, FsRequestReadHandler, FsRequestReadDirHandler, FsRequestWriteHandler,
@@ -19,6 +30,7 @@ import {
     VcsGetStatusHandler, VcsCommitHandler, VcsCheckpointHandler, VcsRestoreRevisionHandler,
     VcsGetRemoteHandler, VcsSetRemoteHandler, VcsGetSyncStateHandler, VcsPushHandler, VcsSyncHandler, VcsCloneHandler,
     VcsGetServerSessionHandler, VcsSignInHandler, VcsSignOutHandler, VcsTrustAuthorityHandler,
+    VcsProbeServerHandler, VcsListServersHandler, VcsAddServerHandler, VcsForgetServerHandler,
     VcsGetMergeStateHandler, VcsGetMergeDocumentHandler, VcsResolveConflictsHandler, VcsCompleteMergeHandler, VcsUnresolveConflictsHandler,
     VcsRestartConflictsHandler, VcsAbortMergeHandler,
 } from "./handlers/vcsAction";
@@ -85,6 +97,7 @@ import {
     SigningRemoveHandler,
 } from "./handlers/signingAction";
 import { PluginPermissionGrantHandler, PluginPermissionPromptLaunchHandler } from "./handlers/pluginPermissionAction";
+import { ServerTrustPromptHandler } from "./handlers/serverTrustAction";
 import {
     PluginApproveHandler,
     PluginInstallFromRegistryHandler,
@@ -155,6 +168,7 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new AppWindowControlAbilityHandler(),
         new AppWindowReadyHandler(),
         new AppTerminateHandler(),
+        new AppReportRendererErrorHandler(),
         new AppGlobalStateGetHandler(),
         new AppGlobalStateSetHandler(),
         new AppGlobalStateGetAllHandler(),
@@ -182,6 +196,17 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new AppOpenExternalHandler(),
         new AppPickBackgroundImageHandler(),
         new AppReadBackgroundImageHandler(),
+
+        // Spellchecker handlers
+        new SpellcheckConfigureHandler(),
+        new SpellcheckClearHandler(),
+        new SpellcheckStatusHandler(),
+        new SpellcheckCheckHandler(),
+        new SpellcheckSuggestHandler(),
+        new SpellcheckListInstalledHandler(),
+        new SpellcheckListAvailableHandler(),
+        new SpellcheckDownloadHandler(),
+        new SpellcheckRemoveHandler(),
 
         // Project wizard handlers
         new ProjectWizardLaunchHandler(),
@@ -273,6 +298,9 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new BlueprintProgressWriteHandler(),
         new BlueprintProgressReadHandler(),
 
+        // The server trust question, in a window of its own
+        new ServerTrustPromptHandler(),
+
         // Plugin permission handlers
         new PluginPermissionPromptLaunchHandler(),
         new PluginPermissionGrantHandler(),
@@ -363,6 +391,10 @@ export function createDefaultIPCHandlers(): IPCHandler<IPCEventType>[] {
         new VcsSetRemoteHandler(),
         new VcsGetServerSessionHandler(),
         new VcsSignInHandler(),
+        new VcsProbeServerHandler(),
+        new VcsListServersHandler(),
+        new VcsAddServerHandler(),
+        new VcsForgetServerHandler(),
         new VcsSignOutHandler(),
         new VcsTrustAuthorityHandler(),
         new VcsGetSyncStateHandler(),

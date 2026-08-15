@@ -105,6 +105,13 @@ export const project = {
     // controls and say what pressing one does.
     appTags: {
         add: "Add variant",
+        // Names for the undo steps these leave behind ("Undo delete variant Demo").
+        history: {
+            add: "add variant {name}",
+            rename: "rename variant to {name}",
+            delete: "delete variant {name}",
+            edit: "edit build variants",
+        },
         newTagName: "New Variant",
         nameTitle: "Name",
         fields: {
@@ -121,13 +128,6 @@ export const project = {
         // The addresses a build of this variant may hand to the player's browser. Named for what the
         // list decides rather than for the mechanism, and stated as a group: a variant has its own
         // list or reads the project's.
-        links: {
-            title: "Links the game can open",
-            add: "Add link",
-            remove: "Remove link",
-            placeholder: "https://example.com/store",
-            invalid: "Only addresses starting with http:// or https:// can be opened.",
-        },
         // The page a build of this variant shows when its story runs out of rows. Named for what an
         // author sees happen rather than for the engine event behind it.
         ending: {
@@ -275,6 +275,12 @@ export const project = {
         // the `?` in this section's header. It was a paragraph here, and before that the same
         // paragraph on every field of every track.
         add: "Add track",
+        // Names for the undo steps these leave behind ("Undo delete track Ambience").
+        history: {
+            add: "add track {name}",
+            delete: "delete track {name}",
+            edit: "edit audio tracks",
+        },
         newTrackName: "New Track",
         nameTitle: "Name",
         parentTitle: "Routes into",
@@ -323,9 +329,29 @@ export const project = {
             log: "Say only that it stopped",
             restart: "Restart the game",
         },
-        allowHttpTitle: "Allow HTTP",
-        allowHttpDescription: "When off, the game is confined to the app protocol and all HTTP/HTTPS requests are blocked.",
-        allowHttpWebHint: "Not enforced in the Web export, which is itself served over HTTP. Network nodes still run there.",
+        networkPolicyTitle: "Network policy",
+        networkPolicy: {
+            off: "No network access",
+            allowlist: "Allowlisted addresses only",
+            any: "Any address",
+        },
+        networkPolicyDetail: {
+            off: "The game is confined to the app protocol. Every HTTP and HTTPS request is refused.",
+            allowlist: "Only addresses on the allowlist below can be requested. Every other request is refused.",
+            any: "The game can request any address over HTTP or HTTPS.",
+        },
+        networkPolicyWebHint: "The Web export is served over HTTP and cannot enforce the off position. It does enforce the allowlist, through the page policy.",
+        networkAllowlist: {
+            title: "Network request allowlist",
+            description: "One address or host pattern per row.",
+            matchHint: "A host on its own covers every path under it. * can replace the first host label (*.example.com) or end a path (/v1/*). The scheme, the host and the port must match exactly.",
+            placeholder: "https://api.example.com/*",
+            invalid: "Enter an http:// or https:// address. Use * as a leading host label or at the end of a path.",
+            add: "Add address",
+            remove: "Remove address",
+            fromPlugins: "Declared by installed plugins",
+            sidecarNote: "A program a plugin ships runs outside the game process and is not covered by the allowlist.",
+        },
         encryptAssetsTitle: "Encrypt assets",
         encryptAssetsDescription: "Encrypt assets, plugin code and the story bundle in packaged and previewed builds. Does not affect Dev Mode.",
         encryptAssetsWebHint: "Not applicable to the Web export: Web builds always ship without asset protection.",

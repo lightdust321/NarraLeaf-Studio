@@ -52,9 +52,14 @@ export const lint = {
             description: "部分已选构建目标不支持的编码",
             message: "{asset} 在 {platform} 上无法播放",
         },
+        networkFetchNotAllowlisted: {
+            title: "地址不在白名单内",
+            description: "Fetch 节点指向了本工程不允许的地址",
+            message: "{url} 不在本工程的网络请求白名单内",
+        },
         networkFetchDisallowed: {
             title: "网络节点无法访问网络",
-            description: "工程不允许 HTTP，但蓝图里有网络节点",
+            description: "工程的网络策略为不允许联网，但蓝图中有网络节点",
             message: "{blueprint} 发起了网络请求，本工程不允许",
         },
         storyInvalidCommand: {
@@ -104,16 +109,16 @@ export const lint = {
             message: "这个场景里没有任何行",
         },
         storyAppTagUnknown: {
-            title: "未知的构建变体",
+            title: "未知的变体",
             description: "行里比较的变体在工程中不存在",
-            message: "没有名为「{name}」的构建变体，这一行不会出现在任何构建里",
+            message: "没有名为「{name}」的变体，这一行不会出现在任何构建里",
         },
         storyCutPointOrphan: {
             title: "截断点没有对应的变体",
-            description: "工程里已经没有构建变体，但剧本里还留着截断点",
+            description: "工程里已经没有变体，但剧本里还留着截断点",
             // 这一行是失效而不是写错，所以句子说的是它现在的状态，而不是作者做了什么。两种处理都写进去，
             // 因为任何一种都是完整的答案。
-            message: "本工程没有构建变体，这个截断点不会截断任何内容。可以新增一个变体，或者删掉这一行",
+            message: "本工程没有变体，这个截断点不会截断任何内容。可以新增一个变体，或者删掉这一行",
         },
         storyCutPointUnreachable: {
             title: "截断点无法到达",
@@ -142,10 +147,25 @@ export const lint = {
             description: "事件层里没有接任何可执行的东西",
             message: "这个事件什么都不会执行",
         },
-        blueprintExternalLinkUndeclared: {
-            title: "未声明的链接",
-            description: "打开链接节点上的地址没有任何构建变体声明过",
-            message: "没有任何构建变体声明 {url}，因此任何构建都不会打开它",
+        uiUnlocalizedText: {
+            title: "未本地化的文本",
+            description: "工程已有第二种语言，控件上却直接写着原文",
+            message: "{text} 没有接到本地化键上",
+        },
+        uiPageUnreachable: {
+            title: "进不去的页面",
+            description: "没有任何地方打开、嵌入这个页面，它也不是启动页",
+            message: "没有任何地方会打开这个页面",
+        },
+        uiEmptyBehavior: {
+            title: "没有处理的按钮",
+            description: "可以点，但没有任何东西在听",
+            message: "点下去不会运行任何东西",
+        },
+        blueprintSaveFieldEmpty: {
+            title: "存档字段为空",
+            description: "会执行到的 Save Game 节点上，有声明过的存档字段没有填",
+            message: "{field} 没有填，这次存档写进去的会是它的默认值",
         },
         variablesUndeclared: {
             title: "未声明的变量",
@@ -229,6 +249,8 @@ export const lint = {
         network: "网络",
         story: "故事",
         blueprint: "蓝图",
+        // 跟着作者看得见的词叫：这一类说的是页面和页面上的控件，不叫内部的「Surface」。
+        ui: "页面",
         variables: "变量",
         text: "文本",
         localization: "本地化",

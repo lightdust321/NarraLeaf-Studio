@@ -62,7 +62,7 @@ export const build = {
         inherited: "プロジェクトから",
         // このバリアントのストーリーがどこで止まるか。名指しするカットポイントから数えるので、
         // どのカットポイントも名指しできないリリースのバリアントは、常にストーリー全体として読める。
-        boundary: "中身",
+        boundary: "物語の終わり",
         endsNever: "ストーリーの最後まで進む",
         endsAt: {
             other: "{count} 箇所のカットポイントで終わる。その先はこのビルドに入らない",
@@ -103,8 +103,16 @@ export const build = {
         localesNone: "ローカライズを設定していない。ゲームは 1 言語で配布される",
         localeSource: "{name}（原文）",
         network: "ネットワークの方針",
-        networkAllowHttp: "平文の HTTP を許可している",
-        networkStrict: "平文の HTTP を遮断している",
+        networkPolicyName: {
+            off: "使わない",
+            allowlist: "許可一覧",
+            any: "任意のアドレス",
+        },
+        networkPolicy: {
+            off: "パッケージしたゲームは HTTP と HTTPS の要求をすべて拒否する",
+            allowlist: "パッケージしたゲームはプロジェクトの許可一覧にあるアドレスだけに到達できる",
+            any: "パッケージしたゲームは HTTP または HTTPS で任意のアドレスに到達できる",
+        },
     },
     /**
      * プラグインのページ。フィールドのラベルと説明はプラグインのマニフェストから来るので、
@@ -198,6 +206,19 @@ export const build = {
         compressionNormal: "標準",
         compressionStore: "なし（最速）",
     },
+    /**
+     * ビルドが終わったあと、成果物の一覧の下に出す大きさの読み。数字そのものは訳さない。
+     * 共通のバイト表記はどの言語でも同じ数文字だから、ここに置くのは数字の周りの言葉だけ。
+     */
+    size: {
+        // 大きさを読めなかった成果物で、数字の代わりに立つ。「0 B」とは書かない。
+        // それを読んだ作者は、ビルドが何も書かなかったと思ってしまう。
+        unknown: "大きさ不明",
+        // 合計は 1 行だけ。全部ではなく実際に測れた分を数えるので、
+        // 読めなかったものがあってもこの文は本当のままでいられる。
+        totalOne: "合計サイズ：{size}（成果物 1 件）",
+        totalMany: "合計サイズ：{size}（成果物 {count} 件）",
+    },
     mirror: {
         official: "公式の配布元",
         change: "変更",
@@ -249,6 +270,9 @@ export const build = {
             + "ファイルに実行属性を付けられない。{targetPlatform} 向けのビルドは {targetPlatform} の端末で行う",
         "encryption-key-unavailable": "アセットの保護が有効だが、その鍵を読めなかった",
         "web-unprotected": "Web 書き出しにアセットの保護は効かない。そのファイル群は保護されずに配布される",
+        "progress-carry-unsupported":
+            "{blueprints} は版と版のあいだで進行状況を引き継ぐが、{platform} のビルドはそれを拒む。"
+            + "ページには書き込める共有ファイルがないので、どちらのノードも失敗の枝に進む",
         "web-lossy-images": "非可逆の画像再圧縮が有効なので、書き出す画像は品質 {quality} で再エンコードされ、失われた情報は戻らない",
         "mobile-template-missing": "モバイルのシェルテンプレートを使えない：{reason}",
         "mobile-payload-too-large": "このプロジェクトのアセット（{size}）は、モバイルのパッケージに収まる大きさを超えている",
@@ -370,6 +394,11 @@ export const build = {
     networkNodeDisallowed: "{blueprint} はネットワーク要求を行うが、このプロジェクトはそれを許可していない",
     networkSummary: {
         other: "ビルドを中止：動かせないネットワークノードが {count} 件ある。プロジェクト設定で HTTP の許可を有効にするか、そのノードを取り除く",
+    },
+    networkAddressNotAllowlisted: "{blueprint} は {url} を要求するが、このアドレスはプロジェクトのネットワーク要求許可一覧にない",
+    networkAllowlistSummary: {
+        one: "ビルドを中止した。{count} 件のアドレスがネットワーク要求許可一覧にない。プロジェクト設定で追加するか、ノードを修正する",
+        other: "ビルドを中止した。{count} 件のアドレスがネットワーク要求許可一覧にない。プロジェクト設定で追加するか、ノードを修正する",
     },
     /** この端末に変換器が無く、検査そのものができなかったときに出す。 */
     mediaUnchecked: {

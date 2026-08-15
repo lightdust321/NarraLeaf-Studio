@@ -21,6 +21,7 @@ import type {
     VcsRestoreResult,
     VcsRevisionDiffResult,
     VcsRevisionKind,
+    VcsServerProbe,
     VcsServerReach,
     VcsServerSession,
     VcsSignInResult,
@@ -31,7 +32,13 @@ import type {
     VcsWorkingFileRequest,
     VcsWorkingTreeDiffResult,
 } from "@shared/types/vcs";
-import { composeVcsIdentity, parseVcsRemoteUrl, vcsSignInRequired } from "@shared/types/vcs";
+import { composeVcsIdentity, parseVcsRemoteUrl, VcsErrorCode, vcsSignInRequired } from "@shared/types/vcs";
+import {
+    composeRestoreMessage,
+    VCS_CHECKPOINT_MESSAGES,
+    VCS_DEFAULT_COMMIT_MESSAGE,
+    VCS_DEFAULT_MERGE_MESSAGE,
+} from "@shared/vcs/systemRevisionMessage";
 import { BaseApp } from "../../baseApp";
 import { Manager } from "../manager";
 import { getVcsAvailability, requireVcsBackend, type VcsBackend } from "./backend";
@@ -57,6 +64,10 @@ import { readWorkingSetFile } from "./workingFile";
 // Same again: a child process and `fs`, with no backend in it. It is a value import
 // because trusting an authority happens on a failed sign-in, which is not a cold path.
 import { authorityDirectory, authorityInstallPlan, runAuthorityInstall } from "./authorityTrust";
+// Value import, and safe to be one for the same reason: `tls` and `https` and the module
+// above, with nothing of Lore's in it. It is not behind the plug either, because asking an
+// address what it is has to work on a host that has no backend to sign anything in.
+import { probeVcsServer } from "./serverDiscovery";
 
 /**
  * Owns Lore state for open projects.
@@ -144,33 +155,19 @@ interface VcsSession {
 export type PendingSaveFlush = (projectPath: string) => Promise<void>;
 
 /**
- * What a checkpoint's message says, by why it was taken.
+ * What Studio writes when nobody typed a message.
  *
- * Not translated, deliberately. A commit message is permanent repository content that
- * travels to collaborators and outlives the interface language it was written under; a
- * history where the same automatic checkpoint reads differently depending on who was
- * looking when it happened is worse than one that reads in English throughout.
- *
- * Same argument for the restore message built in {@link VcsManager.restoreRevision}.
+ * The literals live in `@shared/vcs/systemRevisionMessage` rather than here, and the reason is worth
+ * keeping in view: the bytes are STILL English and still permanent repository content - that
+ * decision has not changed - but the rail now recognises these exact sentences and reads them back
+ * in the author's language. Two copies of the wording would mean a checkpoint that quietly reverted
+ * to English the day one of them was reworded, so there is one copy and both processes import it.
  */
-const CHECKPOINT_MESSAGES: Readonly<Record<VcsCheckpointReason, string>> = {
-    interval: "Checkpoint",
-    "project-close": "Checkpoint before closing the project",
-    build: "Checkpoint before build",
-    restore: "Checkpoint before restore",
-};
+const CHECKPOINT_MESSAGES = VCS_CHECKPOINT_MESSAGES;
 
-const DEFAULT_COMMIT_MESSAGE = "Commit";
+const DEFAULT_COMMIT_MESSAGE = VCS_DEFAULT_COMMIT_MESSAGE;
 
-/**
- * What a merge the author did not name records.
- *
- * Not translated, for the reason on {@link CHECKPOINT_MESSAGES}: this sentence is permanent
- * repository content that travels to the collaborator whose work was just merged, and a history
- * that reads in whichever language happened to be selected is worse than one that reads in English
- * throughout.
- */
-const DEFAULT_MERGE_MESSAGE = "Merge";
+const DEFAULT_MERGE_MESSAGE = VCS_DEFAULT_MERGE_MESSAGE;
 
 /**
  * The two sides a path can be taken from, in the order they are applied.
@@ -228,6 +225,8 @@ function isNothingToCommit(error: unknown): boolean {
  * tell errors apart by name across a boundary where `instanceof` is not reliable.
  */
 export class VcsProjectPathError extends Error {
+    readonly code = VcsErrorCode.ProjectPath;
+
     constructor(readonly projectPath: string) {
         super(
             `Version control needs an absolute project path with no control characters, got `
@@ -253,6 +252,8 @@ export class VcsProjectPathError extends Error {
  * Named rather than anonymous for the reason {@link isNothingToCommit} explains.
  */
 export class VcsShuttingDownError extends Error {
+    readonly code = VcsErrorCode.ShuttingDown;
+
     constructor() {
         super("Version control is closing with the app; this call was refused rather than started");
         this.name = "VcsShuttingDownError";
@@ -910,9 +911,9 @@ export class VcsManager extends Manager {
                     // history whose entries read in whichever language happened to be selected that
                     // day is worse than one that reads in English throughout. The label is a
                     // revision number, which is not language.
-                    message: `Restore version ${
-                        options.label?.trim() || revision.slice(0, RESTORE_MESSAGE_HASH_LENGTH)
-                    }`,
+                    message: composeRestoreMessage(
+                        options.label?.trim() || revision.slice(0, RESTORE_MESSAGE_HASH_LENGTH),
+                    ),
                     kind: "commit",
                 })
                 .catch((error) => {
@@ -1611,6 +1612,125 @@ export class VcsManager extends Manager {
             );
             this.app.logger.info("[Vcs] Signed out of", stored.remoteOrigin);
         });
+    }
+
+    /**
+     * Ask an address what is behind it, before anything has been added.
+     *
+     * The first thing that happens when somebody is handed a server, and the only call here
+     * that takes neither a project nor a session: there is nothing yet to take. It is not
+     * serialized for the same reason - it holds no repository and touches no store, so there
+     * is nothing for a second one to collide with.
+     *
+     * Writes nothing but the authority's certificate, and only where the answer is that this
+     * machine does not trust the server yet. That file is written before the author is asked
+     * anything, because the fingerprint they are shown has to be that file's - it is the file
+     * the install names.
+     */
+    public async probeServer(address: string): Promise<VcsServerProbe> {
+        const probe = await probeVcsServer(address, { userDataDir: this.app.getUserDataDir() });
+        // The address rather than the answer's, which a refused one does not carry.
+        this.app.logger.info("[Vcs] Probed", address, "-", probe.kind);
+        return probe;
+    }
+
+    /**
+     * Every server this installation is signed in to.
+     *
+     * A read of Studio's own record, with no project and no socket: a session belongs to
+     * the machine, and Settings lists them with nothing open. Confirming each one against
+     * the backend's store is deliberately not done here - that is a call per server, and
+     * this answers a panel that opens.
+     */
+    public listServers(): VcsServerSession[] {
+        return this.storedServerSessions();
+    }
+
+    /**
+     * Sign in to the server a token names, rather than to a project's server.
+     *
+     * **This is what makes a server a thing of its own rather than a property of a
+     * project.** `signIn` above is told where to present the token, because a project
+     * knows its own address; here nothing does, so the token is read first and its own
+     * audience says both where to sign in and which server the session is for. Pasting a
+     * token is then the whole of adding a server.
+     *
+     * The two addresses are corrections rather than fields: a plain `loreserver` mints
+     * tokens that name neither, and for those the panel asks once, after this has answered
+     * that the token says nothing.
+     */
+    public async addServer(
+        options: { authUrl: string; remoteUrl: string; token: string },
+    ): Promise<{ session: VcsServerSession; servers: VcsServerSession[] }> {
+        const backend = await requireVcsBackend();
+        // Reading the token is also how a paste that is not a token is refused before
+        // anything is opened: it throws the same coded refusal the panel already draws.
+        const read = backend.readSignInToken(options.token);
+        const remoteUrl = options.remoteUrl.trim() || read.remotes[0] || "";
+        if (!remoteUrl) {
+            throw new backend.VcsSignInError(
+                { kind: "server" },
+                "This token does not say which server it is for, so the address has to be typed.",
+            );
+        }
+
+        // No repository: the store this writes is per-user and outside any of them. The
+        // backend wants the field, and an empty one is what the calls that have no project
+        // pass - the same shape `clone` signs in under.
+        const signedIn = await backend.signInToServer(
+            { repositoryPath: "", offline: false, cache: false },
+            {
+                remoteUrl,
+                authUrl: options.authUrl,
+                token: options.token,
+                userDataDir: this.app.getUserDataDir(),
+            },
+        );
+
+        const servers = [
+            ...this.storedServerSessions().filter((stored) => stored.remoteOrigin !== signedIn.remoteOrigin),
+            signedIn,
+        ];
+        this.writeStoredServerSessions(servers);
+        this.app.logger.info(
+            "[Vcs] Added server", signedIn.remoteOrigin, "at", signedIn.authUrl,
+            "as", signedIn.account.username || signedIn.account.displayName,
+        );
+        return { session: signedIn, servers };
+    }
+
+    /**
+     * Take a server off this machine, the stored token with it.
+     *
+     * The record goes even where the backend could not be asked to drop its token. An
+     * entry that cannot be removed because the machine is offline is a worse answer than
+     * a token left behind: the second is written to the log and can be cleared by signing
+     * in again, the first is a list nobody can correct.
+     */
+    public async forgetServer(remoteOrigin: string): Promise<VcsServerSession[]> {
+        const stored = this.storedServerSession(remoteOrigin);
+        if (!stored) return this.storedServerSessions();
+
+        const backend = await requireVcsBackend().catch(() => null);
+        if (backend) {
+            await backend
+                .signOutOfServer(
+                    { repositoryPath: "", offline: false, cache: false },
+                    { authUrl: stored.authUrl, userId: stored.account.userId },
+                )
+                .catch((error: unknown) => {
+                    this.app.logger.warn(
+                        "[Vcs] Removed", stored.remoteOrigin,
+                        "without clearing its token:", error instanceof Error ? error.message : String(error),
+                    );
+                });
+        }
+
+        const servers = this.storedServerSessions()
+            .filter((other) => other.remoteOrigin !== stored.remoteOrigin);
+        this.writeStoredServerSessions(servers);
+        this.app.logger.info("[Vcs] Removed server", stored.remoteOrigin);
+        return servers;
     }
 
     /** Every session this installation has recorded, in the order they were written. */

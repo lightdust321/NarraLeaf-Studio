@@ -1,6 +1,8 @@
 import { ACCENT_COLOR_DEFAULT } from "@shared/constants/accent";
+import { CONFIRM_QUIT_DEFAULT } from "@shared/constants/quit";
 import { ZOOM_PERCENT_DEFAULT } from "@shared/constants/zoom";
 import { DownloadRewriteRule } from "@shared/types/downloadSource";
+import { SPELLCHECK_LANGUAGE_DEFAULT } from "@shared/types/spellcheck";
 import { PersistentState } from "@shared/utils/persistentState";
 import type { VcsServerSession } from "@shared/types/vcs";
 import { RecentlyOpenedProject } from "./appStateTypes";
@@ -43,6 +45,15 @@ export interface GlobalStateType extends Record<string, any> {
      * the author's answer on the next launch. See `@shared/constants/update`.
      */
     "app.updateCheckOnLaunch": boolean;
+    /**
+     * Whether ⌘Q has to be pressed twice before it quits, instead of quitting on the first press.
+     *
+     * macOS only, and not because the key combination is: Windows and Linux quit with Alt+F4 or the
+     * window close box, neither of which is a key away from anything an author presses on purpose.
+     * The row is still shown on those platforms, disabled, rather than hidden - a preference that
+     * appears and disappears with the machine is one that gets reported as missing.
+     */
+    "app.confirmQuit": boolean;
     /**
      * Whether this profile has been told that Studio keeps running after its last window closes.
      *
@@ -160,6 +171,16 @@ export interface GlobalStateType extends Record<string, any> {
      * lib/settings/storyRowHighlightOptions.
      */
     "editor.storyRowHighlight": "none" | "script" | "command";
+    /**
+     * Which language the story script is spellchecked in: `"project"` follows the project's source
+     * language, `"off"` checks nothing, anything else is a Chromium dictionary name (`"en-GB"`).
+     *
+     * Global rather than per-project even though its default is read off the project, because it
+     * describes the machine this author writes on - which dictionary is installed, which regional
+     * English they want - and a `.nlproj` is shared, where one teammate's answer would override
+     * everyone else's. See `@shared/types/spellcheck`.
+     */
+    "editor.spellcheckLanguage": string;
     /**
      * What becomes of an editor that was popped out into its own window when that window closes:
      * `"restoreTab"` puts it back as a workspace tab, `"close"` lets it go.
@@ -306,6 +327,7 @@ export const GLOBAL_STATE_DEFAULTS: Partial<GlobalStateType> = {
     // languages to decide its own default.
     "app.developerMode": false,
     "app.updateCheckOnLaunch": true,
+    "app.confirmQuit": CONFIRM_QUIT_DEFAULT,
     "ui.themeMode": "auto",
     "ui.runMode": "devMode",
     "ui.zoomPercent": ZOOM_PERCENT_DEFAULT,
@@ -328,6 +350,7 @@ export const GLOBAL_STATE_DEFAULTS: Partial<GlobalStateType> = {
     "editor.localizedCommands": true,
     "editor.hideParamNames": false,
     "editor.storyRowHighlight": "none",
+    "editor.spellcheckLanguage": SPELLCHECK_LANGUAGE_DEFAULT,
     "editor.detachedEditorOnClose": "restoreTab",
     "workspace.confirmBeforeClose": false,
     "workspace.returnToLauncherOnClose": true,

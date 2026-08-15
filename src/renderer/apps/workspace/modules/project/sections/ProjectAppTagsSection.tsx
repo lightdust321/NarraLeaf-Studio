@@ -37,10 +37,8 @@ import { listScenesInDocumentOrder } from "@shared/types/story";
 import {
     APP_TAG_OVERRIDE_KEYS,
     countAppTagReferences,
-    normalizeExternalLinkUrl,
     RELEASE_APP_TAG,
     resolveAppTagEndingSurface,
-    resolveAppTagExternalLinks,
     resolveAppTagIdentity,
     type AppTagBaseIdentity,
     type AppTagOverrideKey,
@@ -70,8 +68,23 @@ type AppTagReferenceCount = { total: number; story: number };
 /** One scene a declaration can name. Flat, because a declaration crosses stories. */
 type DeclarableScene = { storyId: string; sceneId: string; label: string };
 
-/** One page a variant can end on. Read once per open, like the mechanisms below. */
+/** One page a variant can end on. */
 type EndingPage = { id: string; name: string };
+
+/** Whether two page lists would render the same picker. */
+function sameSurfaces(a: readonly EndingPage[], b: readonly EndingPage[]): boolean {
+    return a.length === b.length && a.every((page, index) => page.id === b[index].id && page.name === b[index].name);
+}
+
+/** The pages a variant can name as its ending, as the picker lists them. */
+function readSurfaces(context: WorkspaceContext): EndingPage[] {
+    try {
+        return (context.services.get<UIDocumentService>(Services.UIDocument).getDocument().surfaces ?? [])
+            .map(surface => ({ id: surface.id, name: surface.name }));
+    } catch {
+        return [];
+    }
+}
 
 /**
  * What the project holds that a build cannot read, and the scenes a declaration may name.
@@ -86,15 +99,8 @@ async function loadMechanisms(context: WorkspaceContext): Promise<{
     surfaces: EndingPage[];
 }> {
     const services = context.services;
-    // Read here rather than watched, for the reason stated above: the ending page picker offers the
-    // project's pages, and a page being renamed while this panel is open is not a flow anyone has.
-    let surfaces: EndingPage[] = [];
-    try {
-        surfaces = (services.get<UIDocumentService>(Services.UIDocument).getDocument().surfaces ?? [])
-            .map(surface => ({ id: surface.id, name: surface.name }));
-    } catch {
-        surfaces = [];
-    }
+    // The page list is watched separately, so the picker sees a page made while this panel is open.
+    const surfaces = readSurfaces(context);
     let blueprints: Blueprint[] = [];
     try {
         const document = services.get<UIGraphService>(Services.UIGraph).getDocument().blueprintDocument;
@@ -183,6 +189,27 @@ export function ProjectAppTagsSection({ config, uiService }: ProjectSectionProps
     }, [context, isInitialized]);
 
     /**
+     * The page list, kept current while this panel is open.
+     *
+     * Watched where the mechanisms above are not, because making the page and naming it here is one
+     * flow: an author draws the demo's ending page, comes back, and the picker has to offer it. Only
+     * the id and name are read, and an unchanged list is dropped before it can re-render, so this
+     * costs a walk of the surface array per edit rather than a re-read of the project.
+     */
+    useEffect(() => {
+        if (!context || !isInitialized) {
+            return;
+        }
+        const uiDocument = context.services.get<UIDocumentService>(Services.UIDocument);
+        return uiDocument.onDocumentChanged(() => {
+            const surfaces = readSurfaces(context);
+            setUnreadable(current => (sameSurfaces(current.surfaces, surfaces)
+                ? current
+                : { ...current, surfaces }));
+        });
+    }, [context, isInitialized]);
+
+    /**
      * The project's own identity - what a variant that states nothing resolves to.
      *
      * Read from the config this page is already showing rather than from the service, so an edit to
@@ -194,24 +221,7 @@ export function ProjectAppTagsSection({ config, uiService }: ProjectSectionProps
         version: config.metadata?.version?.trim() ?? "",
     }), [config.identifier, config.metadata?.version, config.name]);
 
-    /**
-     * The project's own declared addresses, read off the service rather than off the config above:
-     * they are not a `.nlproj` field, they live in the variants document beside the tags.
-     *
-     * Keyed on `tags` because that array is replaced on every write to the document, root included
-     * - the release tag's own identity never changes, so nothing else here would notice the project
-     * gaining an address.
-     *
-     * An empty `tags` is the render before the effect above has read the service, which is also the
-     * render where the service may have no document yet; every project has at least the release
-     * variant, so a non-empty list is what says the document is there to be read.
-     */
-    const projectLinks = useMemo(
-        () => (tags.length > 0 ? tagService?.getProjectExternalLinks() ?? [] : []),
-        [tagService, tags],
-    );
-
-    /** The project's own ending page, read the same way and for the same reason as the links above. */
+    /** The project's own ending page. See the note on `tags` for why an empty list means "not read yet". */
     const projectEndingSurfaceId = useMemo(
         () => (tags.length > 0 ? tagService?.getProjectEndingSurfaceId() ?? "" : ""),
         [tagService, tags],
@@ -311,7 +321,6 @@ export function ProjectAppTagsSection({ config, uiService }: ProjectSectionProps
                             key={tag.id}
                             tag={tag}
                             base={base}
-                            projectLinks={projectLinks}
                             projectEndingSurfaceId={projectEndingSurfaceId}
                             service={tagService}
                             uses={references[tag.id]?.total ?? 0}
@@ -337,7 +346,6 @@ export function ProjectAppTagsSection({ config, uiService }: ProjectSectionProps
 function TagItem({
     tag,
     base,
-    projectLinks,
     projectEndingSurfaceId,
     service,
     uses,
@@ -349,7 +357,6 @@ function TagItem({
     tag: ProjectAppTag;
     base: AppTagBaseIdentity;
     /** The project's own declared addresses - what a variant that states none opens. */
-    projectLinks: readonly string[];
     /** The project's own ending page - what a variant that states none ends on. */
     projectEndingSurfaceId: string;
     service: AppTagService | null;
@@ -364,7 +371,6 @@ function TagItem({
     const frozen = freeze.writes(!service);
 
     const identity = useMemo(() => resolveAppTagIdentity(tag, base), [base, tag]);
-    const links = useMemo(() => resolveAppTagExternalLinks(tag, projectLinks), [projectLinks, tag]);
     const ending = useMemo(
         () => resolveAppTagEndingSurface(tag, projectEndingSurfaceId),
         [projectEndingSurfaceId, tag],
@@ -446,19 +452,7 @@ function TagItem({
                         ))}
                     </div>
                 )}
-                {/* Editable on the release row too, unlike the three keys above: the project's own
-                    list has no field higher up the page to be read from, and the release row is
-                    where the project's values are shown. */}
-                <LinksField
-                    tagId={tag.id}
-                    label={t("project.appTags.links.title")}
-                    links={links.value}
-                    overridden={links.overridden}
-                    disabled={frozen.disabled}
-                    service={service}
-                />
-
-                {/* Editable on the release row too, for the same reason the addresses are: the
+                {/* Editable on the release row too, unlike the identity keys above: the
                     project's own choice has no field higher up the page to be read from. */}
                 <EndingField
                     tagId={tag.id}
@@ -640,140 +634,6 @@ function OverrideField({
                 allowEmpty
                 onCommit={next => service?.setOverride(tagId, overrideKey, next)}
             />
-        </Field>
-    );
-}
-
-/**
- * The addresses one variant may hand to the player's browser.
- *
- * A list rather than a single field, and stated as a whole: a variant either has its own list or
- * reads the project's, which is why Restore appears once beside the group rather than per row.
- *
- * **The first edit on an inheriting variant copies what it was reading**, so a demo that needs one
- * more address than the project does not have to retype the rest. From then on the two lists are
- * separate, and Restore is what puts the variant back on the project's.
- *
- * An address that is not an absolute `http` or `https` one is not stored. The row keeps what was
- * typed and says why, rather than snapping back to the last good value, because a mistyped address
- * is nearly always one character away from a correct one.
- */
-function LinksField({
-    tagId,
-    label,
-    links,
-    overridden,
-    disabled,
-    service,
-}: {
-    tagId: string;
-    label: string;
-    links: readonly string[];
-    overridden: boolean;
-    disabled: boolean;
-    service: AppTagService | null;
-}) {
-    const { t } = useTranslation();
-    const storedKey = links.join("\n");
-    const [drafts, setDrafts] = useState<string[]>([...links]);
-    const [invalidIndexes, setInvalidIndexes] = useState<readonly number[]>([]);
-
-    useEffect(() => {
-        setDrafts(storedKey ? storedKey.split("\n") : []);
-        setInvalidIndexes([]);
-    }, [storedKey]);
-
-    const commit = useCallback((next: readonly string[]) => {
-        service?.setExternalLinks(tagId, next.filter(entry => entry.trim()));
-    }, [service, tagId]);
-
-    const commitRow = useCallback((index: number) => {
-        const value = drafts[index]?.trim() ?? "";
-        // A blank row is a row the author has not filled in, not a mistake: it is dropped on the way
-        // out rather than reported, so Add and then leave costs nothing.
-        if (value && normalizeExternalLinkUrl(value) === null) {
-            setInvalidIndexes(prev => (prev.includes(index) ? prev : [...prev, index]));
-            return;
-        }
-        setInvalidIndexes(prev => prev.filter(entry => entry !== index));
-        commit(drafts);
-    }, [commit, drafts]);
-
-    return (
-        <Field
-            label={label}
-            trailing={!overridden ? null : (
-                <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={disabled}
-                    onClick={() => service?.clearExternalLinks(tagId)}
-                    className="px-1.5"
-                    data-app-tag-links-restore={tagId}
-                >
-                    {t("project.appTags.restore")}
-                </Button>
-            )}
-        >
-            <div className="grid min-w-0 gap-1.5 [&>*]:min-w-0">
-                {drafts.map((draft, index) => (
-                    <div key={index} className="flex min-w-0 items-start gap-1">
-                        <div className="grid min-w-0 flex-1 gap-1 [&>*]:min-w-0">
-                            <Input
-                                size="sm"
-                                value={draft}
-                                placeholder={t("project.appTags.links.placeholder")}
-                                disabled={disabled}
-                                aria-label={label}
-                                className="w-full min-w-0"
-                                data-app-tag-link={`${tagId}:${index}`}
-                                onChange={event => setDrafts(prev => prev.map((entry, i) => (
-                                    i === index ? event.target.value : entry
-                                )))}
-                                onBlur={() => commitRow(index)}
-                                onKeyDown={event => {
-                                    if (event.key === "Enter") {
-                                        event.currentTarget.blur();
-                                    }
-                                }}
-                            />
-                            {invalidIndexes.includes(index) ? (
-                                <span className="text-2xs text-danger">
-                                    {t("project.appTags.links.invalid")}
-                                </span>
-                            ) : null}
-                        </div>
-                        <IconButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={disabled}
-                            aria-label={t("project.appTags.links.remove")}
-                            data-app-tag-link-remove={`${tagId}:${index}`}
-                            onClick={() => {
-                                const next = drafts.filter((_, i) => i !== index);
-                                setDrafts(next);
-                                setInvalidIndexes([]);
-                                commit(next);
-                            }}
-                        >
-                            <X className="h-3.5 w-3.5" />
-                        </IconButton>
-                    </div>
-                ))}
-                <span className="flex min-w-0">
-                    <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={disabled}
-                        onClick={() => setDrafts(prev => [...prev, ""])}
-                        className="px-1.5"
-                        data-app-tag-link-add={tagId}
-                    >
-                        <Plus className="h-3.5 w-3.5" />
-                        {t("project.appTags.links.add")}
-                    </Button>
-                </span>
-            </div>
         </Field>
     );
 }

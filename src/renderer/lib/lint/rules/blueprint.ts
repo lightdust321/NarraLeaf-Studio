@@ -1,12 +1,9 @@
 import type { TranslationKey } from "@shared/i18n/catalog";
-import { normalizeExternalLinkUrl } from "@shared/types/appTag";
 import type { BlueprintGraphIr, BlueprintGraphNode } from "@shared/types/blueprint/document";
 import {
-    BLUEPRINT_EXTERNAL_LINK_OPTIONS_SOURCE,
-    BLUEPRINT_EXTERNAL_LINK_PARAM_URL,
-    BLUEPRINT_NODE_TYPE_APP_OPEN_EXTERNAL,
     BLUEPRINT_NODE_TYPE_FN_HEAD,
     BLUEPRINT_NODE_TYPE_FUNCTION_ENTRY,
+    BLUEPRINT_NODE_TYPE_GAME_SAVE_WRITE,
     isBlueprintEventDispatchHeadType,
     isStoryActionCallHeadType,
 } from "@shared/types/blueprint/graph";
@@ -14,6 +11,8 @@ import type { BlueprintNodeEditorCatalogEntry } from "../../ui-editor/blueprint-
 import { blueprintNodeRegistry } from "../../ui-editor/blueprint-nodes/BlueprintNodeRegistry";
 import { registerCoreBlueprintNodes } from "../../ui-editor/blueprint-nodes/registerCoreBlueprintNodes";
 import { collectExecReachableNodeIds } from "../../workspace/services/ui-editor/blueprint/fnCatalog";
+import { getActiveSaveSchemaFields } from "@shared/saves/saveSchemaRegistry";
+import { saveSchemaPinId } from "../../ui-editor/blueprint-nodes/effectivePins";
 import { blueprintNodeJumpTarget, listBlueprintGraphSites, type BlueprintGraphSite } from "../blueprintSites";
 import type { LintContext } from "../context";
 import type { LintFinding, LintLocation, LintRule } from "../types";
@@ -82,10 +81,6 @@ export const REFERENCE_KIND_BY_OPTIONS_SOURCE: Readonly<Record<string, Blueprint
  * available here - it reports zero findings and reads as a clean project.
  */
 export const UNCHECKED_OPTIONS_SOURCES: ReadonlySet<string> = new Set([
-    // The declared web addresses, checked by `blueprint/external-link-undeclared` instead. Its
-    // findings read differently from a dangling id: the value is the thing itself rather than a
-    // reference to one, so the message names the address, and a wired pin is not judged at all.
-    BLUEPRINT_EXTERNAL_LINK_OPTIONS_SOURCE,
     // Resolved against fn visibility rules that depend on the calling blueprint's owner; the graph
     // editor reports an unresolvable call as `fn.call_target_not_found` with that context in hand.
     "callableFns",
@@ -354,51 +349,71 @@ function runEmptyEvent(ctx: LintContext): LintFinding[] {
 }
 
 // ---------------------------------------------------------------------------
-// blueprint/external-link-undeclared
+// blueprint/save-field-empty
 // ---------------------------------------------------------------------------
 
 /**
- * An Open Link node holding an address no variant of this project declares.
+ * A `Save Game` that will run with a declared save field left empty.
  *
- * The address on the node is not what decides anything at run time - the shell opens only what the
- * build declared, and refuses this one. So the node is a button that will not work, and the two
- * ways to reach that state are both invisible from the graph: the declaration was removed after the
- * node was made, or the file was edited by hand.
+ * The read side is what makes this an error rather than a hint. `Get Save Metadata` publishes every
+ * declared field as an output that always has a value, and a save screen is built on that promise.
+ * A write that skipped a pin does not break at the write - it breaks weeks later, on a player's
+ * machine, as a slot whose chapter name is the default instead of the chapter they were in. Nothing
+ * at runtime can tell that apart from a save legitimately written before the field existed.
  *
- * **A wired pin is not judged.** The value then comes from somewhere this sweep cannot read, and the
- * declaration is the boundary regardless - a computed address cannot open anything a picked one
- * could not. Reporting it would be a warning about a graph that is entirely correct.
+ * A pin counts as filled when an edge feeds it or the card carries a value for it. An empty inline
+ * literal counts: an author who typed nothing into a string field chose the empty string, and a rule
+ * that argued with that would fire on a save slot deliberately left unnamed.
  *
- * An unset picker is left alone for the same reason `blueprint/reference-missing` leaves one alone:
- * it is an unfinished node, visible as an empty select, and the node says so when it runs.
+ * Only nodes that will actually run are reported. In a graph with entry points that means
+ * exec-reachable; in one without - a macro, whose entry is whoever invokes it - it means something
+ * is wired into its exec input. An abandoned draft with nothing leading to it is already
+ * `blueprint/unreachable-node`, and saying it twice helps nobody.
  */
-function runExternalLinkUndeclared(ctx: LintContext): LintFinding[] {
+function runSaveFieldEmpty(ctx: LintContext): LintFinding[] {
     registerCoreBlueprintNodes();
-    const declared = new Set(
-        ctx.declaredExternalLinks
-            .map(entry => normalizeExternalLinkUrl(entry))
-            .filter((entry): entry is string => entry !== null),
-    );
+    const fields = getActiveSaveSchemaFields();
+    if (fields.length === 0) {
+        return [];
+    }
     const findings: LintFinding[] = [];
     for (const site of listBlueprintGraphSites(ctx.blueprintDocument)) {
-        const wired = collectWiredInputPorts(site.ir);
-        for (const node of Object.values(site.ir.nodes ?? {})) {
-            if (node.type !== BLUEPRINT_NODE_TYPE_APP_OPEN_EXTERNAL
-                || wired.get(node.id)?.has(BLUEPRINT_EXTERNAL_LINK_PARAM_URL)
-            ) {
+        const nodes = site.ir.nodes ?? {};
+        const saveNodes = Object.values(nodes).filter(node => node.type === BLUEPRINT_NODE_TYPE_GAME_SAVE_WRITE);
+        if (saveNodes.length === 0) {
+            continue;
+        }
+        const entries = Object.values(nodes).filter(isGraphEntryNode);
+        const reachable = new Set<string>();
+        for (const entry of entries) {
+            for (const nodeId of collectExecReachableNodeIds(site.ir, entry.id)) {
+                reachable.add(nodeId);
+            }
+        }
+        for (const node of saveNodes) {
+            const willRun = entries.length > 0
+                ? reachable.has(node.id)
+                : (site.ir.edges ?? []).some(edge => edge.to.nodeId === node.id && edge.to.port === "in");
+            if (!willRun) {
                 continue;
             }
-            const value = String(node.params?.[BLUEPRINT_EXTERNAL_LINK_PARAM_URL] ?? "").trim();
-            if (!value || declared.has(normalizeExternalLinkUrl(value) ?? value)) {
-                continue;
+            const params = node.params ?? {};
+            for (const field of fields) {
+                const pinId = saveSchemaPinId(field.id);
+                const wired = (site.ir.edges ?? []).some(
+                    edge => edge.to.nodeId === node.id && edge.to.port === pinId,
+                );
+                if (wired || Object.prototype.hasOwnProperty.call(params, pinId)) {
+                    continue;
+                }
+                findings.push({
+                    ruleId: "blueprint/save-field-empty",
+                    messageKey: "lint.rule.blueprintSaveFieldEmpty.message" as TranslationKey,
+                    messageParams: { field: field.name },
+                    location: blueprintLocation(site, node.id),
+                    target: blueprintNodeJumpTarget(site, node.id),
+                });
             }
-            findings.push({
-                ruleId: "blueprint/external-link-undeclared",
-                messageKey: "lint.rule.blueprintExternalLinkUndeclared.message" as TranslationKey,
-                messageParams: { url: value },
-                location: blueprintLocation(site, node.id),
-                target: blueprintNodeJumpTarget(site, node.id),
-            });
         }
     }
     return findings;
@@ -430,13 +445,13 @@ export const BLUEPRINT_LINT_RULES: readonly LintRule[] = [
         run: ctx => runEmptyEvent(ctx),
     },
     {
-        id: "blueprint/external-link-undeclared",
+        id: "blueprint/save-field-empty",
         category: "blueprint",
-        // A warning rather than an error: the button does nothing in the build, which is the same
-        // standing as an unreachable node, and the fix may be to declare the address rather than to
-        // change the graph. An error would refuse the build over a link the author is about to add.
-        defaultSeverity: "warning",
-        slug: "blueprintExternalLinkUndeclared",
-        run: ctx => runExternalLinkUndeclared(ctx),
+        // An error, and the only severity that makes the read side honest: every declared field is
+        // published as an output that always has a value, so a write that skipped one ships a save
+        // nothing can tell from a legitimately older one.
+        defaultSeverity: "error",
+        slug: "blueprintSaveFieldEmpty",
+        run: ctx => runSaveFieldEmpty(ctx),
     },
 ];

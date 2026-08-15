@@ -4,6 +4,8 @@ import { join } from "@shared/utils/path";
 import { APP_TAG_ID_RELEASE, APP_TAG_SCHEMA_VERSION, RELEASE_APP_TAG, type AppTagBaseIdentity } from "@shared/types/appTag";
 import type { PluginBuildConfigField } from "@shared/types/plugins";
 import { Services, type WorkspaceContext } from "../services";
+import { HistoryService } from "../history/HistoryService";
+import { projectHistoryScope } from "../history/historyScopes";
 import { AppTagService } from "./AppTagService";
 
 /**
@@ -25,6 +27,8 @@ type Harness = {
     service: AppTagService;
     files: Map<string, string>;
     unreadable: ReturnType<typeof vi.fn>;
+    /** The real service, not a stub: every mutation is meant to leave a step on the project stack. */
+    history: HistoryService;
 };
 
 async function createHarness(seed?: string): Promise<Harness> {
@@ -33,6 +37,7 @@ async function createHarness(seed?: string): Promise<Harness> {
         files.set(DOCUMENT, seed);
     }
     const unreadable = vi.fn();
+    const history = new HistoryService();
     let nextId = 0;
 
     const ok = <T,>(data: T): FsRequestResult<T> => ({ ok: true, data });
@@ -57,6 +62,7 @@ async function createHarness(seed?: string): Promise<Harness> {
         [Services.Project]: {},
         [Services.Uuid]: { generate: () => `tag-${++nextId}` },
         [Services.SaveStatus]: { register: () => undefined, reportUnreadableDocument: unreadable },
+        [Services.History]: history,
     };
 
     const ctx = {
@@ -75,7 +81,7 @@ async function createHarness(seed?: string): Promise<Harness> {
     const service = new AppTagService();
     await service.initialize(ctx, async () => undefined);
 
-    return { service, files, unreadable };
+    return { service, files, unreadable, history };
 }
 
 const ids = (service: AppTagService): string[] => service.listTags().map(tag => tag.id);
@@ -396,65 +402,6 @@ describe("AppTagService plugin config", () => {
     });
 });
 
-describe("app tag external links", () => {
-    it("writes the project's own list at the document root", async () => {
-        const { service, files } = await createHarness();
-
-        expect(service.setExternalLinks(null, [" https://example.com/store ", "not a url"])).toBe(true);
-        await service.flushPendingChanges();
-
-        expect(service.getProjectExternalLinks()).toEqual(["https://example.com/store"]);
-        expect(JSON.parse(files.get(DOCUMENT)!).externalLinks).toEqual(["https://example.com/store"]);
-    });
-
-    it("lets a variant state its own list, and restores it by removing the key", async () => {
-        const { service, files } = await createHarness();
-        service.setExternalLinks(null, ["https://example.com/store"]);
-        const demo = service.createTag({ name: "Demo" });
-
-        expect(service.resolveExternalLinks(demo.id))
-            .toEqual({ value: ["https://example.com/store"], overridden: false });
-
-        service.setExternalLinks(demo.id, ["https://example.com/store", "https://example.com/full"]);
-        expect(service.resolveExternalLinks(demo.id).overridden).toBe(true);
-        await service.flushPendingChanges();
-        expect(JSON.parse(files.get(DOCUMENT)!).tags[0].externalLinks).toHaveLength(2);
-
-        expect(service.clearExternalLinks(demo.id)).toBe(true);
-        expect(service.resolveExternalLinks(demo.id))
-            .toEqual({ value: ["https://example.com/store"], overridden: false });
-        await service.flushPendingChanges();
-        expect(JSON.parse(files.get(DOCUMENT)!).tags[0]).not.toHaveProperty("externalLinks");
-    });
-
-    it("keeps a variant that states it opens nothing apart from one that inherits", async () => {
-        const { service } = await createHarness();
-        service.setExternalLinks(null, ["https://example.com/store"]);
-        const demo = service.createTag({ name: "Demo" });
-
-        service.setExternalLinks(demo.id, []);
-
-        expect(service.resolveExternalLinks(demo.id)).toEqual({ value: [], overridden: true });
-    });
-
-    it("answers every address any build could open, project and variants together", async () => {
-        const { service } = await createHarness();
-        service.setExternalLinks(null, ["https://example.com/store"]);
-        const demo = service.createTag({ name: "Demo" });
-        service.setExternalLinks(demo.id, ["https://example.com/store", "https://example.com/full"]);
-
-        expect(service.listDeclaredExternalLinks())
-            .toEqual(["https://example.com/store", "https://example.com/full"]);
-    });
-
-    it("refuses a variant that does not exist, and the release tag for a restore", async () => {
-        const { service } = await createHarness();
-
-        expect(service.setExternalLinks("no-such-tag", ["https://example.com/"])).toBe(false);
-        expect(service.clearExternalLinks(APP_TAG_ID_RELEASE)).toBe(false);
-    });
-});
-
 describe("app tag ending page", () => {
     it("writes the project's own page at the document root", async () => {
         const { service, files } = await createHarness();
@@ -515,5 +462,48 @@ describe("app tag ending page", () => {
 
         expect(service.setEndingSurface("no-such-tag", "surface-credits")).toBe(false);
         expect(service.clearEndingSurface(APP_TAG_ID_RELEASE)).toBe(false);
+    });
+});
+
+/**
+ * Deleting a variant strands every reference to it - they resolve to release from then on - and the
+ * confirmation used to be the only thing standing in front of that.
+ */
+describe("build variant undo", () => {
+    it("puts a deleted variant back with its overrides", async () => {
+        const { service, history } = await createHarness();
+        const tag = service.createTag({ name: "Demo" });
+        service.setOverride(tag.id, "displayName", "My Game Demo");
+
+        service.deleteTag(tag.id);
+        expect(service.getTag(tag.id)).toBeUndefined();
+
+        expect(history.undo(projectHistoryScope())).toBe(true);
+        expect(service.getTag(tag.id)?.name).toBe("Demo");
+        expect(service.resolveIdentity(tag.id, BASE).displayName.value).toBe("My Game Demo");
+    });
+
+    it("undoes an override without undoing the variant that carries it", async () => {
+        const { service, history } = await createHarness();
+        const tag = service.createTag({ name: "Demo" });
+        service.setOverride(tag.id, "displayName", "My Game Demo");
+
+        history.undo(projectHistoryScope());
+
+        expect(service.getTag(tag.id)?.name).toBe("Demo");
+        // Back to inheriting, which is the absence of the key rather than a copy of the base value.
+        expect(service.listOverriddenKeys(tag.id)).toEqual([]);
+        expect(service.resolveIdentity(tag.id, BASE).displayName.value).toBe("My Game");
+    });
+
+    it("names the step it would undo", async () => {
+        const { service, history } = await createHarness();
+        const tag = service.createTag({ name: "Demo" });
+        service.deleteTag(tag.id);
+
+        expect(history.peekUndo(projectHistoryScope())).toEqual({
+            key: "project.appTags.history.delete",
+            params: { name: "Demo" },
+        });
     });
 });

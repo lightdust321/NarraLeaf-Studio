@@ -11,14 +11,12 @@ import {
     isBuiltinAppTagId,
     listAppTags,
     normalizeAppTagEndingSurfaceId,
-    normalizeAppTagExternalLinks,
     normalizeAppTagPluginConfig,
     normalizeAppTagReachableScenes,
     normalizeProjectAppTags,
     RELEASE_APP_TAG,
     resolveAppTag,
     resolveAppTagEndingSurface,
-    resolveAppTagExternalLinks,
     resolveAppTagIdentity,
     resolveAppTagPluginConfigValue,
     resolveAppTagReachableScenes,
@@ -31,7 +29,6 @@ import {
     type AppTagPluginConfig,
     type AppTagReachableScenes,
     type AppTagResolvedEndingSurface,
-    type AppTagResolvedExternalLinks,
     type AppTagResolvedValue,
     type ProjectAppTag,
     type ProjectAppTagDocument,
@@ -43,6 +40,7 @@ import {
     pluginBuildConfigStorageKey,
     type PluginBuildConfigField,
 } from "@shared/types/plugins";
+import type { TranslationKey } from "@shared/i18n";
 import { createProjectDocumentStorage } from "../core/DocumentStorage";
 import { FileSystemService } from "../core/FileSystem";
 import { ProjectService } from "../core/ProjectService";
@@ -51,12 +49,28 @@ import { Services, IAppTagService, WorkspaceContext } from "../services";
 import { DEFAULT_AUTOSAVE_DELAY_MS, DEFAULT_AUTOSAVE_MAX_WAIT_MS, DebouncedSaver } from "../autosave/DebouncedSaver";
 import { registerAutoSaver, reportUnreadableDocument } from "../autosave/SaveStatusService";
 import { UuidService } from "../core/UuidService";
+import { HistoryService } from "../history/HistoryService";
+import type { HistoryLabel } from "../history/historyModel";
+import { projectHistoryScope } from "../history/historyScopes";
 import { EventEmitter } from "../ui/EventEmitter";
 
 type AppTagServiceEvents = {
     tagsChanged: ProjectAppTag[];
     dirtyChanged: boolean;
 };
+
+/**
+ * What the Edit menu and the undo tooltip call one of these steps.
+ *
+ * Four rather than one per mutator: the three an author performs deliberately and would look for by
+ * name, and one for every field edit. "Undo edit build variants" is vague about which field, and
+ * that is the honest reading of an undo unit that is the whole document.
+ */
+const APP_TAG_EDIT_LABEL: HistoryLabel = { key: "project.appTags.history.edit" as TranslationKey };
+
+function appTagLabel(key: string, name: string): HistoryLabel {
+    return { key: `project.appTags.history.${key}` as TranslationKey, params: { name } };
+}
 
 /**
  * The project's build variants. Owns `editor/app-tags.json`.
@@ -74,10 +88,15 @@ type AppTagServiceEvents = {
  *   {@link load} does not write one - the surface would otherwise report a change in every project
  *   the author merely opened. The file appears when the first tag does.
  *
- * **Mutations here are not undoable.** They follow `AudioTrackService`: written straight through,
- * with no history entry, because the shell's undo in a side panel addresses the project's own stack
- * and this is not on it. Deleting a variant is therefore guarded by its confirmation and by nothing
- * else, which is why the surface says how many references it is about to strand before asking.
+ * **Every mutation is one undo step on the project stack.** A variant is not "in" a document the
+ * author has open, which is exactly what `HistoryScopeKind.Project` is for - the same stack that
+ * holds creating and deleting characters, assets and scenes. Before this, deleting a variant was
+ * guarded by its confirmation and by nothing else, so an author who confirmed too fast had lost the
+ * overrides for good; the confirmation stays, because it still says what the deletion strands.
+ *
+ * The undo unit is the whole document, not the field that changed. It is a small table, and the
+ * alternative - an inverse per mutator - is fourteen inverses that each have to stay correct as the
+ * record grows a key.
  */
 export class AppTagService extends Service<AppTagService> implements IAppTagService {
     private document: ProjectAppTagDocument | null = null;
@@ -148,13 +167,11 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
         const {
             pluginConfig: rawPluginConfig,
             reachableScenes: rawReachableScenes,
-            externalLinks: rawExternalLinks,
             endingSurfaceId: rawEndingSurfaceId,
             ...rest
         } = document;
         const pluginConfig = normalizeAppTagPluginConfig(rawPluginConfig);
         const reachableScenes = normalizeAppTagReachableScenes(rawReachableScenes);
-        const externalLinks = normalizeAppTagExternalLinks(rawExternalLinks);
         const endingSurfaceId = normalizeAppTagEndingSurfaceId(rawEndingSurfaceId);
         const updated: ProjectAppTagDocument = {
             ...rest,
@@ -163,7 +180,6 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
             // author's last clear leaves the file rather than sitting there as `{}`.
             ...(hasAppTagPluginConfig(pluginConfig) ? { pluginConfig } : {}),
             ...(hasAppTagReachableScenes(reachableScenes) ? { reachableScenes } : {}),
-            ...(externalLinks.length > 0 ? { externalLinks } : {}),
             ...(endingSurfaceId ? { endingSurfaceId } : {}),
             meta: {
                 ...document.meta,
@@ -241,13 +257,15 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
     }
 
     /** The single mutation entry - mutate the list, re-normalize, bump, mark dirty, autosave, emit. */
-    public applyTagMutation(mutator: (tags: ProjectAppTag[]) => ProjectAppTag[]): void {
-        const document = this.getDocument();
+    public applyTagMutation(
+        mutator: (tags: ProjectAppTag[]) => ProjectAppTag[],
+        label: HistoryLabel = APP_TAG_EDIT_LABEL,
+    ): void {
         // Re-normalized on every mutation rather than only on load, so nothing a caller does can put
         // a duplicate id, a stored release tag or a blank override into memory.
         this.applyDocumentMutation(document => {
             document.tags = mutator([...document.tags]);
-        });
+        }, label);
     }
 
     /**
@@ -255,9 +273,16 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
      *
      * Re-normalized on every mutation rather than only on load, so nothing a caller does can put a
      * duplicate id, a stored release tag, a blank override or a blank plugin value into memory.
+     *
+     * The snapshot pair is taken here, around the normalization, so what an undo restores is a
+     * document that has already been through it - never a caller's half-built one.
      */
-    private applyDocumentMutation(mutate: (document: ProjectAppTagDocument) => void): void {
+    private applyDocumentMutation(
+        mutate: (document: ProjectAppTagDocument) => void,
+        label: HistoryLabel = APP_TAG_EDIT_LABEL,
+    ): void {
         const document = this.getDocument();
+        const before = structuredClone(document);
         mutate(document);
         document.tags = normalizeProjectAppTags(document.tags);
         const pluginConfig = normalizeAppTagPluginConfig(document.pluginConfig);
@@ -274,15 +299,6 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
         } else {
             delete document.reachableScenes;
         }
-        const externalLinks = normalizeAppTagExternalLinks(document.externalLinks);
-        if (externalLinks.length > 0) {
-            document.externalLinks = externalLinks;
-        } else {
-            // Deleted rather than left as `[]` for the same reason: on the project's own record
-            // "declares none" and "the key is absent" are one fact, unlike on a variant, where an
-            // empty list is the variant saying it opens nothing.
-            delete document.externalLinks;
-        }
         const endingSurfaceId = normalizeAppTagEndingSurfaceId(document.endingSurfaceId);
         if (endingSurfaceId) {
             document.endingSurfaceId = endingSurfaceId;
@@ -292,6 +308,31 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
             delete document.endingSurfaceId;
         }
         this.commitMutation();
+        this.recordUndoStep(before, structuredClone(document), label);
+    }
+
+    /**
+     * One undo step for one mutation.
+     *
+     * Restoring goes through {@link commitMutation} rather than through the mutators, so an undo
+     * cannot be re-normalized into something other than what the author had: the snapshot already
+     * is normalized. `HistoryService` suppresses recording while an undo runs, so the restore does
+     * not push an entry of its own.
+     */
+    private recordUndoStep(
+        before: ProjectAppTagDocument,
+        after: ProjectAppTagDocument,
+        label: HistoryLabel,
+    ): void {
+        const restore = (snapshot: ProjectAppTagDocument) => {
+            this.document = structuredClone(snapshot);
+            this.commitMutation();
+        };
+        this.getContext().services.get<HistoryService>(Services.History).pushCommand(projectHistoryScope(), {
+            label,
+            undo: () => restore(before),
+            redo: () => restore(after),
+        });
     }
 
     /**
@@ -326,7 +367,7 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
             name: uniqueAppTagName(this.takenNames(null), input?.name ?? ""),
             overrides: {},
         };
-        this.applyTagMutation(tags => [...tags, tag]);
+        this.applyTagMutation(tags => [...tags, tag], appTagLabel("add", tag.name));
         return this.getTag(tag.id) ?? tag;
     }
 
@@ -359,7 +400,10 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
             return false;
         }
         const unique = uniqueAppTagName(this.takenNames(id), next);
-        this.applyTagMutation(tags => tags.map(tag => (tag.id === id ? { ...tag, name: unique } : tag)));
+        this.applyTagMutation(
+            tags => tags.map(tag => (tag.id === id ? { ...tag, name: unique } : tag)),
+            appTagLabel("rename", unique),
+        );
         return true;
     }
 
@@ -558,66 +602,6 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
         return true;
     }
 
-    /** The project's own declared addresses - what a variant that states none reads. A copy. */
-    public getProjectExternalLinks(): string[] {
-        return [...(this.getDocument().externalLinks ?? [])];
-    }
-
-    /** What this variant may open, and whether it is the reason. */
-    public resolveExternalLinks(id: string | null | undefined): AppTagResolvedExternalLinks {
-        return resolveAppTagExternalLinks(this.resolveTag(id), this.getDocument().externalLinks);
-    }
-
-    /**
-     * State the list for one variant, or - on the release tag - for the project.
-     *
-     * The release tag stores nothing, so a list stated while it is selected is the project's own,
-     * exactly as a variant-scoped plugin value is. Entries that are not absolute web addresses are
-     * dropped by the normalizer; the surface refuses them before they get here, and this is what
-     * makes that true of every other caller too.
-     */
-    public setExternalLinks(id: string | null | undefined, links: readonly string[]): boolean {
-        const trimmedId = typeof id === "string" ? id.trim() : "";
-        const onProject = !trimmedId || isBuiltinAppTagId(trimmedId);
-        if (!onProject && !this.getTag(trimmedId)) {
-            return false;
-        }
-        const next = normalizeAppTagExternalLinks([...links]);
-        this.applyDocumentMutation(document => {
-            if (onProject) {
-                document.externalLinks = next;
-                return;
-            }
-            document.tags = document.tags.map(tag => (
-                tag.id === trimmedId ? { ...tag, externalLinks: next } : tag
-            ));
-        });
-        return true;
-    }
-
-    /**
-     * Restore a variant to the project's list.
-     *
-     * A delete, not a copy of what was inherited: storing the project's addresses here would freeze
-     * them, and the next address the project gains would be missing from this variant with nothing
-     * saying so. Refuses the release tag, which has nothing to restore to.
-     */
-    public clearExternalLinks(id: string): boolean {
-        if (isBuiltinAppTagId(id) || !this.getTag(id)) {
-            return false;
-        }
-        this.applyDocumentMutation(document => {
-            document.tags = document.tags.map(tag => {
-                if (tag.id !== id) {
-                    return tag;
-                }
-                const { externalLinks: _dropped, ...rest } = tag;
-                return rest;
-            });
-        });
-        return true;
-    }
-
     /** The project's own ending page - what a variant that states none reads. Blank picks none. */
     public getProjectEndingSurfaceId(): string {
         return this.getDocument().endingSurfaceId ?? "";
@@ -676,22 +660,6 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
             });
         });
         return true;
-    }
-
-    /**
-     * Every address any build of this project could open, project and variants together.
-     *
-     * The union rather than one variant's list, because its readers are not building anything: the
-     * picker on an Open Link node has no variant selected, and a check that judged a graph against
-     * one variant would report a link the demo build opens as a mistake. Which variant actually
-     * opens which address is decided when a build is compiled.
-     */
-    public listDeclaredExternalLinks(): string[] {
-        const document = this.getDocument();
-        return normalizeAppTagExternalLinks([
-            ...(document.externalLinks ?? []),
-            ...document.tags.flatMap(tag => tag.externalLinks ?? []),
-        ]);
     }
 
     /**
@@ -774,7 +742,10 @@ export class AppTagService extends Service<AppTagService> implements IAppTagServ
         if (isBuiltinAppTagId(id) || !this.getTag(id)) {
             return false;
         }
-        this.applyTagMutation(tags => tags.filter(tag => tag.id !== id));
+        this.applyTagMutation(
+            tags => tags.filter(tag => tag.id !== id),
+            appTagLabel("delete", this.resolveTag(id).name),
+        );
         return true;
     }
 

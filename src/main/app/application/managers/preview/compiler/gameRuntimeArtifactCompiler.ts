@@ -9,6 +9,7 @@ import {
     type GameRuntimeAssetManifestEntry,
     type GameRuntimeLaunchEntry,
     type GameRuntimePackPluginEntry,
+    type GameRuntimeNetworkConfig,
     type GameRuntimePackPuppetRuntimeEntry,
     type GameRuntimePackSidecarEntry,
     type GameRuntimePackV1,
@@ -21,11 +22,21 @@ import type { AppTagBaseIdentity, AppTagPluginConfig, AppTagReachableScenes, Pro
 import { APP_TAG_ID_RELEASE, isBuiltinAppTagId } from "@shared/types/appTag";
 import { gameProgressKey } from "@shared/types/gameProgress";
 import { resolveShippedPluginBuildConfig } from "@shared/utils/pluginBuildConfig";
-import { collectReferencedAssetIds, restrictRecordToAssetIds } from "@shared/build/variantPayload";
+import {
+    collectReferencedAssetIds,
+    collectReferencedIds,
+    restrictCharacterUnits,
+    restrictRecordToAssetIds,
+} from "@shared/build/variantPayload";
 import type { DevModeBundle } from "@shared/types/devMode";
 import type { NormalizedPluginManifestV2 } from "@shared/types/plugins";
 import { readProjectIconSet, resolveIconFile, resolveIconSource } from "@shared/types/projectIcons";
 import type { ProjectConfigData } from "@shared/utils/nlproj";
+import {
+    NETWORK_POLICY_ALLOWLIST,
+    normalizeNetworkAllowlistEntries,
+    type NetworkPluginAllowlistEntry,
+} from "@shared/types/networkAllowlist";
 import {
     createSealedBundle,
     runtimeSupportPath,
@@ -39,7 +50,7 @@ import {
     gameRuntimeBundleRuntimeEntry,
 } from "@shared/utils/gameRuntimeBundle";
 import { readProjectAppTagDocumentFromDir } from "../../../utils/appTagsFile";
-import { resolveAppTag, resolveAppTagEndingSurface, resolveAppTagExternalLinks } from "@shared/types/appTag";
+import { resolveAppTag, resolveAppTagEndingSurface } from "@shared/types/appTag";
 import { readProjectConfigFromDir } from "../../../utils/projectConfigFile";
 import { readPublishedPluginData } from "../../pluginRuntimeData";
 // Relative rather than "@/": this module is unit-tested, and the test runner
@@ -56,7 +67,7 @@ import { detectModelBundleEntry, normalizeBundlePath, sortBundlePaths } from "@s
 import { PUPPET_RUNTIMES_PROJECT_DIR, PUPPET_RUNTIME_ENTRY_FILE } from "@shared/utils/puppetRuntimes";
 import { characterAvatarAssetId } from "@shared/utils/characterAvatar";
 import { sanitizeProjectFileName } from "@shared/utils/nlproj";
-import { deriveGameAppId } from "@shared/types/gameBuild";
+import { deriveGameAppId, type GameBuildPlatform } from "@shared/types/gameBuild";
 import { userDataDirectoryName } from "@shared/utils/userDataLocation";
 import { WEB_APPLE_TOUCH_FILENAME, WEB_FAVICON_FILENAME, writeWebShellFiles } from "./webShell";
 
@@ -164,6 +175,24 @@ export type GameRuntimeArtifactCompileInput = {
      */
     sidecarPlatformKey?: string;
     /**
+     * Every build target this one artifact serves.
+     *
+     * One compile is not one platform: the desktop compile serves whichever desktop targets the
+     * request holds, and the web compile serves the browser export and both mobile repacks. It is
+     * what a plugin's platform-scoped build config resolves against - where the served platforms
+     * agree there is one answer to ship, and where they disagree the build says so rather than
+     * picking one. Absent - Dev Mode, the preview - means no platform, and no such value travels.
+     */
+    platforms?: readonly GameBuildPlatform[];
+    /**
+     * These bytes are going into a package a player will get.
+     *
+     * Only the production build sets it. See `DevModeBundleLoadContext.packaging` for the line it
+     * draws - folding a variant is for every host, planning what a package leaves out is for the one
+     * host that produces a package.
+     */
+    packaging?: boolean;
+    /**
      * Studio's own userData directory, used only as the root of the build
      * dependency cache that `dep:` sidecar includes resolve through. Passed in
      * rather than read from Electron because this module also runs off the main
@@ -209,6 +238,16 @@ export type GameRuntimeArtifactCompileInput = {
      * packager's identity from being derived twice and disagreeing.
      */
     appId?: string;
+    /**
+     * The application name and identifier this build ships under, as the build
+     * resolved them - a variant's overrides folded in. They name the installed
+     * folder, the window and the web storage, so a demo installed beside the
+     * release is a second application and not a second executable dropped into
+     * the first one's folder. Absent for preview and Dev Mode, which have no
+     * variant to fold and keep the project's own values.
+     */
+    productName?: string;
+    identifier?: string;
 };
 
 export type GameRuntimeArtifactCompileResult = {
@@ -291,7 +330,6 @@ export async function compileGameRuntimeArtifact(
     }
 
     const projectConfig = await readProjectConfig(input.projectPath);
-    const externalLinks = await readDeclaredExternalLinks(input.projectPath, input.appTag?.id);
     const endingSurfaceId = await readEndingSurfaceId(input.projectPath, input.appTag?.id);
     const progressKey = readProgressKey(projectConfig, input.projectPath);
     const pluginConfig = await readPluginConfigSource(input.projectPath, input.appTag?.id);
@@ -310,6 +348,7 @@ export async function compileGameRuntimeArtifact(
         blueprintScriptsCompileOk: blueprintScripts.ok,
         blueprintScriptsCompileErrors: blueprintScripts.errors,
         ...(input.appTag ? { appTag: input.appTag } : {}),
+        ...(input.packaging ? { packaging: true } : {}),
         // The declarations, not the count. A pack that merely carries a plugin can still drop a
         // scene; one that carries a plugin able to start a story cannot.
         runtimePlugins: (input.runtimePlugins ?? []).map(plugin => ({
@@ -324,9 +363,16 @@ export async function compileGameRuntimeArtifact(
     // A variant that removed story also carries an asset library sized for the story it removed, and
     // a package is public the moment someone opens it. The release edition removes nothing, so it
     // narrows nothing: there is no unreachable content for it to be carrying.
-    const stripping = Boolean(input.appTag) && !isBuiltinAppTagId(input.appTag?.id ?? APP_TAG_ID_RELEASE);
+    const stripping = Boolean(input.packaging)
+        && Boolean(input.appTag)
+        && !isBuiltinAppTagId(input.appTag?.id ?? APP_TAG_ID_RELEASE);
     const shipped = stripping
-        ? await planShippedAssets(input.projectPath, assembled, input.runtimePlugins ?? [])
+        ? await planShippedAssets(
+            input.projectPath,
+            assembled,
+            input.runtimePlugins ?? [],
+            message => notices.push(message),
+        )
         : null;
     const bundle = shipped?.bundle ?? assembled;
     if (shipped && shipped.removedAssetCount > 0) {
@@ -360,6 +406,7 @@ export async function compileGameRuntimeArtifact(
             assetsDir,
             target,
             manifest: assetManifest,
+            characterIds: shipped?.characterIds ?? null,
         });
         // The desktop icon set feeds the window/dock; a web site instead gets
         // a favicon (best-effort - only a configured PNG qualifies).
@@ -385,6 +432,8 @@ export async function compileGameRuntimeArtifact(
             runtimePlugins: input.runtimePlugins ?? [],
             target,
             pluginConfig,
+            ...(input.platforms ? { platforms: input.platforms } : {}),
+            onNotice: message => notices.push(message),
             ...(input.sidecarPlatformKey ? { sidecarPlatformKey: input.sidecarPlatformKey } : {}),
             ...(input.hostUserDataDir ? { hostUserDataDir: input.hostUserDataDir } : {}),
             ...(input.downloadRewrites ? { downloadRewrites: input.downloadRewrites } : {}),
@@ -401,8 +450,11 @@ export async function compileGameRuntimeArtifact(
             mode,
             runtimeVersion: input.runtimeVersion,
             project: {
-                name: projectConfig?.name?.trim() || path.basename(input.projectPath) || "NarraLeaf Game",
-                identifier: projectConfig?.identifier?.trim() || undefined,
+                name: input.productName?.trim()
+                    || projectConfig?.name?.trim()
+                    || path.basename(input.projectPath)
+                    || "NarraLeaf Game",
+                identifier: input.identifier?.trim() || projectConfig?.identifier?.trim() || undefined,
                 version: readString(projectConfig?.metadata?.version),
                 metadata: normalizeRecord(projectConfig?.metadata),
                 icon: projectIcon,
@@ -414,16 +466,23 @@ export async function compileGameRuntimeArtifact(
             },
             plugins: packPlugins,
             ...(packPuppetRuntimes.length > 0 ? { puppetRuntimes: packPuppetRuntimes } : {}),
-            // The network policy is a desktop-shell mechanism (CSP + webRequest);
-            // a web export is served over HTTP(S) by nature, so its pack carries
-            // no policy at all.
-            ...(shell === "web" ? {} : {
-                network: {
-                    // Secure default: HTTP is only permitted when the project explicitly
-                    // opts in via app.network.allowHttp. Mirrors normalizeNetworkConfiguration.
-                    allowHttp: (projectConfig?.app as { network?: { allowHttp?: unknown } } | undefined)?.network?.allowHttp === true,
-                },
-            }),
+            // Carried on every shell, web included.
+            //
+            // `allowHttp` is enforced by two things only a desktop shell has - an injected CSP and a
+            // `webRequest` hook - and a served page is on the network by construction, so the web
+            // export does not read it. It is still written, because it is a fact about the project
+            // rather than about one shell, and because the build gate already refuses to produce a
+            // web build from a project that has network nodes while it is off.
+            //
+            // The allowlist half is a different question - which hosts this build was published to
+            // reach - and that answer does not change with the shell, so every shell gets it and
+            // every shell enforces it.
+            network: {
+                // Secure default: HTTP is only permitted when the project explicitly
+                // opts in via app.network.allowHttp. Mirrors normalizeNetworkConfiguration.
+                allowHttp: (projectConfig?.app as { network?: { allowHttp?: unknown } } | undefined)?.network?.allowHttp === true,
+                ...resolvePackNetworkAllowlist(projectConfig, packPlugins),
+            },
             // Unconditional, unlike `network` above: a crash is not a shell mechanism, and a
             // policy that applied to the desktop build but not the web one would be a setting that
             // means something different depending on where the author looks.
@@ -432,12 +491,7 @@ export async function compileGameRuntimeArtifact(
                     (projectConfig?.app as { crash?: { policy?: unknown } } | undefined)?.crash?.policy,
                 ),
             },
-            // Unconditional, unlike `network` above, and deliberately not inside it: a web export
-            // carries no network block, and a declaration that disappeared on one shell would be a
-            // hole in the boundary this list IS. Opening a page is also not a network permission -
-            // nothing is fetched - so `allowHttp` neither enables nor disables it.
-            ...(externalLinks.length > 0 ? { externalLinks } : {}),
-            // Beside the addresses above and resolved the same way: a demo ends where its cut point
+            // Resolved per variant: a demo ends where its cut point
             // is and lands on a page the full game never shows, so which surface ships is decided by
             // the same tag that decides the build's name. Omitted when blank, which is the state
             // every build was in before this field and the one the runtime treats as "show nothing".
@@ -530,7 +584,7 @@ function buildAppManifest(
             ...base,
         };
     }
-    const identifier = readString(projectConfig?.identifier);
+    const identifier = pack.project.identifier ?? readString(projectConfig?.identifier);
     return {
         name: sanitizeProjectFileName(identifier ?? pack.project.name),
         productName: pack.project.name,
@@ -625,11 +679,16 @@ async function copyOptionalFile(sourcePath: string, targetPath: string): Promise
 /**
  * Which library assets this build may carry, and the bundle narrowed to match.
  *
- * The answer is every asset id that occurs in the bytes that ship. Two of those bytes' own tables
- * are keyed by asset id over the whole library - the display names a story row shows, and the clip
- * regions marked on audio - so they would answer "all of them" whatever the story does; they are
- * held out of the sweep and narrowed to its result afterwards, which is sound because a subset adds
- * no id back.
+ * The answer is every asset id that occurs in the bytes that ship. Three of the bundle's own tables
+ * enumerate over the whole project rather than over what the story reaches - the display names a
+ * story row shows, the clip regions marked on audio, and the cast list - so each would answer "all
+ * of them" whatever the story does. They are held out of the sweep and narrowed to its result, which
+ * is sound because a subset adds no id back.
+ *
+ * The cast is narrowed *before* the asset sweep rather than after it, and that ordering is the whole
+ * point: a character sheet names every portrait, pose and avatar that character has, so a cast list
+ * narrowed afterwards would already have kept the portraits of a character this edition cannot
+ * reach. That was the last hole in "the demo does not carry the rest of the game".
  *
  * What this cannot see is an id the running game computes rather than stores. That is refused before
  * a build starts rather than guessed at here: an asset picked by an expression is exactly the shape
@@ -639,10 +698,14 @@ async function planShippedAssets(
     projectPath: string,
     bundle: DevModeBundle,
     runtimePlugins: readonly GameRuntimePluginSource[],
-): Promise<{ bundle: DevModeBundle; include: Set<string>; removedAssetCount: number }> {
+    onNotice?: (message: string) => void,
+): Promise<{
+    bundle: DevModeBundle;
+    include: Set<string>;
+    characterIds: Set<string>;
+    removedAssetCount: number;
+}> {
     const libraryAssetIds = await readLibraryAssetIds(projectPath);
-    const assetNames = bundle.storyLibrary?.assetNames ?? {};
-    const clips = bundle.audio?.clips ?? {};
     // A plugin's published data ships inside the pack and a plugin can ask for an asset's URL, so a
     // catalogue naming one is a reference like any other. It is swept from the same files the plugin
     // copier reads rather than from its output, because that copier runs after the assets are chosen.
@@ -650,32 +713,100 @@ async function planShippedAssets(
         projectPath,
         manifest: plugin.manifest,
     })));
+    const cast = planShippedCharacters(bundle, pluginData, onNotice);
+    const assetNames = cast.bundle.storyLibrary?.assetNames ?? {};
+    const clips = cast.bundle.audio?.clips ?? {};
     const swept = {
         bundle: {
-            ...bundle,
-            ...(bundle.storyLibrary ? { storyLibrary: { ...bundle.storyLibrary, assetNames: {} } } : {}),
-            ...(bundle.audio ? { audio: { ...bundle.audio, clips: {} } } : {}),
+            ...cast.bundle,
+            ...(cast.bundle.storyLibrary
+                ? { storyLibrary: { ...cast.bundle.storyLibrary, assetNames: {} } }
+                : {}),
+            ...(cast.bundle.audio ? { audio: { ...cast.bundle.audio, clips: {} } } : {}),
         },
         pluginData,
     };
     const include = collectReferencedAssetIds(swept, libraryAssetIds);
     return {
         bundle: {
-            ...bundle,
-            ...(bundle.storyLibrary
+            ...cast.bundle,
+            ...(cast.bundle.storyLibrary
                 ? {
                     storyLibrary: {
-                        ...bundle.storyLibrary,
+                        ...cast.bundle.storyLibrary,
                         assetNames: restrictRecordToAssetIds(assetNames, include).record,
                     },
                 }
                 : {}),
-            ...(bundle.audio
-                ? { audio: { ...bundle.audio, clips: restrictRecordToAssetIds(clips, include).record } }
+            ...(cast.bundle.audio
+                ? { audio: { ...cast.bundle.audio, clips: restrictRecordToAssetIds(clips, include).record } }
                 : {}),
         },
         include,
+        characterIds: cast.characterIds,
         removedAssetCount: libraryAssetIds.size - include.size,
+    };
+}
+
+/**
+ * The cast this edition can reach, and the bundle narrowed to it.
+ *
+ * A character ships when its id occurs in the bytes that ship - a story row that speaks as it, a
+ * widget bound to it, a plugin catalogue naming it. The cast list itself is held out of that sweep
+ * for the reason the asset-name table is: it lists every character by construction.
+ *
+ * The display names go with them. A `char:` translation unit belongs to a character rather than to a
+ * row, so the scene drop never touched one, and an edition that stopped shipping a character was
+ * still shipping that character's name in every language it carried - often the spoiler that got the
+ * character dropped in the first place.
+ *
+ * Exported for its own test: reaching this through a whole compile would mean writing a project on
+ * disk to assert a set operation.
+ */
+export function planShippedCharacters(
+    bundle: DevModeBundle,
+    pluginData: unknown,
+    onNotice?: (message: string) => void,
+): { bundle: DevModeBundle; characterIds: Set<string> } {
+    const storyLibrary = bundle.storyLibrary;
+    const characters = storyLibrary?.characters;
+    if (!storyLibrary || !characters || characters.length === 0) {
+        return { bundle, characterIds: new Set<string>() };
+    }
+    const knownIds = new Set(characters.map(character => character.id));
+    // The name table is the second list that enumerates the cast: every `char:` unit id *is* a
+    // character id, so sweeping it would answer "all of them" the way the asset-name table does.
+    // Held out with the same call that narrows it later, against the empty set.
+    const sweptLocalization = bundle.localization
+        ? restrictCharacterUnits(bundle.localization, new Set<string>()).bundle
+        : undefined;
+    const swept = {
+        bundle: {
+            ...bundle,
+            storyLibrary: { ...storyLibrary, characters: [] },
+            ...(sweptLocalization ? { localization: sweptLocalization } : {}),
+        },
+        pluginData,
+    };
+    const characterIds = collectReferencedIds(swept, knownIds);
+    if (characterIds.size === characters.length) {
+        return { bundle, characterIds };
+    }
+    const kept = characters.filter(character => characterIds.has(character.id));
+    onNotice?.(`${characters.length - kept.length} characters are unreachable in this edition and do not ship`);
+    const localization = bundle.localization
+        ? restrictCharacterUnits(bundle.localization, characterIds)
+        : null;
+    if (localization && localization.removedUnitCount > 0) {
+        onNotice?.(`${localization.removedUnitCount} character names belong to characters that do not ship`);
+    }
+    return {
+        bundle: {
+            ...bundle,
+            storyLibrary: { ...storyLibrary, characters: kept },
+            ...(localization ? { localization: localization.bundle } : {}),
+        },
+        characterIds,
     };
 }
 
@@ -904,6 +1035,14 @@ async function copyBakedCharacterAvatars(input: {
     assetsDir: string;
     target: PackTarget;
     manifest: Record<string, GameRuntimeAssetManifestEntry>;
+    /**
+     * The cast this edition ships, or null when it ships all of them.
+     *
+     * These bakes are derived project files rather than library assets, so the asset sweep never
+     * sees them and narrowing the cast would not have taken them away: a directory per character
+     * sits on disk, and this walk would copy every one of them into a demo.
+     */
+    characterIds: ReadonlySet<string> | null;
 }): Promise<void> {
     const root = path.join(input.projectPath, "resources", "characters", "avatars");
     let characterDirs: string[];
@@ -916,6 +1055,9 @@ async function copyBakedCharacterAvatars(input: {
     }
 
     for (const characterId of characterDirs) {
+        if (input.characterIds && !input.characterIds.has(characterId)) {
+            continue;
+        }
         const dir = path.join(root, characterId);
         const files = (await fs.readdir(dir)).filter(name => name.toLowerCase().endsWith(".png"));
         for (const fileName of files) {
@@ -1026,6 +1168,9 @@ async function copyRuntimePlugins(input: {
     downloadRewrites?: readonly DownloadRewriteRule[];
     /** What each plugin's declared fields resolve against. See {@link readPluginConfigSource}. */
     pluginConfig: { tag: ProjectAppTag; base: AppTagPluginConfig };
+    /** The build targets this artifact serves; what a platform-scoped field resolves against. */
+    platforms?: readonly GameBuildPlatform[];
+    onNotice?: (message: string) => void;
 }): Promise<GameRuntimePackPluginEntry[]> {
     const entries: GameRuntimePackPluginEntry[] = [];
     for (const plugin of input.runtimePlugins) {
@@ -1064,13 +1209,23 @@ async function copyRuntimePlugins(input: {
             { pluginId: plugin.manifest.id, manifest: plugin.manifest },
             input.pluginConfig.tag,
             input.pluginConfig.base,
+            input.platforms,
         );
+        for (const key of buildConfig.ambiguousKeys) {
+            // Named rather than dropped in silence: to the plugin this is indistinguishable from a
+            // field the author never filled in, and only the author can decide which value is right
+            // for a package that serves several platforms at once.
+            input.onNotice?.(
+                `${plugin.manifest.id}: "${key}" differs between the platforms this build produces, `
+                + "so no value ships for it",
+            );
+        }
         entries.push({
             manifest: plugin.manifest,
             entryRelativePath: relativePath,
             ...(data ? { data } : {}),
             ...(sidecars.length > 0 ? { sidecars } : {}),
-            ...(Object.keys(buildConfig).length > 0 ? { buildConfig } : {}),
+            ...(Object.keys(buildConfig.values).length > 0 ? { buildConfig: buildConfig.values } : {}),
         });
     }
     return entries;
@@ -1161,8 +1316,10 @@ async function copyPluginSidecars(input: {
  * build is the last moment before those bytes reach a player's machine, and an
  * install directory is an ordinary folder anything on the host can rewrite
  * afterwards - so the pack re-verifies rather than trusts the install record.
- * `dep:` artifacts are exempt here because the build dependency cache verified
- * the archive they came out of against its own mandatory digest.
+ * `dep:` artifacts are not verified here because the build dependency cache
+ * applies the same rule at its own door: it re-checks the directory it hands
+ * back against what was extracted into it, not just the archive that came out
+ * of the network.
  */
 async function resolveSidecarInclude(input: {
     include: string;
@@ -1446,25 +1603,6 @@ async function readProjectConfig(projectPath: string): Promise<ProjectConfigData
 }
 
 /**
- * The addresses this build may open, resolved for the variant it is being compiled as.
- *
- * Per variant by nature: a demo links to the full game's store page and the release build does not,
- * so which list ships is decided by the same tag that decides the build's name. An absent tag is
- * the release variant, which reads the project's own list.
- *
- * A document that will not parse propagates, as it does everywhere else in the build: shipping a
- * build whose declared addresses could not be read would silently disable every link in it.
- */
-async function readDeclaredExternalLinks(
-    projectPath: string,
-    appTagId: string | undefined,
-): Promise<string[]> {
-    const document = await readProjectAppTagDocumentFromDir(projectPath);
-    const tag = resolveAppTag(document.tags, appTagId);
-    return resolveAppTagExternalLinks(tag, document.externalLinks).value;
-}
-
-/**
  * The page this build ends on, resolved for the variant it is being compiled as.
  *
  * Per variant for the reason the addresses are: the demo's ending is not the full game's, and the
@@ -1484,13 +1622,13 @@ async function readEndingSurfaceId(projectPath: string, appTagId: string | undef
 /**
  * The key every edition of this title carries, whichever variant is being built.
  *
- * The mirror image of {@link readDeclaredExternalLinks} and {@link readEndingSurfaceId}: those two
- * resolve for the variant, because a demo links elsewhere and ends elsewhere. This one resolves for
+ * The mirror image of {@link readEndingSurfaceId}: that one resolves for the variant, because a
+ * demo ends elsewhere. This one resolves for
  * the RELEASE tag on purpose, because the file it names is the one thing the variants have to
  * share - a demo that overrode `identifier` writes its saves where the release build cannot read
  * them, and the whole feature is the channel that survives that.
  *
- * No app-tag document is read, unlike its two neighbours. The release tag is synthesized and carries
+ * No app-tag document is read, unlike its neighbour. The release tag is synthesized and carries
  * no overrides by construction (see `RELEASE_APP_TAG`), so the project's own identity IS the release
  * identity; going to disk for it would be a read whose answer is fixed. `resolveAppTagIdentity` is
  * still what performs it, inside `gameProgressKey`, so the rule lives in one place.
@@ -1547,6 +1685,42 @@ async function readJson<T>(filePath: string): Promise<T> {
     } catch (error) {
         throw new Error(`Invalid JSON in ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
     }
+}
+
+/**
+ * The allowlist half of the pack's network block: what the author wrote, plus what each plugin in
+ * this build declared and the author approved at install.
+ *
+ * The two are kept apart in the pack rather than merged here, because they are removed by different
+ * acts - editing the project, uninstalling the plugin - and a surface reading the pack back has to
+ * be able to say which is which.
+ *
+ * Read off the plugins that were actually copied into this app dir, not off the install registry: a
+ * plugin excluded from this variant declares nothing about this artifact.
+ *
+ * Absent entirely when the project states the wide policy, which is what keeps a project that never
+ * narrowed anything byte-identical to one built before a list could be stated.
+ */
+function resolvePackNetworkAllowlist(
+    projectConfig: ProjectConfigData | null,
+    packPlugins: readonly GameRuntimePackPluginEntry[],
+): Pick<GameRuntimeNetworkConfig, "policy" | "allowlist" | "pluginAllowlist"> {
+    const network = (projectConfig?.app as { network?: { policy?: unknown; allowlist?: unknown } } | undefined)?.network;
+    if (network?.policy !== NETWORK_POLICY_ALLOWLIST) {
+        return {};
+    }
+    const pluginAllowlist: NetworkPluginAllowlistEntry[] = [];
+    for (const plugin of packPlugins) {
+        const patterns = plugin.manifest.contributes?.network ?? [];
+        if (patterns.length > 0) {
+            pluginAllowlist.push({ pluginId: plugin.manifest.id, patterns: [...patterns] });
+        }
+    }
+    return {
+        policy: NETWORK_POLICY_ALLOWLIST,
+        allowlist: normalizeNetworkAllowlistEntries(network.allowlist),
+        ...(pluginAllowlist.length > 0 ? { pluginAllowlist } : {}),
+    };
 }
 
 function readString(value: unknown): string | undefined {

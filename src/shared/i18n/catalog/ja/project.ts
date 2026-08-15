@@ -102,6 +102,12 @@ export const project = {
     // 押したときに何が起きるかだけ。
     appTags: {
         add: "バリアントを追加",
+        history: {
+            add: "バリアント {name} を追加",
+            rename: "バリアントの名前を {name} に変更",
+            delete: "バリアント {name} を削除",
+            edit: "ビルドバリアントの編集",
+        },
         newTagName: "新しいバリアント",
         nameTitle: "名前",
         fields: {
@@ -116,13 +122,6 @@ export const project = {
         reachableTitle: "ここから始められるシーン",
         // このバリアントのビルドがプレイヤーのブラウザに渡してよいアドレス。仕組みではなく、
         // 一覧が何を決めるかで名前を付ける。バリアントは自分の一覧を持つか、プロジェクトのものを読む。
-        links: {
-            title: "ゲームが開けるリンク",
-            add: "リンクを追加",
-            remove: "リンクを削除",
-            placeholder: "https://example.com/store",
-            invalid: "開けるのは http:// または https:// で始まるアドレスだけ",
-        },
         // このバリアントのビルドで、ストーリーの行が尽きたときに出すページ。裏側のエンジンのイベントではなく、
         // 作者から見て何が起きるかで名前を付ける。
         ending: {
@@ -263,6 +262,11 @@ export const project = {
         // バスとは何か、音量がどう掛け合わさるかは `audio` のヘルプトピックにある。
         // この節の見出しの `?` から開く。
         add: "トラックを追加",
+        history: {
+            add: "トラック {name} を追加",
+            delete: "トラック {name} を削除",
+            edit: "オーディオトラックの編集",
+        },
         newTrackName: "新規トラック",
         nameTitle: "名前",
         parentTitle: "出力先",
@@ -306,9 +310,29 @@ export const project = {
             log: "停止したことだけを伝える",
             restart: "ゲームを再起動する",
         },
-        allowHttpTitle: "HTTP を許可",
-        allowHttpDescription: "オフにすると、ゲームはアプリのプロトコルの中に閉じ、HTTP と HTTPS の要求はすべて遮断される",
-        allowHttpWebHint: "Web 書き出しには効かない。書き出したもの自体が HTTP で配信される。ネットワークノードはそこでも動く",
+        networkPolicyTitle: "ネットワークポリシー",
+        networkPolicy: {
+            off: "ネットワークを使わない",
+            allowlist: "許可一覧のアドレスだけ",
+            any: "任意のアドレス",
+        },
+        networkPolicyDetail: {
+            off: "ゲームはアプリのプロトコルの中に閉じ、HTTP と HTTPS の要求はすべて拒否される",
+            allowlist: "下の許可一覧にあるアドレスだけを要求できる。ほかの要求は拒否される",
+            any: "ゲームは HTTP または HTTPS で任意のアドレスを要求できる",
+        },
+        networkPolicyWebHint: "Web 書き出しは HTTP で配信されるため「ネットワークを使わない」は適用できない。許可一覧はページのポリシーで適用される",
+        networkAllowlist: {
+            title: "ネットワーク要求の許可一覧",
+            description: "1 行に 1 つ、アドレスかホストのパターンを書く",
+            matchHint: "ホストだけを書くと、そのホスト配下のすべてのパスを指す。* は先頭のホストラベルの置き換え（*.example.com）か、パスの末尾（/v1/*）に使える。スキーム、ホスト、ポートは完全一致",
+            placeholder: "https://api.example.com/*",
+            invalid: "http:// か https:// のアドレスを入れる。* は先頭のホストラベルの置き換えか、パスの末尾にだけ使える",
+            add: "アドレスを追加",
+            remove: "アドレスを削除",
+            fromPlugins: "インストール済みプラグインの宣言",
+            sidecarNote: "プラグインが同梱するプログラムはゲームのプロセスの外で動き、この許可一覧の対象ではない",
+        },
         encryptAssetsTitle: "アセットを暗号化",
         encryptAssetsDescription: "パッケージとプレビューのビルドで、アセット、プラグインのコード、ストーリーのバンドルを暗号化する。開発モードには影響しない",
         encryptAssetsWebHint: "Web 書き出しには当てはまらない。Web ビルドは常にアセットの保護なしで配布される",

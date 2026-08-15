@@ -486,8 +486,10 @@ export const workspace = {
                 voice: "语音库",
                 variables: "变量注册表",
                 audioTracks: "音频轨道",
-                appTags: "构建版本",
+                appTags: "变体",
                 brand: "配色方案",
+                dictionary: "工程词典",
+                saveSchema: "存档字段",
                 characters: "角色",
                 project: "项目设置",
                 assets: "资产库",
@@ -610,11 +612,16 @@ export const workspace = {
             // 没有消息的版本会在上面的列表里用自己的编号称呼自己。
             commitPlaceholder: "这次改了什么？（可选）",
             commitMessage: "版本说明",
+            authorLabel: "提交版本记录的作者",
+            authorPlaceholder: "作者名",
+            authorSave: "保存",
             // 绝不是瞬时的：管线要先把这个窗口没保存的东西落完，再暂存整个工程，然后等后端把它的
             // store 写到磁盘上。
             committing: "正在提交这个版本…",
             // 「还没人看过」，这和「干净」不是一回事——而这个区别很重要，因为「看」就是一次扫描，
             // 这个界面绝不自己发起。
+            nothingToCommit: "自上个版本以来没有变更",
+            closingWithApp: "Studio 正在关闭，重启后再试",
             changesUnknown: "未检查",
             noChanges: "没有变更",
             changesCount: "{count} 项变更",
@@ -640,8 +647,35 @@ export const workspace = {
             // 作者会以为自己看全了要提交的东西，然后就提交了。
             changesMore: "还有 {count} 项未显示",
             // 检查点是 Studio 按计时器记下的；写一天下来会有几十个。
+            command: {
+                openRail: "打开版本控制",
+                commit: "提交版本",
+                refreshChanges: "检查变更",
+                compareChanges: "与上一个版本比较变更",
+            },
+            filterPlaceholder: "按名称或编号查找版本",
+            filterNoMatch: "已读取的 {count} 个版本里没有匹配",
+            today: "今天",
+            yesterday: "昨天",
+            compareBase: {
+                set: "让其他版本与这个版本比较",
+                clear: "不再与这个版本比较",
+                current: "正在与 {version} 比较",
+                compare: "与 {version} 比较",
+            },
             showCheckpoints: "显示 {count} 个检查点",
             hideCheckpoints: "隐藏检查点",
+            systemMessage: {
+                unnamed: "未命名的版本",
+                enabled: "已启用版本控制",
+                created: "已创建工程",
+                merge: "合并",
+                checkpoint: "检查点",
+                checkpointClose: "关闭工程前的检查点",
+                checkpointBuild: "构建前的检查点",
+                checkpointRestore: "还原前的检查点",
+                restored: "还原到 {version}",
+            },
             // 版本控制是**可选能力**——Epic 不为 macOS Intel 与 Windows ARM64 提供原生后端——所以
             // 这两句话不一样，因为作者只有其中一种情况能自己动手。两者都不渲染成禁用控件：在那些
             // 机器上这个功能从未发货，灰掉的轨道会把一台好机器说成装坏了。
@@ -656,6 +690,15 @@ export const workspace = {
                 // 没连服务器——在有人明确说要连之前，每个工程都是这个状态。
                 none: "没有连接服务器",
                 connect: "连接服务器",
+                picker: {
+                    title: "连接服务器",
+                    nameLabel: "在服务器上的名称",
+                    namePlaceholder: "my-game",
+                    empty: "尚未添加服务器",
+                    // 列表的最后一行。省略号是「会打开别处」的既有写法：它打开设置并关闭本对话框。
+                    add: "添加服务器…",
+                    manual: "其他地址",
+                },
                 // 只有这一个字段。实测：后端只保留 URL 的**源**，仓库靠它自己的 id 认，
                 // 所以真的没有第二样东西要填——旁边不需要「仓库名」。
                 addressLabel: "服务器地址",
@@ -871,7 +914,8 @@ export const workspace = {
             occurrences: "×{count}",
         },
         // 标题栏里类 PyCharm 的项目选择器：显示当前项目名，下拉列出最近工作区。
-        // 从这里打开的项目各自开一个新窗口，当前窗口留在原地，所以这行文案说的是"打开"不是"切换"。
+        // 从这里选的项目既可以换到当前窗口，也可以另开一个窗口，所以文案说的是「打开」不是「切换」，
+        // 由 `openTarget` 那个对话框问清楚。
         projectSwitcher: {
             openAnother: "打开其他项目",
             recentProjects: "最近项目",
@@ -880,6 +924,14 @@ export const workspace = {
             newProject: "新建项目…",
             noRecent: "无最近工作区",
             untitled: "未命名项目",
+            // 选中项目之后、真正打开之前问的一句。对话框已经写出选中的项目，
+            // 这行说的是当前窗口里那个项目会怎么样，也是按钮上说不出来的部分。
+            openTarget: {
+                title: "打开项目",
+                detail: "在当前窗口打开会关闭「{current}」，未保存的更改会自动保存",
+                thisWindow: "在当前窗口打开",
+                newWindow: "在新窗口打开",
+            },
         },
         closeConfirm: {
             message: "关闭当前工作区？",

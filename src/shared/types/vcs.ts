@@ -181,6 +181,32 @@ export type VcsRevisionKind = "commit" | "checkpoint";
 export const VCS_REVISION_KIND_KEY = "narraleaf.kind";
 
 /**
+ * The refusals the interface has its own words for.
+ *
+ * A failed call crosses IPC as a sentence, and rendering that sentence is right for anything the
+ * backend refuses with a remedy in it ("Branch has diverged, sync to merge remote changes") -
+ * translating those would put Studio's guess in front of the server's own answer. It is wrong for
+ * these four: three are facts about this installation, and the first is not a failure at all - it
+ * is what an author is told when they submit a version having changed nothing, which is an ordinary
+ * Tuesday and was arriving as red English text in a Chinese panel.
+ *
+ * Set as `code` on the error and carried by `ipcHost.failed`. Namespaced because `RequestStatus.code`
+ * is shared with everything else that throws, including Node's own `ENOENT`.
+ */
+export const VcsErrorCode = {
+    /** The working tree matches the last version, so there was nothing to record. */
+    NothingToCommit: "vcs/nothing-to-commit",
+    /** No usable backend on this host: a platform Epic ships no library for, or a broken install. */
+    Unavailable: "vcs/unavailable",
+    /** A project path this layer will not work in. Reaches an author only through a defect. */
+    ProjectPath: "vcs/project-path",
+    /** The app is closing and refused to start another call rather than abandoning it. */
+    ShuttingDown: "vcs/shutting-down",
+} as const;
+
+export type VcsErrorCode = (typeof VcsErrorCode)[keyof typeof VcsErrorCode];
+
+/**
  * When Studio takes a checkpoint on its own initiative.
  *
  * `interval` is the timer; the other three are the unconditional ones, taken at the
@@ -567,6 +593,58 @@ export function vcsAddressesInAudience(audience: readonly unknown[]): {
 }
 
 /**
+ * What a server says about itself at the one address an author is given.
+ *
+ * `nlteam://host:port` names the endpoint that mints and verifies tokens, and asking it
+ * over HTTP/1.1 returns this. It is what somebody would otherwise have written in a chat
+ * message: whether a token is needed at all, where to present one, and which data remote
+ * the repositories live on.
+ *
+ * **The data remote never reaches a person.** It is a fact about the storage this server
+ * happens to run, not something anybody chose, and Studio stores it without showing it.
+ */
+export interface VcsServerDiscovery {
+    /** Bumped only when a field an older Studio relies on changes meaning. */
+    protocol: number;
+    /** What this deployment calls itself, for a list a person reads. */
+    name: string;
+    auth: {
+        /** False for a server that asks nobody who they are; then no token is wanted. */
+        required: boolean;
+        /** Where a token is presented, e.g. `https://team.example.lan:41402`. */
+        url: string;
+    };
+    /** The remote the repositories live on. Stored, never shown. */
+    data: { url: string };
+    /** SHA-256 of the authority answering, as a label rather than as evidence. */
+    authority: { sha256: string };
+    /** The server's own version, for a support conversation. */
+    version: string;
+}
+
+/**
+ * What reaching an address came to, before anything has been added.
+ *
+ * Four answers because four different things happen next: carry on, ask whether to trust
+ * this machine, say nothing answered, or say that something answered and it was not a
+ * server of this kind. Only the second is a question for the author.
+ */
+export type VcsServerProbe =
+    /** It answered and this machine already trusts it. */
+    | { kind: "ready"; address: string; discovery: VcsServerDiscovery }
+    /**
+     * It answered, and its certificate chains to an authority this machine does not
+     * trust. The discovery document is read over that same connection, so it is carried
+     * here too - it is what the trust prompt names, and it is not acted on until the
+     * author says yes.
+     */
+    | { kind: "untrusted"; address: string; authority: VcsServerAuthority; discovery: VcsServerDiscovery | null }
+    /** Nothing answered at that address. */
+    | { kind: "unreachable"; detail: string }
+    /** Something answered and it was not a NarraLeaf Team server. */
+    | { kind: "not-a-server"; detail: string };
+
+/**
  * A signed-in session, as Studio holds it.
  *
  * One per server, not one per project: the backend keeps the session in a per-user
@@ -682,6 +760,14 @@ export type VcsSignInProblem =
      * on whether this platform lets Studio act on the answer.
      */
     | { kind: "certificate"; authority: VcsServerAuthority }
+    /**
+     * The token is a token, and it does not say which server it is good for.
+     *
+     * Only reachable where a server is being added on its own rather than from a project,
+     * because a project already knows its own address. A plain loreserver's token names
+     * nothing, so the address is asked for once and then kept.
+     */
+    | { kind: "server" }
     /** Nothing answered at that address. */
     | { kind: "unreachable"; detail: string }
     /** The endpoint answered and refused the token: expired, revoked, or another server's. */
@@ -722,6 +808,18 @@ export interface VcsSignInResult {
  */
 export type VcsSignInOutcome =
     | ({ ok: true } & VcsSignInResult)
+    | { ok: false; problem: VcsSignInProblem };
+
+/**
+ * What adding a server came to.
+ *
+ * The same refusals as a sign-in, because it is one: what differs is where the server
+ * came from. A sign-in from a project is told which server to present the token to; here
+ * the token says, and the whole list is returned so the panel showing it does not have to
+ * ask again.
+ */
+export type VcsAddServerOutcome =
+    | { ok: true; session: VcsServerSession; servers: VcsServerSession[] }
     | { ok: false; problem: VcsSignInProblem };
 
 /**

@@ -37,6 +37,12 @@ import type { PuppetRuntimeInstallResult } from "./puppetRuntime";
 import type { UITemplateBundle, UITemplateFetchResult, UITemplatePreview, UIThemePreview } from "./uiTemplateRegistry";
 import type { ProjectTemplateDescriptor } from "./projectTemplate";
 import type { RemoteAssetFetchResult, RemoteAssetValidators } from "./remoteAsset";
+import type {
+    AvailableSpellcheckDictionary,
+    InstalledSpellcheckDictionary,
+    SpellcheckRange,
+    SpellcheckStatus,
+} from "./spellcheck";
 import type { AssetExportEntry, AssetExportResult } from "./assetExport";
 import type { LocaleContribution } from "@shared/i18n";
 import type {
@@ -78,10 +84,12 @@ import type {
     VcsRestoreOptions,
     VcsRestoreResult,
     VcsPushResult,
+    VcsServerProbe,
     VcsServerSession,
     VcsRevisionDiffResult,
     VcsStatus,
     VcsSyncResult,
+    VcsAddServerOutcome,
     VcsSignInOutcome,
     VcsSyncState,
     VcsThreeWayResult,
@@ -93,6 +101,7 @@ import type {
 export enum IPCEventType {
     getPlatform = "getPlatform",
     appTerminate = "app.terminate",
+    appReportRendererError = "app.reportRendererError",
     appWindowControl = "app.window.setControl",
     appDetachedWindowControl = "app.window.detachedControl",
     appWindowEditCommand = "app.window.editCommand",
@@ -109,6 +118,15 @@ export enum IPCEventType {
     appCountWorkspaceWindows = "app.countWorkspaceWindows",
     appRequestWorkspaceView = "app.requestWorkspaceView",
     appOpenExternal = "app.openExternal",
+    spellcheckConfigure = "app.spellcheck.configure",
+    spellcheckClear = "app.spellcheck.clear",
+    spellcheckStatus = "app.spellcheck.status",
+    spellcheckCheck = "app.spellcheck.check",
+    spellcheckSuggest = "app.spellcheck.suggest",
+    spellcheckListInstalled = "app.spellcheck.listInstalled",
+    spellcheckListAvailable = "app.spellcheck.listAvailable",
+    spellcheckDownload = "app.spellcheck.download",
+    spellcheckRemove = "app.spellcheck.remove",
     appPickBackgroundImage = "app.pickBackgroundImage",
     appReadBackgroundImage = "app.readBackgroundImage",
     appGlobalStateGet = "app.globalState.get",
@@ -252,6 +270,8 @@ export enum IPCEventType {
     blueprintProgressWrite = "blueprintProgress.write",
     blueprintProgressRead = "blueprintProgress.read",
 
+    serverTrustPrompt = "serverTrust.prompt",
+
     pluginPermissionPromptLaunch = "plugin.permissionPrompt.launch",
     pluginPermissionGrant = "plugin.permission.grant",
     pluginList = "plugin.list",
@@ -322,6 +342,10 @@ export enum IPCEventType {
     vcsGetServerSession = "vcs.getServerSession",
     vcsSignIn = "vcs.signIn",
     vcsSignOut = "vcs.signOut",
+    vcsProbeServer = "vcs.probeServer",
+    vcsListServers = "vcs.listServers",
+    vcsAddServer = "vcs.addServer",
+    vcsForgetServer = "vcs.forgetServer",
     vcsTrustAuthority = "vcs.trustAuthority",
     vcsPush = "vcs.push",
     vcsSync = "vcs.sync",
@@ -333,10 +357,26 @@ export type RequestStatus<T> = {
     success: true;
     data: T;
     error?: never;
+    code?: never;
 } | {
     success: false;
     data?: never;
+    /**
+     * What went wrong, as a sentence. Written in English by whoever threw, and rendered verbatim
+     * wherever no {@link code} identifies it - which is the right default for a backend refusal
+     * that names its own remedy, and the wrong one for a situation the interface has words for.
+     */
     error?: string;
+    /**
+     * A stable identifier for a failure the renderer is expected to recognise, when the thrower
+     * gave itself one (`error.code`).
+     *
+     * Optional and additive: everything that threw a plain `Error` before still arrives with
+     * `error` alone and is shown as it always was. It exists because the alternative is matching
+     * on English prose - the renderer's only way to tell "nothing has changed since the last
+     * version", which is an ordinary answer, from a real failure - and prose is what gets reworded.
+     */
+    code?: string;
 };
 
 export type BlueprintPersistenceProjectRef = {
@@ -369,6 +409,27 @@ export type WorkspaceFreezeKind = "revision" | "manual" | "merge" | "recovery";
  */
 export type WorkspaceCloseStage = "saving" | "checkpoint" | "launcher";
 
+/**
+ * Which part of a renderer noticed a failure, so the log line says where to look.
+ *
+ * `boundary` is the window-level one - the whole page has been replaced by the crash screen.
+ * `panel` is a single workspace region that failed on its own and left the rest of the window
+ * working. `window` and `rejection` are the two failures React never sees: a script error that
+ * reached the top of the stack, and a promise nobody attached a catch to.
+ */
+export type RendererErrorSource = "boundary" | "panel" | "window" | "rejection";
+
+/** One renderer failure, flattened to strings before it leaves the window that saw it. */
+export interface RendererErrorReport {
+    source: RendererErrorSource;
+    /** Names the failing region when the reporter has a name for it. */
+    label: string | null;
+    message: string;
+    stack: string | null;
+    /** React's own component stack, for the two boundary sources. */
+    componentStack: string | null;
+}
+
 export type IPCEvents = {
     [IPCEventType.getPlatform]: {
         type: IPCMessageType.request,
@@ -382,6 +443,23 @@ export type IPCEvents = {
         data: {
             err: string | null;
         },
+        response: never;
+    };
+    /**
+     * A renderer failure that did not take the process down: the report, not the reaction.
+     *
+     * The renderer keeps its own console in a ring buffer, but that buffer dies with the window -
+     * and a window that has just crashed is one reload away from being gone. This puts the same
+     * facts in `<userData>/logs/main.log`, which outlives every window, so "it crashed once
+     * yesterday" is still answerable today.
+     *
+     * A message rather than a request on purpose: the reporter is a crash path, and a crash path
+     * must not be able to hang waiting for a reply.
+     */
+    [IPCEventType.appReportRendererError]: {
+        type: IPCMessageType.message,
+        consumer: IPCType.Host,
+        data: RendererErrorReport,
         response: never;
     };
     [IPCEventType.appWindowControl]: {
@@ -522,6 +600,104 @@ export type IPCEvents = {
             url: string;
         },
         response: void;
+    };
+    /**
+     * Tell the checker about this window's project: the language its script is written in, and the
+     * words that project spells on purpose.
+     *
+     * This is how the main process learns the project dictionary. The document itself stays in the
+     * renderer, which owns it; `DictionaryService` re-sends the list on load and after every edit,
+     * and the words are held against this window - so two projects open at once do not see each
+     * other's cast. Answers what spellchecking ended up doing, which is more than the caller asked
+     * for: no dictionary may be installed for the language at all.
+     */
+    [IPCEventType.spellcheckConfigure]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            sourceLocale: string;
+            words: string[];
+        },
+        response: SpellcheckStatus;
+    };
+    /** Forget this window's project words. Sent when a workspace closes or switches project. */
+    [IPCEventType.spellcheckClear]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: Record<string, never>,
+        response: void;
+    };
+    /** What spellchecking is doing now. Read by the Settings window, which has no project of its own. */
+    [IPCEventType.spellcheckStatus]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: Record<string, never>,
+        response: SpellcheckStatus;
+    };
+    /**
+     * Check one run of plain text, answering the misspellings in it.
+     *
+     * In main rather than the renderer because the renderer has no thread to spare: this window's
+     * document is `file://` and its scripts are `app://`, so a Web Worker cannot be started at all
+     * (the same reason the Monaco integration is worker-free), and checking a scene on every
+     * keystroke on the renderer's own thread is not acceptable.
+     *
+     * `start`/`end` are offsets into `text`, not DOM positions - the caller built the string and is
+     * the only thing that can map a range back onto what it came from.
+     */
+    [IPCEventType.spellcheckCheck]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            text: string;
+            language: string;
+        },
+        response: { ranges: SpellcheckRange[] };
+    };
+    /** Replacements for one misspelling, nearest first. At most {@link SPELLCHECK_MAX_SUGGESTIONS}. */
+    [IPCEventType.spellcheckSuggest]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            word: string;
+            language: string;
+        },
+        response: { suggestions: string[] };
+    };
+    /** The dictionaries on this machine. Read from the cache, so it needs no network. */
+    [IPCEventType.spellcheckListInstalled]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: Record<string, never>,
+        response: { languages: InstalledSpellcheckDictionary[] };
+    };
+    /** The dictionaries the registry offers, with their licences. Goes to the network. */
+    [IPCEventType.spellcheckListAvailable]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: Record<string, never>,
+        response: { entries: AvailableSpellcheckDictionary[] };
+    };
+    /**
+     * Fetch one dictionary into the cache. Author-initiated only, and the bytes are refused unless
+     * their sha256 is the one the index named.
+     */
+    [IPCEventType.spellcheckDownload]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            code: string;
+        },
+        response: { ok: boolean };
+    };
+    /** Delete one dictionary from the cache. `ok: false` means there was nothing there. */
+    [IPCEventType.spellcheckRemove]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            code: string;
+        },
+        response: { ok: boolean };
     };
     [IPCEventType.appPickBackgroundImage]: {
         type: IPCMessageType.request,
@@ -780,7 +956,7 @@ export type IPCEvents = {
         data: Record<string, never>;
         response: { canceled: boolean; filePath?: string; content?: string };
     };
-} & IPCMenuEvents & IPCFsEvents & IPCEditorEvents & IPCProjectWizardEvents & IPCWorkspaceEvents & IPCDevModeEvents & IPCPreviewEvents & IPCGameTestEvents & IPCGameBuildEvents & IPCSigningEvents & IPCPluginBuildSecretEvents & IPCBlueprintPersistenceEvents & IPCPluginPermissionEvents & IPCPluginManagerEvents & IPCUITemplateEvents & IPCAssetEvents & IPCPrivilegedEvents & IPCVcsEvents;
+} & IPCMenuEvents & IPCFsEvents & IPCEditorEvents & IPCProjectWizardEvents & IPCWorkspaceEvents & IPCDevModeEvents & IPCPreviewEvents & IPCGameTestEvents & IPCGameBuildEvents & IPCSigningEvents & IPCPluginBuildSecretEvents & IPCBlueprintPersistenceEvents & IPCPluginPermissionEvents & IPCPluginManagerEvents & IPCUITemplateEvents & IPCAssetEvents & IPCPrivilegedEvents & IPCVcsEvents & IPCServerTrustEvents;
 
 /**
  * Version control. Every event carries `projectPath`: Studio is
@@ -1112,6 +1288,55 @@ export type IPCVcsEvents = {
         consumer: IPCType.Host,
         data: { projectPath: string },
         response: { session: null };
+    };
+    /**
+     * Ask an `nlteam://` address what is behind it.
+     *
+     * **Goes to the network**, and is the first thing a wizard does. Takes no project and
+     * writes nothing: an answer here is what the author is then shown and asked about.
+     */
+    [IPCEventType.vcsProbeServer]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { address: string },
+        response: VcsServerProbe;
+    };
+    /**
+     * Every server this installation is signed in to.
+     *
+     * Takes no project: a session belongs to the machine rather than to a repository, and
+     * Settings asks this with no project open at all.
+     */
+    [IPCEventType.vcsListServers]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: Record<string, never>,
+        response: { servers: VcsServerSession[] };
+    };
+    /**
+     * Sign in to a server named by the token rather than by a project.
+     *
+     * The token carries the address of the endpoint that issued it and of the server it is
+     * good for, so pasting one is the whole of adding a server. `authUrl` and `remoteUrl`
+     * are the corrections for a token that names neither, and are empty otherwise.
+     */
+    [IPCEventType.vcsAddServer]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { authUrl: string; remoteUrl: string; token: string },
+        response: VcsAddServerOutcome;
+    };
+    /**
+     * Take a server off this machine: the stored token and Studio's record of it.
+     *
+     * Projects pointed at that server keep their address. What they lose is the account,
+     * which is what signing out means.
+     */
+    [IPCEventType.vcsForgetServer]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: { remoteOrigin: string },
+        response: { servers: VcsServerSession[] };
     };
     [IPCEventType.vcsPush]: {
         type: IPCMessageType.request,
@@ -2355,6 +2580,25 @@ export type IPCBlueprintPersistenceEvents = {
         response: {
             result: GameProgressImportResult;
         };
+    };
+};
+
+/**
+ * The one question a server's certificate raises, asked in a window of its own.
+ *
+ * No project path: an authority is trusted for the account, not for a project, and the
+ * window is raised from Settings as readily as from a workspace. The response says what
+ * the machine now believes rather than which button was pressed - the install can be
+ * refused by the operating system after the author has agreed.
+ */
+export type IPCServerTrustEvents = {
+    [IPCEventType.serverTrustPrompt]: {
+        type: IPCMessageType.request,
+        consumer: IPCType.Host,
+        data: {
+            props: WindowProps[WindowAppType.ServerTrustPrompt];
+        },
+        response: { trusted: boolean };
     };
 };
 

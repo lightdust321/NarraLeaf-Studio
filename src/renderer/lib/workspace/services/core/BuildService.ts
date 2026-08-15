@@ -1,6 +1,12 @@
 import { Service } from "../Service";
 import { Services, type WorkspaceContext } from "../services";
 import { getInterface } from "@/lib/app/bridge";
+import {
+    isNetworkAddressAllowed,
+    NETWORK_POLICY_ALLOWLIST,
+    type NetworkAllowlist,
+    type NetworkPluginAllowlistEntry,
+} from "@shared/types/networkAllowlist";
 import { MAIN_APP_SURFACE_ID } from "@shared/constants/ui-editor";
 import type {
     BuildPreflightFinding,
@@ -12,7 +18,7 @@ import type {
 // Type-only: the draft records which page the dialog was on, and the page list is the dialog's.
 import type { BuildDialogPage } from "@/apps/workspace/modules/actions/buildDialogState";
 import type { LintReport, LintReportEntry, LintSeverity } from "@/lib/lint/types";
-import type { Blueprint, BlueprintDocument } from "@shared/types/blueprint/document";
+import type { Blueprint, BlueprintDocument, SharedBlueprintAsset } from "@shared/types/blueprint/document";
 import { collectBlueprintNetworkNodes } from "@/lib/lint/rules";
 // One spelling of "where is this finding", shared with the report tab - see locationText.ts.
 import { describeLintLocation, nonRedundantLintLocation } from "@/lib/lint/locationText";
@@ -37,9 +43,14 @@ import {
 } from "@/lib/build/releaseContent";
 import {
     collectUnfoldableAppTagGraphs,
+    collectUnfoldableAppTagGraphsInBlueprint,
+    type UnfoldableAppTagGraph,
     type AppTagGraphRefusalReason,
 } from "@shared/blueprint/appTagGraphFold";
 import { AppTagService } from "../appTag/AppTagService";
+// Type-only, like `LintService` below: this gate needs `listSharedBlueprints()` and nothing else,
+// and a value import would pull every asset service into the build path and its tests.
+import type { AssetsService } from "./AssetsService";
 import type { ReferenceIndexGap } from "../references/referenceModel";
 // Type-only, like `LintService` above: the gate needs `getIndexResult()` and nothing else, and a
 // value import would drag every extractor into the build path and its tests.
@@ -367,7 +378,7 @@ export class BuildService extends Service<BuildService> {
         // graph that names the variant without deciding a branch with it cannot be compiled under any
         // variant, release included. Free like the two before it - it walks the blueprint document
         // already in memory.
-        const appTagGraphRefusal = this.runAppTagGraphGate(startedAt, platforms, request.appTagId);
+        const appTagGraphRefusal = await this.runAppTagGraphGate(startedAt, platforms, request.appTagId);
         if (appTagGraphRefusal) {
             return appTagGraphRefusal;
         }
@@ -377,6 +388,14 @@ export class BuildService extends Service<BuildService> {
         const networkRefusal = this.runNetworkGate(startedAt, platforms);
         if (networkRefusal) {
             return networkRefusal;
+        }
+        // Beside the gate above and after it, because the two are the same class of fact about the
+        // same nodes: that one refuses a request the game cannot make at all, and this one refuses
+        // an address the game will not be allowed to reach. Async only because the plugins' own
+        // declarations are read over IPC.
+        const allowlistRefusal = await this.runNetworkAllowlistGate(startedAt, platforms);
+        if (allowlistRefusal) {
+            return allowlistRefusal;
         }
         // Second of the two unconditional correctness gates, and placed *between* them on purpose.
         //
@@ -584,7 +603,7 @@ export class BuildService extends Service<BuildService> {
         }
 
         if (answer.removedScenes.length > 0) {
-            const coverageRefusal = this.refuseOnTrimCoverageGaps(startedAt, platforms, answer.appTagName);
+            const coverageRefusal = await this.refuseOnTrimCoverageGaps(startedAt, platforms, answer.appTagName);
             if (coverageRefusal) {
                 return coverageRefusal;
             }
@@ -638,14 +657,20 @@ export class BuildService extends Service<BuildService> {
      * could only rebuild a second index that would answer a different question about a different
      * copy of the project.
      */
-    private refuseOnTrimCoverageGaps(
+    private async refuseOnTrimCoverageGaps(
         startedAt: number,
         platforms: GameBuildPlatform[],
         variant: string,
-    ): GameBuildStateSnapshot | null {
+    ): Promise<GameBuildStateSnapshot | null> {
         let gaps: readonly ReferenceIndexGap[];
         try {
-            gaps = this.getContext().services.get<ReferenceService>(Services.Reference).getIndexResult().gaps;
+            const references = this.getContext().services.get<ReferenceService>(Services.Reference);
+            // The index builds itself when something asks it to, and a build started from a project
+            // that has just opened is the one caller that arrives first. Reading it unbuilt reports
+            // one gap covering everything, which reads as "the project cannot be read" and refuses a
+            // build that has nothing wrong with it.
+            await references.ensureReady();
+            gaps = references.getIndexResult().gaps;
         } catch (error) {
             // A service this build cannot reach is Studio malfunctioning rather than the project
             // being wrong, and the same bargain the media gate makes applies: a gate with no way
@@ -742,25 +767,27 @@ export class BuildService extends Service<BuildService> {
      * second implementation: a refusal and a removal that judged different graphs would be exactly the
      * failure both exist to prevent.
      *
-     * ## Why this covers less than the removal does, on purpose
+     * ## Shared blueprint assets are judged here too
      *
-     * The blueprint document only. **Shared blueprint assets are not judged here and that is not an
-     * oversight** - they are asset files, and nothing in the renderer enumerates and parses them
-     * (`BlueprintService.readLocalBlueprint` takes one path at a time and there is no "list them all"
-     * helper). The bundle assembler already has them parsed, so it folds them and throws on a refusal;
-     * see `foldSharedBlueprints`. Removal is therefore a superset of refusal, which is the safe
-     * direction: nothing ships unfolded, and the only cost is that a shared-asset problem is reported
-     * when the pack is assembled rather than before the build starts. Do not "fix" the asymmetry by
-     * narrowing the removal - that would ship a live variant read, which the runtime answers with the
-     * release name in every edition.
+     * They did not use to be, and the gap had a shape worth remembering: a `.nlbp` is an asset file
+     * rather than an entry in the document, so nothing on this side enumerated them and the refusal
+     * only arrived when the main process folded the pack and threw. That is a refusal *after* the
+     * author has committed to a build, phrased in the packer's words rather than the editor's.
+     * `AssetsService.listSharedBlueprints` is what closed it.
      *
-     * Synchronous, like the network gate below: the blueprint document is already in memory.
+     * The main process still folds and still throws, and that has to stay: this gate reads the assets
+     * as the author's project holds them right now, and a build is entitled to assume nothing about
+     * what ran before it. Do not narrow the removal to match the refusal - a shared asset that
+     * shipped unfolded would answer the release name in every edition, which is a silently wrong
+     * package rather than a failed build.
+     *
+     * Asynchronous only because of those assets; the document half is in memory as before.
      */
-    private runAppTagGraphGate(
+    private async runAppTagGraphGate(
         startedAt: number,
         platforms: GameBuildPlatform[],
         appTagId: string | undefined,
-    ): GameBuildStateSnapshot | null {
+    ): Promise<GameBuildStateSnapshot | null> {
         const services = this.getContext().services;
         let document: BlueprintDocument | null;
         try {
@@ -774,7 +801,10 @@ export class BuildService extends Service<BuildService> {
         // The name is passed for completeness only. Whether a graph reduces is a property of the
         // graph, so a chain that stops at a text field stops under every variant.
         const tagName = services.get<AppTagService>(Services.AppTags).resolveTag(appTagId).name;
-        const refused = collectUnfoldableAppTagGraphs(document, { tagName });
+        const refused = [
+            ...collectUnfoldableAppTagGraphs(document, { tagName }),
+            ...await this.collectUnfoldableSharedBlueprints(tagName),
+        ];
         if (refused.length === 0) {
             return null;
         }
@@ -803,6 +833,30 @@ export class BuildService extends Service<BuildService> {
             error: refusal,
         });
         return this.state;
+    }
+
+    /**
+     * The same sweep over the project's shared blueprint assets.
+     *
+     * Named by the asset rather than by the blueprint inside it: an author looking for "Continue" in
+     * the asset browser will not find a blueprint whose inner `name` drifted from the file's, and the
+     * asset's name is the one the browser shows.
+     *
+     * Answers an empty list if the assets cannot be listed at all. The removal in the main process is
+     * the backstop, and a build refused because a *gate* could not read something is a build refused
+     * for a reason the author cannot act on.
+     */
+    private async collectUnfoldableSharedBlueprints(tagName: string): Promise<UnfoldableAppTagGraph[]> {
+        let assets: SharedBlueprintAsset[];
+        try {
+            assets = await this.getContext().services.get<AssetsService>(Services.Assets).listSharedBlueprints();
+        } catch (error) {
+            console.error("[Build] could not read the shared blueprints for the variant check", error);
+            return [];
+        }
+        return assets.flatMap(asset =>
+            collectUnfoldableAppTagGraphsInBlueprint(asset.blueprint, { tagName })
+                .map(graph => ({ ...graph, blueprintName: asset.name || graph.blueprintName })));
     }
 
     /**
@@ -913,6 +967,93 @@ export class BuildService extends Service<BuildService> {
      * defects can leave a project unbuildable with nothing the author can do, which is a worse
      * outcome than the one the gate exists to prevent.
      */
+    /**
+     * The allowlist gate: no build ships a Fetch node aimed at an address the build refuses.
+     *
+     * Unconditional, for the reason the gate above is: `network/fetch-not-allowlisted` reports
+     * the same nodes, and lint is switchable in two ways an author can reach without knowing
+     * what they are giving up. A project that narrowed itself to a list did so deliberately, and
+     * shipping a request that list refuses is the one outcome the feature exists to prevent.
+     *
+     * Written addresses only. A computed one is not knowable here; the host refuses it at run
+     * time with a message naming the list, which is the honest place for that answer.
+     *
+     * Resolved through the same helper the lint rule uses, so "what may this project reach" has
+     * one answer rather than two that can disagree.
+     */
+    private async runNetworkAllowlistGate(
+        startedAt: number,
+        platforms: GameBuildPlatform[],
+    ): Promise<GameBuildStateSnapshot | null> {
+        const services = this.getContext().services;
+        const network = services.get<ProjectService>(Services.Project).getNetworkConfiguration();
+        if (!network.allowHttp || network.policy !== NETWORK_POLICY_ALLOWLIST) {
+            return null;
+        }
+        let document: BlueprintDocument | null;
+        try {
+            document = services.get<UIGraphService>(Services.UIGraph).getDocument().blueprintDocument;
+        } catch (error) {
+            // A document that will not load is the packer's problem to report, exactly as it is for
+            // the gate above.
+            console.error("[Build] could not read the blueprint document for the allowlist check", error);
+            return null;
+        }
+        const allowlist: NetworkAllowlist = {
+            policy: network.policy,
+            entries: network.allowlist,
+            plugins: await this.listPluginNetworkDeclarations(),
+        };
+        const refused = collectBlueprintNetworkNodes(document)
+            .filter(site => site.literalUrl && !isNetworkAddressAllowed(site.literalUrl, allowlist));
+        if (refused.length === 0) {
+            return null;
+        }
+
+        const consoleService = this.tryGetConsole();
+        for (const site of refused) {
+            consoleService?.log(
+                BUILD_CONSOLE_CHANNEL,
+                "error",
+                translate("build.networkAddressNotAllowlisted", {
+                    blueprint: site.blueprintName,
+                    url: site.literalUrl ?? "",
+                }),
+                { source: BUILD_CONSOLE_SOURCE },
+            );
+        }
+        const refusal = translateN("build.networkAllowlistSummary", refused.length, { count: refused.length });
+        consoleService?.log(BUILD_CONSOLE_CHANNEL, "error", refusal, { source: BUILD_CONSOLE_SOURCE });
+        this.updateState({
+            status: "error",
+            startedAt,
+            finishedAt: Date.now(),
+            platforms,
+            error: refusal,
+        });
+        return this.state;
+    }
+
+    /**
+     * What every installed plugin declares in `contributes.network`, attributed.
+     *
+     * Every installed plugin, matching what the lint rule reads: which of them a given variant
+     * actually ships is settled later, and a gate that refused an address a shipped plugin
+     * declares would refuse a build that works.
+     */
+    private async listPluginNetworkDeclarations(): Promise<NetworkPluginAllowlistEntry[]> {
+        const result = await getInterface().plugins.list();
+        if (!result.success) {
+            return [];
+        }
+        return result.data.plugins
+            .filter(plugin => (plugin.manifest.contributes?.network ?? []).length > 0)
+            .map(plugin => ({
+                pluginId: plugin.manifest.id,
+                patterns: [...(plugin.manifest.contributes?.network ?? [])],
+            }));
+    }
+
     private async runMediaGate(
         startedAt: number,
         platforms: GameBuildPlatform[],

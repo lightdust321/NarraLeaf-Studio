@@ -53,6 +53,10 @@ export const settings = {
             label: "バージョン管理",
             description: "チェックポイントと、そこに記録される作者の情報",
         },
+        servers: {
+            label: "サーバー",
+            description: "このインストールがサインインしているサーバーと、使用しているアカウント",
+        },
         network: {
             label: "ネットワーク",
             description: "プラグイン、テンプレート、ビルド用の道具をどこから取ってくるか",
@@ -71,6 +75,11 @@ export const settings = {
         developerMode: {
             label: "開発者オプション",
             description: "右クリックのメニューに、クリックした項目の ID をコピーする節が加わる",
+        },
+        confirmQuit: {
+            label: "⌘Q で終了するときに確認する",
+            description: "⌘Q を続けて 2 回押すと終了する。1 回だけでは終了しない",
+            unsupportedPlatform: "この項目はこのオペレーティングシステムでは使用できない",
         },
         themeMode: {
             label: "テーマ",
@@ -161,6 +170,18 @@ export const settings = {
                 none: "強調しない",
                 script: "台詞の行を強調",
                 command: "コマンドを強調",
+            },
+        },
+        dictionaries: {
+            label: "スペル辞書",
+        },
+        spellcheckLanguage: {
+            label: "スペルチェックの言語",
+            description: "ストーリー本文のつづりの誤りに印を付ける。訳文は対象外",
+            noDictionary: "このプロジェクトの言語のスペル辞書が入っていないため、本文に印は付かない。プロジェクト辞書はこのプロジェクトの用語を保持し続ける",
+            options: {
+                followProject: "プロジェクトの言語に従う",
+                off: "スペルチェックを行わない",
             },
         },
         detachedEditorOnClose: {
@@ -260,6 +281,9 @@ export const settings = {
         cacheInventory: {
             label: "キャッシュしたファイル",
         },
+        servers: {
+            label: "サーバー",
+        },
         settingsTransfer: {
             label: "設定を端末間で移す",
         },
@@ -279,6 +303,61 @@ export const settings = {
         },
     },
     // データのパネル自身の文言。
+    dictionaries: {
+        loading: "キャッシュを読んでいる…",
+        remove: "取り除く",
+        browse: "辞書を見る",
+        refresh: "取り直す",
+        browsing: "一覧を取得している…",
+        download: "ダウンロード",
+        downloading: "ダウンロード中…",
+        failed: "辞書の一覧を読めなかった。設定のネットワーク方針を確かめてからもう一度",
+        noDictionaryLanguages: "中国語と日本語にはスペル辞書がなく、今後も出ない：どちらも語を分けて書かないので、単語リストと照らし合わせるものがない。この二つで書かれたプロジェクトに印は付かない",
+        installed: {
+            title: "この機体にあるもの",
+            emptyTitle: "辞書はまだない",
+            emptyDescription: "一つダウンロードするまで、どのプロジェクトにも印は付かない",
+        },
+        available: {
+            title: "ダウンロードできるもの",
+            prompt: "辞書の一覧は網の向こうにある。必要なときに取りに行く",
+            none: "提供されているものはすべて入っている",
+        },
+    },
+    servers: {
+        empty: "サーバーはまだ追加されていない",
+        openAdd: "サーバーを追加",
+        add: "追加",
+        adding: "追加しています…",
+        cancel: "キャンセル",
+        continue: "続ける",
+        checking: "確認しています…",
+        done: "完了",
+        signOut: "サインアウト",
+        addressLabel: "サーバーアドレス",
+        addressPlaceholder: "nlteam://studio.example.lan:41402",
+        reached: "{name} が {address} で応答した",
+        tokenLabel: "アクセストークン",
+        tokenPlaceholder: "アクセストークンを貼り付ける",
+        hint: "アクセストークンはサーバー管理者が発行する",
+        noAccount: "{name} は誰にも身元を尋ねないため、サーバーは追加されない",
+        probe: {
+            unreachable: "そのアドレスから応答がない",
+            notAServer: "そのアドレスからの応答は NarraLeaf Team サーバーのものではない",
+            untrusted: "そのアドレスのサーバーは信頼されなかった",
+            failed: "そのアドレスを確認できなかった",
+        },
+        problems: {
+            scheme: "サインイン先アドレスは https:// または ucs-auth:// で始まる必要がある",
+            token: "このサーバーが発行したトークンではない",
+            address: "このトークンにはサインイン先が書かれていない",
+            server: "このトークンには対象のサーバーが書かれていない",
+            certificate: "この端末はそのアドレスが提示した証明書を信頼していない",
+            unreachable: "そのアドレスから応答がない",
+            refused: "サーバーがこのトークンを拒否した。期限切れか、失効している可能性がある",
+            unknown: "サーバーを追加できなかった",
+        },
+    },
     data: {
         cache: {
             measuring: "測っている…",
@@ -307,6 +386,10 @@ export const settings = {
                 uiTemplatePosters: {
                     label: "テンプレートストアのポスター",
                     description: "次にストアを開いたときに取り直される",
+                },
+                spellcheckDictionaries: {
+                    label: "スペル辞書",
+                    description: "スペルチェック用にダウンロードした単語リスト。プロジェクト自身の用語はここにはない",
                 },
                 psdImports: {
                     label: "PSD 読み込みの残り物",
